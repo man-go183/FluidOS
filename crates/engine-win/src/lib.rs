@@ -226,10 +226,10 @@ mod platform {
     use std::collections::HashMap;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows::core::{w, CoCreateInstance, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HDROP, LPARAM, LRESULT, WPARAM, HWND};
+    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM, HWND};
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, D2D1_ANTIALIASED_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
         D2D1_COLOR_F, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
         D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_POINT_2F, D2D1_PRESENT_OPTIONS_NONE,
         D2D1_RECT_F, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SIZE_U,
@@ -239,21 +239,26 @@ mod platform {
         DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, IDWriteFactory,
     };
-    use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, PAINTSTRUCT,
+        SetWindowRgn, UpdateWindow,
+    };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
         WICBitmapDitherTypeNone, WICDecodeMetadataCacheOnDemand,
     };
-    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Shell::Common::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        DragAcceptFiles, DragFinish, DragQueryFileW, EndPaint, GetOpenFileNameW,
-        GetMessageW, GetWindowLongPtrW, InvalidateRect, PostQuitMessage, RegisterClassW,
-        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowRgn,
-        OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW, ShowWindow,
-        TranslateMessage, UpdateWindow, CS_HREDRAW, CS_VREDRAW, GWLP_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, PAINTSTRUCT, SW_HIDE,
-        SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
+        GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOW, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE,
         WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
         WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
@@ -304,7 +309,7 @@ mod platform {
             return Ok(());
         }
         unsafe {
-            let hinstance = GetModuleHandleW(None)
+            let hinstance: HINSTANCE = GetModuleHandleW(None)
                 .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
             let class_name = w!("FluidOSWindow");
             let window_class = WNDCLASSW {
@@ -355,14 +360,8 @@ mod platform {
 
     fn apply_alpha(hwnd: HWND, alpha: u8) -> CoreResult<()> {
         unsafe {
-            let ok = SetLayeredWindowAttributes(hwnd, Default::default(), alpha, LWA_ALPHA);
-            if ok == 0 {
-                let code = windows::Win32::Foundation::GetLastError();
-                return Err(err(format!(
-                    "SetLayeredWindowAttributes failed (alpha={alpha}), GetLastError={}",
-                    code.0
-                )));
-            }
+            SetLayeredWindowAttributes(hwnd, Default::default(), alpha, LWA_ALPHA)
+                .map_err(|e| err(format!("SetLayeredWindowAttributes failed (alpha={alpha}): {e}")))?;
             Ok(())
         }
     }
@@ -379,7 +378,7 @@ mod platform {
     pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {
         ensure_class()?;
         unsafe {
-            let hinstance = GetModuleHandleW(None)
+            let hinstance: HINSTANCE = GetModuleHandleW(None)
                 .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
 
             let mut ex_style = WINDOW_EX_STYLE(0);
@@ -418,7 +417,7 @@ mod platform {
                 options.height.max(1),
                 None,
                 None,
-                Some(hinstance),
+                hinstance,
                 None,
             )
             .map_err(|e| err(format!("CreateWindowExW failed: {e}")))?;
@@ -512,7 +511,7 @@ mod platform {
         let hwnd = get_hwnd(id)?;
         unsafe {
             let insert_after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
-            SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
                 .map_err(|e| err(format!("SetWindowPos(always-on-top) failed: {e}")))?;
         }
         WINDOWS.with(|cell| {
@@ -526,14 +525,14 @@ mod platform {
     pub fn set_click_through(id: WindowId, click_through: bool) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
         unsafe {
-            let mut ex = GetWindowLongPtrW(hwnd, GWLP_EXSTYLE);
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if click_through {
                 ex |= WS_EX_TRANSPARENT.0 as isize;
                 ex |= WS_EX_LAYERED.0 as isize;
             } else {
                 ex &= !(WS_EX_TRANSPARENT.0 as isize);
             }
-            SetWindowLongPtrW(hwnd, GWLP_EXSTYLE, ex);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
             SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
                 .map_err(|e| err(format!("SetWindowPos(click-through) failed: {e}")))?;
             let _ = InvalidateRect(hwnd, None, true);
@@ -549,9 +548,9 @@ mod platform {
     pub fn set_alpha(id: WindowId, alpha: u8) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
         unsafe {
-            let mut ex = GetWindowLongPtrW(hwnd, GWLP_EXSTYLE);
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             ex |= WS_EX_LAYERED.0 as isize;
-            SetWindowLongPtrW(hwnd, GWLP_EXSTYLE, ex);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
             apply_alpha(hwnd, alpha)?;
         }
         WINDOWS.with(|cell| {
@@ -940,7 +939,7 @@ mod platform {
                 &layout,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_ANTIALIASED_MODE_PER_PRIMITIVE,
+                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
             Ok(())
         }

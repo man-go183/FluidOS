@@ -16,9 +16,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows::Win32::Foundation::{COLORREF, RECT};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, InvalidateRect,
-    IsWindow, GWLP_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, WS_EX_TRANSPARENT,
+    GetClientRect, GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, WS_EX_TRANSPARENT,
 };
 
 struct TestLogger {
@@ -379,7 +380,7 @@ fn execute_line(
             let (_, id) = lookup(windows, t[1])?;
             let hwnd = get_hwnd(id).map_err(|e| e.to_string())?;
             let mut rect = RECT::default();
-            let ok = unsafe { GetClientRect(hwnd, &mut rect).as_bool() };
+            let ok = unsafe { GetClientRect(hwnd, &mut rect).is_ok() };
             if !ok {
                 return Err(format!("GetClientRect failed for '{}'", t[1]));
             }
@@ -399,7 +400,7 @@ fn execute_line(
             let (_, id) = lookup(windows, t[1])?;
             let hwnd = get_hwnd(id).map_err(|e| e.to_string())?;
             let mut rect = RECT::default();
-            let ok = unsafe { GetWindowRect(hwnd, &mut rect).as_bool() };
+            let ok = unsafe { GetWindowRect(hwnd, &mut rect).is_ok() };
             if !ok {
                 return Err(format!("GetWindowRect failed for '{}'", t[1]));
             }
@@ -500,7 +501,7 @@ fn read_alpha(id: WindowId) -> Result<u8, String> {
     let mut alpha: u8 = 0;
     let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
     unsafe {
-        GetLayeredWindowAttributes(hwnd, &mut color, &mut alpha, &mut flags)
+        GetLayeredWindowAttributes(hwnd, Some(&mut color), Some(&mut alpha), Some(&mut flags))
             .map_err(|e| format!("GetLayeredWindowAttributes failed: {e}"))?;
     }
     Ok(alpha)
@@ -508,6 +509,6 @@ fn read_alpha(id: WindowId) -> Result<u8, String> {
 
 fn read_click_through(id: WindowId) -> Result<bool, String> {
     let hwnd = get_hwnd(id).map_err(|e| e.to_string())?;
-    let ex = unsafe { GetWindowLongPtrW(hwnd, GWLP_EXSTYLE) };
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
     Ok(ex & WS_EX_TRANSPARENT.0 as isize != 0)
 }
