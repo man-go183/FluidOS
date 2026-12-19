@@ -754,12 +754,19 @@ mod platform {
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd: state.hwnd,
+                // Explicit pixel size: leaving this (0,0) produced 0x0 targets
+                // that presented blank frames (creation-time WM_SIZE arrives
+                // before the window state is registered, so on_size never
+                // resized them). Only the test's `resize` command accidentally
+                // fixed one window's target via Resize — diagnosed from logs.
+                pixelSize: D2D_SIZE_U { width: state.width, height: state.height },
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
                 ..Default::default()
             };
             let target = factory
                 .CreateHwndRenderTarget(&target_props, &hwnd_props)
                 .map_err(|e| err(format!("CreateHwndRenderTarget failed: {e}")))?;
+            let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
             let size = target.GetSize();
             tracing::info!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
             state.target = Some(target.clone());
