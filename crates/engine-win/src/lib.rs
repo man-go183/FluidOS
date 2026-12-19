@@ -845,9 +845,7 @@ mod platform {
             tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), "paint");
 
             unsafe {
-                if let Err(e) = target.BeginDraw() {
-                    tracing::error!(error = %e, "BeginDraw failed");
-                }
+                target.BeginDraw();
                 for command in &commands {
                     match command {
                         DrawCommand::Clear(color) => {
