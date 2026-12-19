@@ -1,0 +1,5 @@
+{
+  "log_level": "info",
+  "experiences_dir": "Experiences",
+  "data_dir": "data"
+}

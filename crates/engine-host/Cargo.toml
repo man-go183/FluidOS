@@ -1,0 +1,15 @@
+[package]
+name = "engine-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "fluidos"
+path = "src/main.rs"
+
+[dependencies]
+engine-core = { path = "../engine-core" }
+engine-win = { path = "../engine-win" }
+tracing = "0.1"

@@ -1,0 +1,62 @@
+# Build 1 external test script.
+# Drop this file onto the running FluidOS window (backup: press F2 in the app and pick this file).
+# Edit any line and drop it again - no rebuild needed.
+# Lines starting with # are comments. Results go to test-log.txt next to the exe.
+#
+# Commands:
+#   create <name> titled|borderless <W>x<H> <X>,<Y> [shape=rect|ellipse|rounded:R] [alpha=N] [ontop] [clickthrough]
+#   clear <name> #RRGGBB
+#   fill_rect <name> X Y W H #RRGGBB
+#   fill_rounded <name> X Y W H RADIUS #RRGGBB
+#   fill_ellipse <name> CX CY RX RY #RRGGBB
+#   text <name> X Y W H SIZE #RRGGBB words go here
+#   image <name> PATH X Y W H [opacity]
+#   set_alpha <name> N | set_clickthrough <name> on|off | move <name> X Y | resize <name> W H | close <name> | wait MS
+#   expect_exists <name> | expect_missing <name> | expect_alpha <name> N
+#   expect_clickthrough <name> on|off | expect_client_size <name> W H | expect_position <name> X Y
+#   log any free text
+
+log Build1 external test starting
+
+create main titled 720x440 80,80 shape=rect
+clear main #18242E
+fill_rounded main 24 24 600 104 18 #FF7A1A
+fill_ellipse main 580 330 72 46 #14B8A6
+text main 42 58 560 40 24 #FFFFFF Titled window - Direct2D shapes plus text
+text main 250 180 400 30 15 #CBD5E1 Press Esc on a focused window to close just that one.
+expect_exists main
+
+create circle borderless 360x360 780,110 shape=ellipse alpha=235 ontop
+clear circle #FF7A1A
+fill_ellipse circle 180 180 118 118 #18242E
+text circle 92 150 180 34 24 #FFFFFF CIRCULAR
+text circle 82 190 200 24 14 #FFD6AA borderless plus on-top
+expect_exists circle
+expect_alpha circle 235
+expect_clickthrough circle off
+
+create rounded borderless 560x300 300,500 shape=rounded:28 alpha=215
+clear rounded #334155
+image rounded assets/test.jpg 24 24 220 220 1.0
+fill_rounded rounded 264 40 264 84 16 #14B8A6
+text rounded 282 66 240 34 19 #FFFFFF Rounded window plus image
+text rounded 264 144 264 80 14 #CBD5E1 This test turns click-through ON below. Try clicking here afterwards - clicks should pass behind this window.
+expect_exists rounded
+expect_alpha rounded 215
+
+set_clickthrough rounded on
+expect_clickthrough rounded on
+set_clickthrough rounded off
+expect_clickthrough rounded off
+
+set_alpha circle 150
+expect_alpha circle 150
+
+move main 140 120
+expect_position main 140 120
+
+resize rounded 620 320
+expect_client_size rounded 620 320
+
+log Build1 external test finished. Windows stay open for visual inspection - close with Esc (focused window) or the titled X button.
+log Try this now: edit this file, drop it again, no rebuild happens.

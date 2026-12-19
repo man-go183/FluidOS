@@ -1,0 +1,974 @@
+//! Native Windows window management and rendering.
+//!
+//! Build 1 scope: multiple windows, titled/borderless styles, rectangle /
+//! rounded / elliptical window regions, layered transparency, click-through,
+//! always-on-top, and Direct2D rendering (fills, text, images).
+//! All HWNDs are owned on the calling UI thread (Win32 requirement).
+
+use engine_core::{CoreError, CoreResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WindowId(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+    pub const BLACK: Self = Self::new(0, 0, 0, 255);
+    pub const WHITE: Self = Self::new(255, 255, 255, 255);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowShape {
+    Rectangle,
+    Rounded { radius: f32 },
+    Ellipse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowStyle {
+    Titled,
+    Borderless,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOptions {
+    pub title: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub style: WindowStyle,
+    pub shape: WindowShape,
+    /// 255 = opaque. Below 255 the window is layered + uniformly transparent.
+    pub alpha: u8,
+    pub always_on_top: bool,
+    pub click_through: bool,
+    pub visible: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            title: "FluidOS".to_string(),
+            x: 100,
+            y: 100,
+            width: 800,
+            height: 600,
+            style: WindowStyle::Titled,
+            shape: WindowShape::Rectangle,
+            alpha: 255,
+            always_on_top: false,
+            click_through: false,
+            visible: true,
+        }
+    }
+}
+
+impl WindowOptions {
+    pub fn borderless(width: i32, height: i32) -> Self {
+        Self {
+            style: WindowStyle::Borderless,
+            width,
+            height,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DrawCommand {
+    Clear(Color),
+    FillRectangle { x: f32, y: f32, width: f32, height: f32, color: Color },
+    FillRoundedRectangle { x: f32, y: f32, width: f32, height: f32, radius: f32, color: Color },
+    FillEllipse { cx: f32, cy: f32, radius_x: f32, radius_y: f32, color: Color },
+    Text { content: String, x: f32, y: f32, width: f32, height: f32, size: f32, color: Color },
+    Image { path: std::path::PathBuf, x: f32, y: f32, width: f32, height: f32, opacity: f32 },
+}
+
+pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {
+    #[cfg(windows)]
+    {
+        platform::create_window(options, commands)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (options, commands);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn close_window(id: WindowId) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::close_window(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn set_position(id: WindowId, x: i32, y: i32) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_position(id, x, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, x, y);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn set_size(id: WindowId, width: i32, height: i32) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_size(id, width, height)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, width, height);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn set_always_on_top(id: WindowId, on_top: bool) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_always_on_top(id, on_top)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, on_top);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn set_click_through(id: WindowId, click_through: bool) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_click_through(id, click_through)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, click_through);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+pub fn set_alpha(id: WindowId, alpha: u8) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_alpha(id, alpha)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, alpha);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Create one window from `options`/`commands`, then run the message loop
+/// until every window is closed.
+pub fn run_app(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::run_app(options, commands)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (options, commands);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Outcome of running an external test file through the test runner.
+#[derive(Debug, Clone)]
+pub struct TestReport {
+    pub log_path: std::path::PathBuf,
+    pub lines: Vec<String>,
+    pub passed: usize,
+    pub failed: usize,
+}
+
+/// Run an external plain-text test file (see tests/build1-test.txt for
+/// the command format). Every line executes against the native bridge
+/// and is logged PASS/FAIL to a copyable test-log.txt next to the exe.
+pub fn run_test_file(path: &std::path::Path) -> CoreResult<TestReport> {
+    #[cfg(windows)]
+    {
+        platform::run_test_file(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::{
+        Color, CoreError, CoreResult, DrawCommand, TestReport, WindowId, WindowOptions,
+        WindowShape, WindowStyle,
+    };
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows::core::{w, CoCreateInstance, PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{HDROP, LPARAM, LRESULT, WPARAM, HWND};
+    use windows::Win32::Graphics::Direct2D::{
+        D2D1CreateFactory, D2D1_ANTIALIASED_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+        D2D1_COLOR_F, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_POINT_2F, D2D1_PRESENT_OPTIONS_NONE,
+        D2D1_RECT_F, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SIZE_U,
+        ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Bitmap,
+    };
+    use windows::Win32::Graphics::DirectWrite::{
+        DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, IDWriteFactory,
+    };
+    use windows::Win32::Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn};
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        WICBitmapDitherTypeNone, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::CLSCTX_INPROC_SERVER;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+        DragAcceptFiles, DragFinish, DragQueryFileW, EndPaint, GetOpenFileNameW,
+        GetMessageW, GetWindowLongPtrW, InvalidateRect, PostQuitMessage, RegisterClassW,
+        SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, SetWindowRgn,
+        OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW, ShowWindow,
+        TranslateMessage, UpdateWindow, CS_HREDRAW, CS_VREDRAW, GWLP_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, PAINTSTRUCT, SW_HIDE,
+        SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE,
+        WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
+        WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    mod test_runner;
+    pub use test_runner::run_test_file;
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    struct NativeWindow {
+        #[allow(dead_code)]
+        id: WindowId,
+        hwnd: HWND,
+        options: WindowOptions,
+        commands: Vec<DrawCommand>,
+        width: u32,
+        height: u32,
+        target: Option<ID2D1HwndRenderTarget>,
+        dwrite: Option<IDWriteFactory>,
+        images: HashMap<PathBuf, ID2D1Bitmap>,
+    }
+
+    thread_local! {
+        static WINDOWS: RefCell<HashMap<WindowId, NativeWindow>> = RefCell::new(HashMap::new());
+        static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+    }
+
+    fn err(message: String) -> CoreError {
+        CoreError::Message(message)
+    }
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn color_to_d2d(color: Color) -> D2D1_COLOR_F {
+        D2D1_COLOR_F {
+            r: color.r as f32 / 255.0,
+            g: color.g as f32 / 255.0,
+            b: color.b as f32 / 255.0,
+            a: color.a as f32 / 255.0,
+        }
+    }
+
+    fn ensure_class() -> CoreResult<()> {
+        let already = CLASS_REGISTERED.with(|cell| *cell.borrow());
+        if already {
+            return Ok(());
+        }
+        unsafe {
+            let hinstance = GetModuleHandleW(None)
+                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
+            let class_name = w!("FluidOSWindow");
+            let window_class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(window_proc),
+                hInstance: hinstance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let atom = RegisterClassW(&window_class);
+            if atom == 0 {
+                let code = windows::Win32::Foundation::GetLastError();
+                // 1410 = ERROR_CLASS_ALREADY_EXISTS (e.g. second loop in one process)
+                if code.0 != 1410 {
+                    return Err(err(format!("RegisterClassW failed, GetLastError={}", code.0)));
+                }
+            }
+            CLASS_REGISTERED.with(|cell| *cell.borrow_mut() = true);
+            Ok(())
+        }
+    }
+
+    fn apply_shape(hwnd: HWND, options: &WindowOptions, width: u32, height: u32) {
+        unsafe {
+            match options.shape {
+                WindowShape::Rectangle => {
+                    SetWindowRgn(hwnd, None, true);
+                }
+                WindowShape::Rounded { radius } => {
+                    let diameter = ((radius * 2.0).ceil() as i32).max(1);
+                    let region = CreateRoundRectRgn(
+                        0,
+                        0,
+                        width as i32 + 1,
+                        height as i32 + 1,
+                        diameter,
+                        diameter,
+                    );
+                    SetWindowRgn(hwnd, Some(region), true);
+                }
+                WindowShape::Ellipse => {
+                    let region = CreateEllipticRgn(0, 0, width as i32 + 1, height as i32 + 1);
+                    SetWindowRgn(hwnd, Some(region), true);
+                }
+            }
+        }
+    }
+
+    fn apply_alpha(hwnd: HWND, alpha: u8) -> CoreResult<()> {
+        unsafe {
+            let ok = SetLayeredWindowAttributes(hwnd, Default::default(), alpha, LWA_ALPHA);
+            if ok == 0 {
+                let code = windows::Win32::Foundation::GetLastError();
+                return Err(err(format!(
+                    "SetLayeredWindowAttributes failed (alpha={alpha}), GetLastError={}",
+                    code.0
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    fn get_hwnd(id: WindowId) -> CoreResult<HWND> {
+        WINDOWS.with(|cell| {
+            let map = cell.borrow();
+            map.get(&id)
+                .map(|state| state.hwnd)
+                .ok_or_else(|| err(format!("window not found: {:?}", id)))
+        })
+    }
+
+    pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {
+        ensure_class()?;
+        unsafe {
+            let hinstance = GetModuleHandleW(None)
+                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
+
+            let mut ex_style = WINDOW_EX_STYLE(0);
+            if options.style == WindowStyle::Borderless {
+                ex_style |= WS_EX_APPWINDOW;
+            }
+            if options.always_on_top {
+                ex_style |= WS_EX_TOPMOST;
+            }
+            let needs_layered = options.alpha < 255 || options.click_through;
+            if needs_layered {
+                ex_style |= WS_EX_LAYERED;
+            }
+            if options.click_through {
+                ex_style |= WS_EX_TRANSPARENT;
+            }
+
+            let mut style = match options.style {
+                WindowStyle::Titled => WS_OVERLAPPEDWINDOW,
+                WindowStyle::Borderless => WS_POPUP,
+            };
+            if options.visible {
+                style |= WS_VISIBLE;
+            }
+
+            let class_name = w!("FluidOSWindow");
+            let title_wide = to_wide(&options.title);
+            let hwnd = CreateWindowExW(
+                ex_style,
+                class_name,
+                PCWSTR(title_wide.as_ptr()),
+                style,
+                options.x,
+                options.y,
+                options.width.max(1),
+                options.height.max(1),
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .map_err(|e| err(format!("CreateWindowExW failed: {e}")))?;
+
+            let id = WindowId(NEXT_ID.fetch_add(1, Ordering::SeqCst));
+            let state = NativeWindow {
+                id,
+                hwnd,
+                options: options.clone(),
+                commands,
+                width: options.width.max(1) as u32,
+                height: options.height.max(1) as u32,
+                target: None,
+                dwrite: None,
+                images: HashMap::new(),
+            };
+            WINDOWS.with(|cell| {
+                cell.borrow_mut().insert(id, state);
+            });
+
+            DragAcceptFiles(hwnd, true);
+            apply_shape(hwnd, options, state_width(id), state_height(id));
+            if needs_layered {
+                apply_alpha(hwnd, options.alpha)?;
+            }
+            if options.visible {
+                ShowWindow(hwnd, SW_SHOW);
+                let _ = UpdateWindow(hwnd);
+            }
+            tracing::info!(window_id = id.0, title = %options.title, "window created PASS");
+            Ok(id)
+        }
+    }
+
+    fn state_width(id: WindowId) -> u32 {
+        WINDOWS.with(|cell| cell.borrow().get(&id).map(|s| s.width).unwrap_or(0))
+    }
+
+    fn state_height(id: WindowId) -> u32 {
+        WINDOWS.with(|cell| cell.borrow().get(&id).map(|s| s.height).unwrap_or(0))
+    }
+
+    pub fn close_window(id: WindowId) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        tracing::info!(window_id = id.0, "window closed PASS");
+        Ok(())
+    }
+
+    pub fn set_position(id: WindowId, x: i32, y: i32) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            SetWindowPos(hwnd, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                .map_err(|e| err(format!("SetWindowPos(move) failed: {e}")))?;
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.x = x;
+                state.options.y = y;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_size(id: WindowId, width: i32, height: i32) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        let (x, y) = WINDOWS.with(|cell| {
+            cell.borrow()
+                .get(&id)
+                .map(|s| (s.options.x, s.options.y))
+                .unwrap_or((0, 0))
+        });
+        unsafe {
+            SetWindowPos(hwnd, None, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+                .map_err(|e| err(format!("SetWindowPos(size) failed: {e}")))?;
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.width = width;
+                state.options.height = height;
+                state.width = width.max(1) as u32;
+                state.height = height.max(1) as u32;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_always_on_top(id: WindowId, on_top: bool) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            let insert_after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(hwnd, Some(insert_after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+                .map_err(|e| err(format!("SetWindowPos(always-on-top) failed: {e}")))?;
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.always_on_top = on_top;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_click_through(id: WindowId, click_through: bool) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            let mut ex = GetWindowLongPtrW(hwnd, GWLP_EXSTYLE);
+            if click_through {
+                ex |= WS_EX_TRANSPARENT.0 as isize;
+                ex |= WS_EX_LAYERED.0 as isize;
+            } else {
+                ex &= !(WS_EX_TRANSPARENT.0 as isize);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_EXSTYLE, ex);
+            SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED)
+                .map_err(|e| err(format!("SetWindowPos(click-through) failed: {e}")))?;
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.click_through = click_through;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn set_alpha(id: WindowId, alpha: u8) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            let mut ex = GetWindowLongPtrW(hwnd, GWLP_EXSTYLE);
+            ex |= WS_EX_LAYERED.0 as isize;
+            SetWindowLongPtrW(hwnd, GWLP_EXSTYLE, ex);
+            apply_alpha(hwnd, alpha)?;
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.alpha = alpha;
+            }
+        });
+        Ok(())
+    }
+
+    fn run_message_loop() -> CoreResult<()> {
+        unsafe {
+            let mut message = MSG::default();
+            while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn run_app(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<()> {
+        let _id = create_window(options, commands)?;
+        run_message_loop()
+    }
+
+    fn run_and_log(path: &std::path::Path) {
+        match run_test_file(path) {
+            Ok(report) => tracing::info!(
+                passed = report.passed,
+                failed = report.failed,
+                log = %report.log_path.display(),
+                "test run finished (copyable log written)"
+            ),
+            Err(e) => tracing::error!(error = %e, "test run failed to start"),
+        }
+    }
+
+    fn open_test_file_picker(hwnd: HWND) {
+        unsafe {
+            let filter: Vec<u16> = "Text files (*.txt)\0*.txt\0All files (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut filename = vec![0u16; 1024];
+            let mut ofn = OPENFILENAMEW {
+                lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+                hwndOwner: hwnd,
+                lpstrFilter: PCWSTR(filter.as_ptr()),
+                lpstrFile: PWSTR(filename.as_mut_ptr()),
+                nMaxFile: filename.len() as u32,
+                lpstrTitle: w!("Select test file"),
+                flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+                ..Default::default()
+            };
+            if GetOpenFileNameW(&mut ofn).as_bool() {
+                let end = filename
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(filename.len());
+                let chosen = String::from_utf16_lossy(&filename[..end]);
+                tracing::info!(file = %chosen, "test file picked, running test runner");
+                run_and_log(std::path::Path::new(&chosen));
+            }
+        }
+    }
+
+    fn handle_drop(wparam: WPARAM) {
+        unsafe {
+            let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None, 0);
+            if count > 1 {
+                tracing::warn!(count, "multiple files dropped; running only the first");
+            }
+            let len = DragQueryFileW(hdrop, 0, None, 0);
+            if len == 0 {
+                DragFinish(hdrop);
+                return;
+            }
+            let mut buffer = vec![0u16; (len + 1) as usize];
+            let copied = DragQueryFileW(
+                hdrop,
+                0,
+                Some(windows::core::PWSTR(buffer.as_mut_ptr())),
+                len + 1,
+            );
+            DragFinish(hdrop);
+            if copied == 0 {
+                tracing::warn!("dropped file path was empty");
+                return;
+            }
+            let path_string = String::from_utf16_lossy(&buffer[..copied as usize]);
+            tracing::info!(file = %path_string, "test file dropped, running test runner");
+            run_and_log(std::path::Path::new(&path_string));
+        }
+    }
+
+    fn on_size(hwnd: HWND, lparam: LPARAM) {
+        let width = (lparam.0 & 0xffff) as u32;
+        let height = ((lparam.0 >> 16) & 0xffff) as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let (options, target) = WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(state) = map.values_mut().find(|s| s.hwnd == hwnd) {
+                state.width = width;
+                state.height = height;
+                state.options.width = width as i32;
+                state.options.height = height as i32;
+                (Some(state.options.clone()), state.target.clone())
+            } else {
+                (None, None)
+            }
+        });
+        if let (Some(options), Some(target)) = (options, target) {
+            apply_shape(hwnd, &options, width, height);
+            let _ = unsafe { target.Resize(&D2D1_SIZE_U { width, height }) };
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_PAINT => {
+                paint(hwnd);
+                LRESULT(0)
+            }
+            WM_SIZE => {
+                on_size(hwnd, lparam);
+                LRESULT(0)
+            }
+            WM_DROPFILES => {
+                handle_drop(wparam);
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                if wparam.0 == 0x1B {
+                    DestroyWindow(hwnd);
+                } else if wparam.0 == 0x71 && (lparam.0 & (1 << 30)) == 0 {
+                    // VK_F2 (non-repeat): backup file picker if drag-drop fails
+                    open_test_file_picker(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                let remaining = WINDOWS.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    map.retain(|_, state| state.hwnd != hwnd);
+                    map.len()
+                });
+                tracing::info!(hwnd = hwnd.0 as isize, remaining, "window destroyed");
+                if remaining == 0 {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn paint(hwnd: HWND) {
+        unsafe {
+            let mut paint_struct = PAINTSTRUCT::default();
+            let _dc = BeginPaint(hwnd, &mut paint_struct);
+            if let Err(e) = render(hwnd) {
+                tracing::error!(error = %e, "render failed");
+            }
+            EndPaint(hwnd, &paint_struct);
+        }
+    }
+
+    fn ensure_target(state: &mut NativeWindow) -> CoreResult<ID2D1HwndRenderTarget> {
+        if let Some(target) = &state.target {
+            return Ok(target.clone());
+        }
+        unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| err(format!("D2D1CreateFactory failed: {e}")))?;
+            let target_props = D2D1_RENDER_TARGET_PROPERTIES {
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd: state.hwnd,
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                ..Default::default()
+            };
+            let target = factory
+                .CreateHwndRenderTarget(&target_props, &hwnd_props)
+                .map_err(|e| err(format!("CreateHwndRenderTarget failed: {e}")))?;
+            state.target = Some(target.clone());
+            Ok(target)
+        }
+    }
+
+    fn ensure_dwrite(state: &mut NativeWindow) -> CoreResult<IDWriteFactory> {
+        if let Some(factory) = &state.dwrite {
+            return Ok(factory.clone());
+        }
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| err(format!("DWriteCreateFactory failed: {e}")))?;
+            state.dwrite = Some(factory.clone());
+            Ok(factory)
+        }
+    }
+
+    fn load_bitmap(
+        target: &ID2D1HwndRenderTarget,
+        path: &PathBuf,
+    ) -> CoreResult<ID2D1Bitmap> {
+        unsafe {
+            let wide = to_wide(&path.to_string_lossy());
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| err(format!("WIC factory failed: {e}")))?;
+            let decoder = factory
+                .CreateDecoderFromFilename(
+                    &PCWSTR(wide.as_ptr()),
+                    None,
+                    0x8000_0000,
+                    WICDecodeMetadataCacheOnDemand,
+                )
+                .map_err(|e| err(format!("WIC decoder failed for {}: {e}", path.display())))?;
+            let frame = decoder
+                .GetFrame(0)
+                .map_err(|e| err(format!("WIC GetFrame failed: {e}")))?;
+            let converter = factory
+                .CreateFormatConverter()
+                .map_err(|e| err(format!("WIC CreateFormatConverter failed: {e}")))?;
+            converter
+                .Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0)
+                .map_err(|e| err(format!("WIC converter Initialize failed: {e}")))?;
+            let bitmap = target
+                .CreateBitmapFromWicBitmap(&converter, None)
+                .map_err(|e| err(format!("CreateBitmapFromWicBitmap failed: {e}")))?;
+            Ok(bitmap)
+        }
+    }
+
+    fn render(hwnd: HWND) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map
+                .values_mut()
+                .find(|s| s.hwnd == hwnd)
+                .ok_or_else(|| err("paint: window state not found".to_string()))?;
+
+            let target = ensure_target(state)?;
+            let commands = state.commands.clone();
+
+            unsafe {
+                let _ = target.BeginDraw();
+                for command in &commands {
+                    match command {
+                        DrawCommand::Clear(color) => {
+                            target.Clear(Some(&color_to_d2d(*color)));
+                        }
+                        DrawCommand::FillRectangle { x, y, width, height, color } => {
+                            match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
+                                Ok(brush) => target.FillRectangle(
+                                    &D2D1_RECT_F {
+                                        left: *x,
+                                        top: *y,
+                                        right: x + width,
+                                        bottom: y + height,
+                                    },
+                                    &brush,
+                                ),
+                                Err(e) => tracing::error!(error = %e, "brush create failed"),
+                            }
+                        }
+                        DrawCommand::FillRoundedRectangle { x, y, width, height, radius, color } => {
+                            match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
+                                Ok(brush) => target.FillRoundedRectangle(
+                                    &D2D1_ROUNDED_RECT {
+                                        rect: D2D1_RECT_F {
+                                            left: *x,
+                                            top: *y,
+                                            right: x + width,
+                                            bottom: y + height,
+                                        },
+                                        radiusX: *radius,
+                                        radiusY: *radius,
+                                    },
+                                    &brush,
+                                ),
+                                Err(e) => tracing::error!(error = %e, "brush create failed"),
+                            }
+                        }
+                        DrawCommand::FillEllipse { cx, cy, radius_x, radius_y, color } => {
+                            match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
+                                Ok(brush) => target.FillEllipse(
+                                    &D2D1_ELLIPSE {
+                                        center: D2D1_POINT_2F { x: *cx, y: *cy },
+                                        radiusX: *radius_x,
+                                        radiusY: *radius_y,
+                                    },
+                                    &brush,
+                                ),
+                                Err(e) => tracing::error!(error = %e, "brush create failed"),
+                            }
+                        }
+                        DrawCommand::Text { content, x, y, width, height, size, color } => {
+                            match draw_text(state, &target, content, *x, *y, *width, *height, *size, *color) {
+                                Ok(()) => {}
+                                Err(e) => tracing::error!(error = %e, "draw text failed"),
+                            }
+                        }
+                        DrawCommand::Image { path, x, y, width, height, opacity } => {
+                            if !state.images.contains_key(path) {
+                                match load_bitmap(&target, path) {
+                                    Ok(bitmap) => {
+                                        state.images.insert(path.clone(), bitmap);
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, path = %path.display(), "image skipped");
+                                        continue;
+                                    }
+                                }
+                            }
+                            if let Some(bitmap) = state.images.get(path) {
+                                target.DrawBitmap(
+                                    bitmap,
+                                    Some(&D2D1_RECT_F {
+                                        left: *x,
+                                        top: *y,
+                                        right: x + width,
+                                        bottom: y + height,
+                                    }),
+                                    opacity.clamp(0.0, 1.0),
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+                let _ = target.EndDraw(None, None);
+            }
+            Ok(())
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text(
+        state: &mut NativeWindow,
+        target: &ID2D1HwndRenderTarget,
+        content: &str,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        size: f32,
+        color: Color,
+    ) -> CoreResult<()> {
+        unsafe {
+            let dwrite = ensure_dwrite(state)?;
+            let format = dwrite
+                .CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!("en-US"),
+                )
+                .map_err(|e| err(format!("CreateTextFormat failed: {e}")))?;
+            let wide: Vec<u16> = content.encode_utf16().collect();
+            let layout = dwrite
+                .CreateTextLayout(&wide, &format, width, height)
+                .map_err(|e| err(format!("CreateTextLayout failed: {e}")))?;
+            let brush = target
+                .CreateSolidColorBrush(&color_to_d2d(color), None)
+                .map_err(|e| err(format!("text brush failed: {e}")))?;
+            target.DrawTextLayout(
+                D2D1_POINT_2F { x, y },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                D2D1_ANTIALIASED_MODE_PER_PRIMITIVE,
+            );
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_options_are_titled_opaque() {
+        let options = WindowOptions::default();
+        assert_eq!(options.style, WindowStyle::Titled);
+        assert_eq!(options.alpha, 255);
+        assert!(!options.click_through);
+    }
+
+    #[test]
+    fn borderless_helper_sets_style_and_size() {
+        let options = WindowOptions::borderless(320, 200);
+        assert_eq!(options.style, WindowStyle::Borderless);
+        assert_eq!((options.width, options.height), (320, 200));
+    }
+
+    #[test]
+    fn ellipse_shape_is_distinct() {
+        assert_ne!(WindowShape::Ellipse, WindowShape::Rectangle);
+        assert_eq!(WindowShape::Rounded { radius: 12.0 }, WindowShape::Rounded { radius: 12.0 });
+    }
+}
