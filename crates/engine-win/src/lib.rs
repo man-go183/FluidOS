@@ -856,7 +856,7 @@ mod platform {
 
             let target = ensure_target(state)?;
             let commands = state.commands.clone();
-            let target_size = target.GetSize();
+            let target_size = unsafe { target.GetSize() };
             tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), target_width = target_size.width, target_height = target_size.height, "paint");
 
             unsafe {
