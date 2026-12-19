@@ -447,7 +447,10 @@ mod platform {
             }
             if options.visible {
                 ShowWindow(hwnd, SW_SHOW);
-                let _ = UpdateWindow(hwnd);
+                // No UpdateWindow here: a synchronous paint now would present
+                // an empty frame before the caller queues any draw commands.
+                // The first natural paint (queued by WS_VISIBLE) already
+                // invalidates the client area.
             }
             tracing::info!(window_id = id.0, title = %options.title, "window created PASS");
             Ok(id)
@@ -750,6 +753,21 @@ mod platform {
         }
     }
 
+    /// Force a synchronous repaint of every window (invalidate + UpdateWindow)
+    /// so the presented frame deterministically reflects all queued commands,
+    /// instead of depending on when the message loop next dispatches WM_PAINT.
+    fn repaint_all() {
+        let hwnds: Vec<HWND> = WINDOWS.with(|cell| {
+            cell.borrow().values().map(|state| state.hwnd).collect()
+        });
+        unsafe {
+            for hwnd in hwnds {
+                let _ = InvalidateRect(hwnd, None, false);
+                let _ = UpdateWindow(hwnd);
+            }
+        }
+    }
+
     /// Synchronously decode + create the D2D bitmap for `path` on window `id`
     /// and cache it, so failures surface immediately (test runner) instead of
     /// being swallowed as a paint-time warning. Render reuses the cache.
@@ -824,9 +842,12 @@ mod platform {
 
             let target = ensure_target(state)?;
             let commands = state.commands.clone();
+            tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), "paint");
 
             unsafe {
-                let _ = target.BeginDraw();
+                if let Err(e) = target.BeginDraw() {
+                    tracing::error!(error = %e, "BeginDraw failed");
+                }
                 for command in &commands {
                     match command {
                         DrawCommand::Clear(color) => {
@@ -912,7 +933,9 @@ mod platform {
                         }
                     }
                 }
-                let _ = target.EndDraw(None, None);
+                if let Err(e) = target.EndDraw(None, None) {
+                    tracing::error!(error = %e, "EndDraw failed");
+                }
             }
             Ok(())
         })
