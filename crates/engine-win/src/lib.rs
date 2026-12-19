@@ -216,11 +216,109 @@ pub fn run_test_file(path: &std::path::Path) -> CoreResult<TestReport> {
     }
 }
 
+/// Queue a draw command on an existing window (replayed on every paint,
+/// and the window repaints immediately). Build 2's JS bridge uses this.
+pub fn queue_command(id: WindowId, command: DrawCommand) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::queue_command(id, command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, command);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Snapshot of a window's current options/state (`None` if it doesn't exist).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowStateInfo {
+    pub id: WindowId,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub alpha: u8,
+    pub click_through: bool,
+    pub always_on_top: bool,
+}
+
+pub fn window_state(id: WindowId) -> Option<WindowStateInfo> {
+    #[cfg(windows)]
+    {
+        platform::window_state(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEventKind {
+    MouseMove,
+    MouseDown,
+    MouseUp,
+    MouseDoubleClick,
+    KeyDown,
+    KeyUp,
+    Char,
+}
+
+/// Input event dispatched to the registered handler on the UI thread.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiEvent {
+    pub window_id: WindowId,
+    pub kind: UiEventKind,
+    /// Client coordinates for mouse events, else 0.
+    pub x: i32,
+    pub y: i32,
+    /// 0 none, 1 left, 2 right, 3 middle (mouse events).
+    pub button: u8,
+    /// Win32 virtual-key code (key events), else 0.
+    pub key_code: u32,
+    /// Typed character (Char events), else '\0'.
+    pub ch: char,
+}
+
+pub type UiEventHandler = Box<dyn FnMut(UiEvent) + Send>;
+pub type TickHandler = Box<dyn FnMut() + Send>;
+pub type DropScriptHandler = Box<dyn FnMut(std::path::PathBuf) + Send>;
+
+/// Register (or clear, with `None`) the UI-event handler. Invoked on the
+/// UI thread from the window procedure — safe to call JS bindings there.
+pub fn set_event_handler(handler: Option<UiEventHandler>) {
+    #[cfg(windows)]
+    platform::set_event_handler(handler);
+    #[cfg(not(windows))]
+    let _ = handler;
+}
+
+/// Register (or clear) a ~50ms tick callback, driven by a thread timer in
+/// the message loop. Used by the JS bridge to service timers.
+pub fn set_tick_handler(handler: Option<TickHandler>) {
+    #[cfg(windows)]
+    platform::set_tick_handler(handler);
+    #[cfg(not(windows))]
+    let _ = handler;
+}
+
+/// Register (or clear) the handler for dropped `.js` files / experience
+/// folders. `.txt` drops keep going to the legacy test runner.
+pub fn set_drop_script_handler(handler: Option<DropScriptHandler>) {
+    #[cfg(windows)]
+    platform::set_drop_script_handler(handler);
+    #[cfg(not(windows))]
+    let _ = handler;
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{
-        Color, CoreError, CoreResult, DrawCommand, TestReport, WindowId, WindowOptions,
-        WindowShape, WindowStyle,
+        Color, CoreError, CoreResult, DrawCommand, DropScriptHandler, TestReport, TickHandler,
+        UiEvent, UiEventHandler, UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo,
+        WindowStyle,
     };
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -257,12 +355,14 @@ mod platform {
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+        GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
         GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOW, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE,
-        WM_DESTROY, WM_DROPFILES, WM_KEYDOWN, WM_PAINT, WM_SIZE, WNDCLASSW, WS_EX_APPWINDOW,
-        WS_EX_LAYERED, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY,
+        WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST,
+        WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
     mod test_runner;
@@ -286,6 +386,9 @@ mod platform {
     thread_local! {
         static WINDOWS: RefCell<HashMap<WindowId, NativeWindow>> = RefCell::new(HashMap::new());
         static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
+        static EVENT_HANDLER: RefCell<Option<UiEventHandler>> = const { RefCell::new(None) };
+        static TICK_HANDLER: RefCell<Option<TickHandler>> = const { RefCell::new(None) };
+        static DROP_SCRIPT_HANDLER: RefCell<Option<DropScriptHandler>> = const { RefCell::new(None) };
     }
 
     fn err(message: String) -> CoreError {
@@ -375,6 +478,85 @@ mod platform {
                 .map(|state| state.hwnd)
                 .ok_or_else(|| err(format!("window not found: {:?}", id)))
         })
+    }
+
+    pub fn queue_command(id: WindowId, command: DrawCommand) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.commands.push(command);
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+        Ok(())
+    }
+
+    pub fn window_state(id: WindowId) -> Option<WindowStateInfo> {
+        WINDOWS.with(|cell| {
+            cell.borrow().get(&id).map(|state| WindowStateInfo {
+                id,
+                x: state.options.x,
+                y: state.options.y,
+                width: state.options.width,
+                height: state.options.height,
+                alpha: state.options.alpha,
+                click_through: state.options.click_through,
+                always_on_top: state.options.always_on_top,
+            })
+        })
+    }
+
+    pub fn set_event_handler(handler: Option<UiEventHandler>) {
+        EVENT_HANDLER.with(|cell| *cell.borrow_mut() = handler);
+    }
+
+    pub fn set_tick_handler(handler: Option<TickHandler>) {
+        let active = handler.is_some();
+        TICK_HANDLER.with(|cell| *cell.borrow_mut() = handler);
+        if active {
+            // Thread timer (NULL hwnd): messages arrive with hwnd invalid in
+            // run_message_loop and are routed to the tick handler.
+            unsafe {
+                SetTimer(None, 1, 50, None);
+            }
+        }
+    }
+
+    pub fn set_drop_script_handler(handler: Option<DropScriptHandler>) {
+        DROP_SCRIPT_HANDLER.with(|cell| *cell.borrow_mut() = handler);
+    }
+
+    fn dispatch_ui_event(
+        hwnd: HWND,
+        kind: UiEventKind,
+        x: i32,
+        y: i32,
+        button: u8,
+        key_code: u32,
+        ch: char,
+    ) {
+        let id = WINDOWS.with(|cell| {
+            cell.borrow()
+                .iter()
+                .find(|(_, state)| state.hwnd == hwnd)
+                .map(|(id, _)| *id)
+        });
+        let Some(id) = id else { return };
+        EVENT_HANDLER.with(|cell| {
+            if let Some(handler) = cell.borrow_mut().as_mut() {
+                handler(UiEvent { window_id: id, kind, x, y, button, key_code, ch });
+            }
+        });
+    }
+
+    fn invoke_tick() {
+        TICK_HANDLER.with(|cell| {
+            if let Some(handler) = cell.borrow_mut().as_mut() {
+                handler();
+            }
+        });
     }
 
     pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {
@@ -582,6 +764,13 @@ mod platform {
         unsafe {
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
+                // Thread timer (NULL hwnd) set by set_tick_handler: route to
+                // the tick callback instead of DispatchMessage (it has no
+                // target window procedure).
+                if message.message == WM_TIMER && message.hwnd.is_invalid() {
+                    invoke_tick();
+                    continue;
+                }
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -655,6 +844,28 @@ mod platform {
                 return;
             }
             let path_string = String::from_utf16_lossy(&buffer[..copied as usize]);
+            let dropped = std::path::PathBuf::from(&path_string);
+            let is_js = dropped
+                .extension()
+                .map(|ext| ext == "js" || ext == "mjs")
+                .unwrap_or(false);
+            if dropped.is_dir() || is_js {
+                // Build 2 input port: JS file / experience folder.
+                let handled = DROP_SCRIPT_HANDLER.with(|cell| {
+                    let mut slot = cell.borrow_mut();
+                    match slot.as_mut() {
+                        Some(handler) => {
+                            handler(dropped.clone());
+                            true
+                        }
+                        None => false,
+                    }
+                });
+                if !handled {
+                    tracing::warn!(file = %path_string, "JS/experience dropped but no script handler registered (host must call set_drop_script_handler)");
+                }
+                return;
+            }
             tracing::info!(file = %path_string, "test file dropped, running test runner");
             run_and_log(std::path::Path::new(&path_string));
         }
@@ -704,12 +915,48 @@ mod platform {
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                dispatch_ui_event(hwnd, UiEventKind::KeyDown, 0, 0, 0, wparam.0 as u32, '\0');
                 if wparam.0 == 0x1B {
                     DestroyWindow(hwnd);
                 } else if wparam.0 == 0x71 && (lparam.0 & (1 << 30)) == 0 {
                     // VK_F2 (non-repeat): backup file picker if drag-drop fails
                     open_test_file_picker(hwnd);
                 }
+                LRESULT(0)
+            }
+            WM_KEYUP => {
+                dispatch_ui_event(hwnd, UiEventKind::KeyUp, 0, 0, 0, wparam.0 as u32, '\0');
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+                dispatch_ui_event(hwnd, UiEventKind::Char, 0, 0, 0, 0, ch);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                dispatch_ui_event(hwnd, UiEventKind::MouseMove, x, y, 0, 0, '\0');
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let button = if msg == WM_LBUTTONDOWN { 1 } else if msg == WM_RBUTTONDOWN { 2 } else { 3 };
+                dispatch_ui_event(hwnd, UiEventKind::MouseDown, x, y, button, 0, '\0');
+                LRESULT(0)
+            }
+            WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                let button = if msg == WM_LBUTTONUP { 1 } else if msg == WM_RBUTTONUP { 2 } else { 3 };
+                dispatch_ui_event(hwnd, UiEventKind::MouseUp, x, y, button, 0, '\0');
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let x = (lparam.0 & 0xFFFF) as i16 as i32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                dispatch_ui_event(hwnd, UiEventKind::MouseDoubleClick, x, y, 1, 0, '\0');
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -768,7 +1015,7 @@ mod platform {
                 .map_err(|e| err(format!("CreateHwndRenderTarget failed: {e}")))?;
             let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
             let size = target.GetSize();
-            tracing::info!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
+            tracing::debug!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
             state.target = Some(target.clone());
             Ok(target)
         }
@@ -864,7 +1111,7 @@ mod platform {
             let target = ensure_target(state)?;
             let commands = state.commands.clone();
             let target_size = unsafe { target.GetSize() };
-            tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), target_width = target_size.width, target_height = target_size.height, "paint");
+            tracing::debug!(hwnd = hwnd.0 as isize, commands = commands.len(), target_width = target_size.width, target_height = target_size.height, "paint");
 
             unsafe {
                 target.BeginDraw();
