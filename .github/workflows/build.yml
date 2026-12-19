@@ -1,0 +1,41 @@
+name: Build FluidOS (manual)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: x86_64-pc-windows-msvc
+
+      - name: Run automated tests
+        run: cargo test --workspace
+
+      - name: Build release exe
+        run: cargo build --release --workspace
+
+      - name: Package artifact (exe + test file + image)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path artifact/tests, artifact/assets
+          Copy-Item target/release/fluidos.exe artifact/
+          Copy-Item tests/build1-test.txt artifact/tests/
+          Copy-Item assets/test.jpg artifact/assets/
+          Copy-Item README.md artifact/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fluidos-build1
+          path: artifact
+          if-no-files-found: error
