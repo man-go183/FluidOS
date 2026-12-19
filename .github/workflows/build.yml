@@ -24,18 +24,17 @@ jobs:
       - name: Build release exe
         run: cargo build --release --workspace
 
-      - name: Package artifact (exe + test file + image)
+      - name: Package artifact (exe + image + README)
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path artifact/tests, artifact/assets
+          New-Item -ItemType Directory -Force -Path artifact/assets
           Copy-Item target/release/fluidos.exe artifact/
-          Copy-Item tests/build1-test.txt artifact/tests/
           Copy-Item assets/test.jpg artifact/assets/
           Copy-Item README.md artifact/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: fluidos-build1
+          name: fluidos-build2
           path: artifact
           if-no-files-found: error
