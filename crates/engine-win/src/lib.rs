@@ -445,6 +445,17 @@ mod platform {
             if needs_layered {
                 apply_alpha(hwnd, options.alpha)?;
             }
+            // Create the D2D render target eagerly, outside any WM_PAINT.
+            // Targets first created inside paint presented blank frames in
+            // Build 1 testing (main/circle stayed white/grey while the one
+            // window preloaded outside paint rendered correctly).
+            WINDOWS.with(|cell| {
+                if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                    if let Err(e) = ensure_target(state) {
+                        tracing::error!(window_id = id.0, error = %e, "initial render target creation failed");
+                    }
+                }
+            });
             if options.visible {
                 ShowWindow(hwnd, SW_SHOW);
                 // No UpdateWindow here: a synchronous paint now would present
@@ -932,7 +943,10 @@ mod platform {
                     }
                 }
                 if let Err(e) = target.EndDraw(None, None) {
-                    tracing::error!(error = %e, "EndDraw failed");
+                    // Standard D2D recovery: drop the target so the next
+                    // paint recreates it (device-lost / stale target cases).
+                    tracing::error!(error = %e, "EndDraw failed; dropping render target for recreation");
+                    state.target = None;
                 }
             }
             Ok(())
