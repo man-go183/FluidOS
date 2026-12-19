@@ -269,7 +269,7 @@ fn execute_line(
             };
             // Validate the full WIC -> D2D bitmap path synchronously so a
             // broken image FAILs this line instead of vanishing at paint time.
-            preload_image(id, Path::new(t[2]))
+            preload_image(id, &PathBuf::from(t[2]))
                 .map_err(|e| format!("image '{}' failed to load: {e}", t[2]))?;
             push_command(
                 id,
