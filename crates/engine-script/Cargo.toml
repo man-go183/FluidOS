@@ -7,3 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 engine-core = { path = "../engine-core" }
+engine-win = { path = "../engine-win" }
+rquickjs = "0.15"
+serde_json = "1"
+tracing = "0.1"
