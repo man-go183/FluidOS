@@ -10,10 +10,37 @@ fn main() {
 }
 
 fn run() -> CoreResult<()> {
-    let config_path = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("engine.json"));
+    // Args: [--config <path>] [--experience <path>] — plus legacy positional
+    // config path, or a positional .js/folder path to run on startup.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config_path = PathBuf::from("engine.json");
+    let mut experience_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" if i + 1 < args.len() => {
+                config_path = PathBuf::from(&args[i + 1]);
+                i += 2;
+            }
+            "--experience" if i + 1 < args.len() => {
+                experience_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            other => {
+                let candidate = PathBuf::from(other);
+                let is_js = candidate
+                    .extension()
+                    .map(|ext| ext == "js" || ext == "mjs")
+                    .unwrap_or(false);
+                if candidate.is_dir() || is_js {
+                    experience_path = Some(candidate);
+                } else {
+                    config_path = candidate;
+                }
+                i += 1;
+            }
+        }
+    }
 
     // Missing config file = defaults. A present-but-broken file is an error.
     let config = EngineConfig::load_or_default(&config_path)?;
@@ -29,7 +56,23 @@ fn run() -> CoreResult<()> {
         ))
     })?;
 
-    tracing::info!("waiting for a test file: drag a test .txt onto this window to run it (results go to copyable test-log.txt next to the exe)");
+    // Build 2 JS input port: dropped .js files / experience folders run
+    // through engine-script. (.txt drops still use the legacy test runner.)
+    engine_win::set_drop_script_handler(Some(Box::new(|path: PathBuf| {
+        match engine_script::run_dropped(&path) {
+            Ok(()) => tracing::info!(file = %path.display(), "dropped script started"),
+            Err(e) => tracing::error!(file = %path.display(), error = %e, "dropped script failed"),
+        }
+    })));
+
+    if let Some(exp) = &experience_path {
+        match engine_script::run_dropped(exp) {
+            Ok(()) => tracing::info!(experience = %exp.display(), "startup experience running"),
+            Err(e) => tracing::error!(experience = %exp.display(), error = %e, "startup experience failed"),
+        }
+    }
+
+    tracing::info!("ready: drag a .js file or experience folder onto this window to run it (or press F2 for the legacy .txt test runner)");
 
     let options = WindowOptions::default();
     let commands = vec![
@@ -43,7 +86,7 @@ fn run() -> CoreResult<()> {
             color: Color::new(255, 122, 26, 255),
         },
         DrawCommand::Text {
-            content: "Drag a test file onto this window".to_string(),
+            content: "Drag a JS file or experience folder onto this window".to_string(),
             x: 56.0,
             y: 72.0,
             width: 600.0,
@@ -52,7 +95,7 @@ fn run() -> CoreResult<()> {
             color: Color::WHITE,
         },
         DrawCommand::Text {
-            content: "It runs line by line; results are written to test-log.txt next to the exe (selectable/copyable), and echoed to the console.".to_string(),
+            content: "Build 2: dropped .js / experience folders run in QuickJS via the Engine.* API. Script errors appear in this console.".to_string(),
             x: 56.0,
             y: 178.0,
             width: 700.0,
@@ -61,7 +104,7 @@ fn run() -> CoreResult<()> {
             color: Color::new(203, 213, 225, 255),
         },
         DrawCommand::Text {
-            content: "Edit the test file any time and drop it again - no rebuild needed. Close this window to exit.".to_string(),
+            content: "Edit the script any time and drop it again - no rebuild needed. Close this window to exit.".to_string(),
             x: 56.0,
             y: 244.0,
             width: 700.0,
