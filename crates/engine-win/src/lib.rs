@@ -445,17 +445,6 @@ mod platform {
             if needs_layered {
                 apply_alpha(hwnd, options.alpha)?;
             }
-            // Create the D2D render target eagerly, outside any WM_PAINT.
-            // Targets first created inside paint presented blank frames in
-            // Build 1 testing (main/circle stayed white/grey while the one
-            // window preloaded outside paint rendered correctly).
-            WINDOWS.with(|cell| {
-                if let Some(state) = cell.borrow_mut().get_mut(&id) {
-                    if let Err(e) = ensure_target(state) {
-                        tracing::error!(window_id = id.0, error = %e, "initial render target creation failed");
-                    }
-                }
-            });
             if options.visible {
                 ShowWindow(hwnd, SW_SHOW);
                 // No UpdateWindow here: a synchronous paint now would present
@@ -463,6 +452,18 @@ mod platform {
                 // The first natural paint (queued by WS_VISIBLE) already
                 // invalidates the client area.
             }
+            // Create the D2D render target eagerly, outside any WM_PAINT and
+            // after the window is shown. Targets first created inside paint
+            // presented blank frames in Build 1 testing (main/circle stayed
+            // white/grey while the one window preloaded outside paint —
+            // after ShowWindow — rendered correctly).
+            WINDOWS.with(|cell| {
+                if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                    if let Err(e) = ensure_target(state) {
+                        tracing::error!(window_id = id.0, error = %e, "initial render target creation failed");
+                    }
+                }
+            });
             tracing::info!(window_id = id.0, title = %options.title, "window created PASS");
             Ok(id)
         }
@@ -759,6 +760,8 @@ mod platform {
             let target = factory
                 .CreateHwndRenderTarget(&target_props, &hwnd_props)
                 .map_err(|e| err(format!("CreateHwndRenderTarget failed: {e}")))?;
+            let size = target.GetSize();
+            tracing::info!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
             state.target = Some(target.clone());
             Ok(target)
         }
@@ -853,7 +856,8 @@ mod platform {
 
             let target = ensure_target(state)?;
             let commands = state.commands.clone();
-            tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), "paint");
+            let target_size = target.GetSize();
+            tracing::info!(hwnd = hwnd.0 as isize, commands = commands.len(), target_width = target_size.width, target_height = target_size.height, "paint");
 
             unsafe {
                 target.BeginDraw();
