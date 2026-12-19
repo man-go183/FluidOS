@@ -227,13 +227,15 @@ mod platform {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM, HWND};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM, HWND};
     use windows::Win32::Graphics::Direct2D::{
-        D2D1CreateFactory, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-        D2D1_COLOR_F, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-        D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_POINT_2F, D2D1_PRESENT_OPTIONS_NONE,
-        D2D1_RECT_F, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_SIZE_U,
-        ID2D1Factory, ID2D1HwndRenderTarget, ID2D1Bitmap,
+        D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE,
+        D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+        D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Bitmap,
+        ID2D1Factory, ID2D1HwndRenderTarget,
+    };
+    use windows::Win32::Graphics::Direct2D::Common::{
+        D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
@@ -245,11 +247,11 @@ mod platform {
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICDecodeMetadataCacheOnDemand,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::Shell::Common::{
+    use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
@@ -310,7 +312,7 @@ mod platform {
         }
         unsafe {
             let hinstance: HINSTANCE = GetModuleHandleW(None)
-                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
+                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?.into();
             let class_name = w!("FluidOSWindow");
             let window_class = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
@@ -348,11 +350,11 @@ mod platform {
                         diameter,
                         diameter,
                     );
-                    SetWindowRgn(hwnd, Some(region), true);
+                    SetWindowRgn(hwnd, region, true);
                 }
                 WindowShape::Ellipse => {
                     let region = CreateEllipticRgn(0, 0, width as i32 + 1, height as i32 + 1);
-                    SetWindowRgn(hwnd, Some(region), true);
+                    SetWindowRgn(hwnd, region, true);
                 }
             }
         }
@@ -360,7 +362,7 @@ mod platform {
 
     fn apply_alpha(hwnd: HWND, alpha: u8) -> CoreResult<()> {
         unsafe {
-            SetLayeredWindowAttributes(hwnd, Default::default(), alpha, LWA_ALPHA)
+            SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
                 .map_err(|e| err(format!("SetLayeredWindowAttributes failed (alpha={alpha}): {e}")))?;
             Ok(())
         }
@@ -379,7 +381,7 @@ mod platform {
         ensure_class()?;
         unsafe {
             let hinstance: HINSTANCE = GetModuleHandleW(None)
-                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?;
+                .map_err(|e| err(format!("GetModuleHandleW failed: {e}")))?.into();
 
             let mut ex_style = WINDOW_EX_STYLE(0);
             if options.style == WindowStyle::Borderless {
@@ -621,22 +623,17 @@ mod platform {
     fn handle_drop(wparam: WPARAM) {
         unsafe {
             let hdrop = HDROP(wparam.0 as *mut std::ffi::c_void);
-            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None, 0);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
             if count > 1 {
                 tracing::warn!(count, "multiple files dropped; running only the first");
             }
-            let len = DragQueryFileW(hdrop, 0, None, 0);
+            let len = DragQueryFileW(hdrop, 0, None);
             if len == 0 {
                 DragFinish(hdrop);
                 return;
             }
             let mut buffer = vec![0u16; (len + 1) as usize];
-            let copied = DragQueryFileW(
-                hdrop,
-                0,
-                Some(windows::core::PWSTR(buffer.as_mut_ptr())),
-                len + 1,
-            );
+            let copied = DragQueryFileW(hdrop, 0, Some(&mut buffer));
             DragFinish(hdrop);
             if copied == 0 {
                 tracing::warn!("dropped file path was empty");
@@ -668,7 +665,7 @@ mod platform {
         });
         if let (Some(options), Some(target)) = (options, target) {
             apply_shape(hwnd, &options, width, height);
-            let _ = unsafe { target.Resize(&D2D1_SIZE_U { width, height }) };
+            let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
         }
     }
 
@@ -776,9 +773,9 @@ mod platform {
                     .map_err(|e| err(format!("WIC factory failed: {e}")))?;
             let decoder = factory
                 .CreateDecoderFromFilename(
-                    &PCWSTR(wide.as_ptr()),
+                    PCWSTR(wide.as_ptr()),
                     None,
-                    0x8000_0000,
+                    windows::Win32::Foundation::GENERIC_ACCESS_RIGHTS(0x8000_0000),
                     WICDecodeMetadataCacheOnDemand,
                 )
                 .map_err(|e| err(format!("WIC decoder failed for {}: {e}", path.display())))?;
@@ -789,7 +786,7 @@ mod platform {
                 .CreateFormatConverter()
                 .map_err(|e| err(format!("WIC CreateFormatConverter failed: {e}")))?;
             converter
-                .Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0)
+                .Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
                 .map_err(|e| err(format!("WIC converter Initialize failed: {e}")))?;
             let bitmap = target
                 .CreateBitmapFromWicBitmap(&converter, None)
@@ -819,7 +816,7 @@ mod platform {
                         DrawCommand::FillRectangle { x, y, width, height, color } => {
                             match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
                                 Ok(brush) => target.FillRectangle(
-                                    &D2D1_RECT_F {
+                                    &D2D_RECT_F {
                                         left: *x,
                                         top: *y,
                                         right: x + width,
@@ -834,7 +831,7 @@ mod platform {
                             match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
                                 Ok(brush) => target.FillRoundedRectangle(
                                     &D2D1_ROUNDED_RECT {
-                                        rect: D2D1_RECT_F {
+                                        rect: D2D_RECT_F {
                                             left: *x,
                                             top: *y,
                                             right: x + width,
@@ -852,7 +849,7 @@ mod platform {
                             match target.CreateSolidColorBrush(&color_to_d2d(*color), None) {
                                 Ok(brush) => target.FillEllipse(
                                     &D2D1_ELLIPSE {
-                                        center: D2D1_POINT_2F { x: *cx, y: *cy },
+                                        point: D2D_POINT_2F { x: *cx, y: *cy },
                                         radiusX: *radius_x,
                                         radiusY: *radius_y,
                                     },
@@ -882,7 +879,7 @@ mod platform {
                             if let Some(bitmap) = state.images.get(path) {
                                 target.DrawBitmap(
                                     bitmap,
-                                    Some(&D2D1_RECT_F {
+                                    Some(&D2D_RECT_F {
                                         left: *x,
                                         top: *y,
                                         right: x + width,
@@ -935,11 +932,10 @@ mod platform {
                 .CreateSolidColorBrush(&color_to_d2d(color), None)
                 .map_err(|e| err(format!("text brush failed: {e}")))?;
             target.DrawTextLayout(
-                D2D1_POINT_2F { x, y },
+                D2D_POINT_2F { x, y },
                 &layout,
                 &brush,
                 D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
             );
             Ok(())
         }
