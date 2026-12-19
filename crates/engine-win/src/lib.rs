@@ -605,7 +605,7 @@ mod platform {
                 lpstrFile: PWSTR(filename.as_mut_ptr()),
                 nMaxFile: filename.len() as u32,
                 lpstrTitle: w!("Select test file"),
-                flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+                Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
                 ..Default::default()
             };
             if GetOpenFileNameW(&mut ofn).as_bool() {
