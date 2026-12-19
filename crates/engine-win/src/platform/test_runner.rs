@@ -7,9 +7,9 @@
 //! requires a rebuild. Build 2 replaces this parser with the JS engine.
 
 use super::{
-    close_window, create_window, err, get_hwnd, set_alpha, set_click_through, set_position,
-    set_size, CoreResult, DrawCommand, TestReport, WindowId, WindowOptions, WindowShape,
-    WindowStyle, WINDOWS,
+    close_window, create_window, err, get_hwnd, preload_image, set_alpha, set_click_through,
+    set_position, set_size, CoreResult, DrawCommand, TestReport, WindowId, WindowOptions,
+    WindowShape, WindowStyle, WINDOWS,
 };
 use std::collections::HashMap;
 use std::io::Write;
@@ -267,6 +267,10 @@ fn execute_line(
             } else {
                 1.0
             };
+            // Validate the full WIC -> D2D bitmap path synchronously so a
+            // broken image FAILs this line instead of vanishing at paint time.
+            preload_image(id, Path::new(t[2]))
+                .map_err(|e| format!("image '{}' failed to load: {e}", t[2]))?;
             push_command(
                 id,
                 DrawCommand::Image {
@@ -278,7 +282,7 @@ fn execute_line(
                     opacity,
                 },
             )?;
-            Ok(format!("drew image '{}' on '{}'", t[2], t[1]))
+            Ok(format!("loaded + drew image '{}' on '{}'", t[2], t[1]))
         }
         "set_alpha" => {
             need(&t, 3, "set_alpha <name> 0..255")?;
