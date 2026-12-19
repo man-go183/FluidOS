@@ -11,5 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 engine-core = { path = "../engine-core" }
+engine-script = { path = "../engine-script" }
 engine-win = { path = "../engine-win" }
 tracing = "0.1"
