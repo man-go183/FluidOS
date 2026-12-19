@@ -753,7 +753,7 @@ mod platform {
     /// Synchronously decode + create the D2D bitmap for `path` on window `id`
     /// and cache it, so failures surface immediately (test runner) instead of
     /// being swallowed as a paint-time warning. Render reuses the cache.
-    fn preload_image(id: WindowId, path: &Path) -> CoreResult<()> {
+    fn preload_image(id: WindowId, path: &PathBuf) -> CoreResult<()> {
         WINDOWS.with(|cell| {
             let mut map = cell.borrow_mut();
             let state = map
@@ -763,8 +763,8 @@ mod platform {
                 return Ok(());
             }
             let target = ensure_target(state)?;
-            let bitmap = load_bitmap(&target, &path.to_path_buf())?;
-            state.images.insert(path.to_path_buf(), bitmap);
+            let bitmap = load_bitmap(&target, path)?;
+            state.images.insert(path.clone(), bitmap);
             Ok(())
         })
     }
