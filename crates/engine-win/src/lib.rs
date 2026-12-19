@@ -246,7 +246,7 @@ mod platform {
         SetWindowRgn, UpdateWindow,
     };
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICImagingFactory,
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
         WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -750,6 +750,25 @@ mod platform {
         }
     }
 
+    /// Synchronously decode + create the D2D bitmap for `path` on window `id`
+    /// and cache it, so failures surface immediately (test runner) instead of
+    /// being swallowed as a paint-time warning. Render reuses the cache.
+    fn preload_image(id: WindowId, path: &Path) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map
+                .get_mut(&id)
+                .ok_or_else(|| err(format!("preload_image: window {id:?} not found")))?;
+            if state.images.contains_key(path) {
+                return Ok(());
+            }
+            let target = ensure_target(state)?;
+            let bitmap = load_bitmap(&target, &path.to_path_buf())?;
+            state.images.insert(path.to_path_buf(), bitmap);
+            Ok(())
+        })
+    }
+
     fn ensure_dwrite(state: &mut NativeWindow) -> CoreResult<IDWriteFactory> {
         if let Some(factory) = &state.dwrite {
             return Ok(factory.clone());
@@ -786,7 +805,7 @@ mod platform {
                 .CreateFormatConverter()
                 .map_err(|e| err(format!("WIC CreateFormatConverter failed: {e}")))?;
             converter
-                .Initialize(&frame, &GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
+                .Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)
                 .map_err(|e| err(format!("WIC converter Initialize failed: {e}")))?;
             let bitmap = target
                 .CreateBitmapFromWicBitmap(&converter, None)
