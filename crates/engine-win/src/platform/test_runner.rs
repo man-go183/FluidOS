@@ -106,6 +106,10 @@ pub fn run_test_file(path: &Path) -> CoreResult<TestReport> {
         }
     }
 
+    // Present a deterministic final frame for every window created by this
+    // run, regardless of when the message loop would next dispatch WM_PAINT.
+    super::repaint_all();
+
     log.line(format!(
         "SUMMARY passed={} failed={} (copyable log: {})",
         log.passed,
@@ -244,7 +248,7 @@ fn execute_line(
         "text" => {
             need(&t, 8, "text <name> X Y W H SIZE #RRGGBB <words...>")?;
             let (_, id) = lookup(windows, t[1])?;
-            let content = t[7..].join(" ");
+            let content = t[8..].join(" ");
             push_command(
                 id,
                 DrawCommand::Text {
@@ -254,7 +258,7 @@ fn execute_line(
                     width: parse_f32(t[4], "W")?,
                     height: parse_f32(t[5], "H")?,
                     size: parse_f32(t[6], "SIZE")?,
-                    color: parse_color(t[6])?,
+                    color: parse_color(t[7])?,
                 },
             )?;
             Ok(format!("drew text on '{}'", t[1]))
