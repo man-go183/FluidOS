@@ -1214,8 +1214,8 @@ fn screenshot_bmp_region(path: &Path, region_x: i32, region_y: i32, region_w: i3
         let (src_x, src_y, width, height) = if region_w > 0 && region_h > 0 {
             let x0 = region_x.clamp(0, screen_w - 1);
             let y0 = region_y.clamp(0, screen_h - 1);
-            let x1 = (region_x + region_w).clamp(x0 + 1, screen_w);
-            let y1 = (region_y + region_h).clamp(y0 + 1, screen_h);
+            let x1 = region_x.saturating_add(region_w).clamp(x0 + 1, screen_w);
+            let y1 = region_y.saturating_add(region_h).clamp(y0 + 1, screen_h);
             (x0, y0, x1 - x0, y1 - y0)
         } else {
             (0, 0, screen_w, screen_h)
@@ -1227,7 +1227,12 @@ fn screenshot_bmp_region(path: &Path, region_x: i32, region_y: i32, region_w: i3
             return Err("CreateCompatibleBitmap failed".to_string());
         }
         let _ = SelectObject(mem_dc, bitmap);
-        BitBlt(mem_dc, 0, 0, width, height, screen_dc, src_x, src_y, SRCCOPY).map_err(|e| e.to_string())?;
+        if let Err(e) = BitBlt(mem_dc, 0, 0, width, height, screen_dc, src_x, src_y, SRCCOPY) {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err(e.to_string());
+        }
         let mut info: BITMAPINFO = core::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = width;
@@ -2022,9 +2027,10 @@ fn bluetooth_list() -> Result<Vec<String>, String> {
 }
 
 /// Poll a WinRT async operation to completion (5s cap), then GetResults.
-fn block_on_op<T>(op: windows_core::IAsyncOperation<T>) -> Result<T, String>
+/// (In windows 0.58, IAsyncOperation lives in windows::Foundation, not windows_core.)
+fn block_on_op<T>(op: windows::Foundation::IAsyncOperation<T>) -> Result<T, String>
 where
-    T: windows_core::RuntimeType,
+    T: windows_core::RuntimeType + 'static,
 {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {

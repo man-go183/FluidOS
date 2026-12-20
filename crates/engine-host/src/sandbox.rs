@@ -287,17 +287,27 @@ pub fn spawn_restricted(
                 &mut sid_size,
             )
             .map_err(|e| format!("CreateWellKnownSid(Low) failed: {e}"))?;
+            // TokenIntegrityLevel needs room for the label struct PLUS the
+            // SID itself; passing only size_of::<TOKEN_MANDATORY_LABEL>()
+            // fails with ERROR_INVALID_PARAMETER.
+            let total = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + sid_size as usize;
+            let mut label_buffer = vec![0u8; total];
             let label = TOKEN_MANDATORY_LABEL {
                 Label: SID_AND_ATTRIBUTES {
                     Sid: PSID(sid_buffer.as_mut_ptr() as *mut c_void),
                     Attributes: 0x20, // SE_GROUP_INTEGRITY
                 },
             };
+            std::ptr::copy_nonoverlapping(
+                &label as *const TOKEN_MANDATORY_LABEL as *const u8,
+                label_buffer.as_mut_ptr(),
+                std::mem::size_of::<TOKEN_MANDATORY_LABEL>(),
+            );
             SetTokenInformation(
                 restricted_token,
                 TokenIntegrityLevel,
-                &label as *const TOKEN_MANDATORY_LABEL as *const c_void,
-                std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+                label_buffer.as_ptr() as *const c_void,
+                total as u32,
             )
             .map_err(|e| format!("SetTokenInformation(TokenIntegrityLevel) failed: {e}"))
         })();

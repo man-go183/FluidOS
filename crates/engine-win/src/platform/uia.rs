@@ -155,7 +155,7 @@ fn kind_of(element: &super::UiElement) -> UiElementKind {
 fn screen_rect(hwnd: HWND, element: &super::UiElement) -> UiaRect {
     unsafe {
         let mut origin = POINT { x: 0, y: 0 };
-        let _ = windows::Win32::UI::WindowsAndMessaging::ClientToScreen(hwnd, &mut origin);
+        let _ = windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin);
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 };
         UiaRect {
@@ -397,7 +397,7 @@ unsafe extern "system" fn element_provider_from_point(
     };
     unsafe {
         let mut point = POINT { x: x as i32, y: y as i32 };
-        let _ = windows::Win32::UI::WindowsAndMessaging::ScreenToClient(hwnd, &mut point);
+        let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
         let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
         let scale = if dpi == 0 { 1.0f32 } else { dpi as f32 / 96.0 };
         let (px, py) = (point.x as f32 / scale, point.y as f32 / scale);

@@ -32,7 +32,7 @@
     var loading = false;
     window.fluidosSetContent = function (text, language) {
       loading = true;
-      monaco.editor.setModelLanguage(editor.getModel(), language || 'plaintext');
+      try { monaco.editor.setModelLanguage(editor.getModel(), language || 'plaintext'); } catch (e) {}
       editor.setValue(text || '');
       loading = false;
     };

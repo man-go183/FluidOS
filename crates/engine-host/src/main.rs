@@ -123,7 +123,7 @@ fn read_edit_text(hwnd_usize: usize) -> String {
 fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
             JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
@@ -131,10 +131,10 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
             JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         };
         use windows_core::PCWSTR;
-        let job = CreateJobObjectW(None, PCWSTR::null());
-        if job.is_invalid() {
-            return false;
-        }
+        let job = match CreateJobObjectW(None, PCWSTR::null()) {
+            Ok(job) => job,
+            Err(_) => return false,
+        };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -147,9 +147,10 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
             &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
-        if ok.as_bool() {
+        if ok.is_ok() {
             AssignProcessToJobObject(job, HANDLE(process_raw)).is_ok()
         } else {
+            let _ = CloseHandle(job);
             false
         }
     }
@@ -165,7 +166,7 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
 fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Graphics::Gdi::HICON;
+        use windows::Win32::UI::WindowsAndMessaging::HICON;
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW,
         };
@@ -2967,7 +2968,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             // WebView2 needs an STA apartment on this thread.
             let _ = windows::Win32::System::Com::CoInitializeEx(
                 None,
-                windows::Win32::System::Com::COINIT_APARTMENTTHREATED,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
             );
         }
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
@@ -3793,6 +3794,10 @@ unsafe extern "system" fn editor_proc(
                         let Some(relative) = state.current.clone() else {
                             return LRESULT(0);
                         };
+                        if is_binary_file(&relative) {
+                            editor_set_status(hwnd, "Binary file — saving disabled (would overwrite the file)");
+                            return LRESULT(0);
+                        }
                         let text = if let Some(web) = state.web.as_ref() {
                             web.content
                                 .lock()
