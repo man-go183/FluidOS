@@ -139,11 +139,65 @@ dispatched to JS first); F2 still opens the legacy `.txt` picker. System
 capabilities (battery, volume, media control, …) are planned as `Engine.system.*`
 selected integrations after the core API.
 
+## Build 3 — product shell (supervisor, launcher, editor, permissions, system APIs)
+
+Running `fluidos.exe` with no arguments starts the **supervisor**: a launcher
+window lists experiences found in the `Experiences` folder next to the exe
+(folders containing `experience.json` and/or `main.js`, plus loose `.js`
+files). Each experience runs in its **own runtime process**
+(`fluidos.exe --runtime <path> --pipe <name>`); the supervisor spawns and
+stops them (Launch/Stop buttons, double-click a row, or drag a folder/`.js`
+onto the launcher). Supervisor ↔ runtime communicate over a named pipe
+(heartbeat `PONG`s + lifecycle); each runtime’s stdout/stderr is captured to
+`data/<experience>/supervisor.log`. If the supervisor exits it stops all
+runtimes; if the supervisor dies unexpectedly, runtimes notice the broken
+pipe and exit (no orphans).
+
+- **Closing windows:** Esc is a normal key event for the experience to handle
+  — the engine never force-closes on Esc. Experience windows close when the
+  experience calls `close()`, or from the launcher’s Stop. There is no
+  persistent console window in normal use; diagnostics go to log files.
+- **Editor:** *Edit* on a folder experience opens the built-in editor
+  (file list + code text area). **Save writes the file; Restart stops the
+  running experience and starts it again from the saved files** — saving
+  never reloads anything by itself.
+- **Permissions:** system capabilities must be declared in `experience.json`:
+  `"permissions": ["battery", "volume", ...]`. First use of a declared
+  capability prompts once (“Allow …?”) and is remembered per experience in
+  `data/<experience>/permissions.json`. Undeclared capabilities are denied
+  with a JS error. Single `.js` files (no manifest) go through the same
+  one-time prompt.
+- **System APIs (`Engine.system.*`, all permission-gated):**
+
+```js
+Engine.system.battery();        // {percent: number|null, charging, acOnline, saver}
+Engine.system.volume();         // 0..1 master volume
+Engine.system.setVolume(0.5);
+Engine.system.volumeUp(); Engine.system.volumeDown(); Engine.system.mute();
+Engine.system.mediaPlayPause(); Engine.system.mediaNext();
+Engine.system.mediaPrevious(); Engine.system.mediaStop();
+Engine.system.clipboardGet();   // string | null
+Engine.system.clipboardSet("text");
+Engine.system.cpu();            // percent 0..100 (since previous call)
+Engine.system.memory();         // {totalMB, availableMB, loadPercent}
+Engine.system.disk();           // {freeMB, totalMB} for C:\ (path optional)
+Engine.system.notify("Title", "Body");
+Engine.system.screenshot();     // saves BMP next to the script, returns its path
+Engine.system.openUrl("https://example.com");
+```
+
+Capabilities: `battery`, `volume`, `media`, `clipboard`, `stats`, `notify`,
+`screenshot`, `shell`.
+
+- **Legacy direct mode still works:** `fluidos.exe <path-to.js-or-folder>`
+  runs the experience in-process (Build 2 behaviour, old host window).
+
 ## Planned builds
 
 1. **Native layer (done, proven)** — windows + rendering + external test runner.
-2. **Scripting layer (this build)** — QuickJS, public `Engine.*` API, experiences +
+2. **Scripting layer (done, proven)** — QuickJS, public `Engine.*` API, experiences +
    storage (single-process). The JS input port replaces the text test-file
    parser; native APIs underneath stay.
-3. **Product shell** — supervisor/process-per-experience + IPC, launcher,
-   editor (save != reload until explicit reload), permissions, releases.
+3. **Product shell (this build)** — supervisor/process-per-experience + named-pipe IPC,
+   launcher, built-in editor (explicit Save; Restart applies saved files),
+   permissions, `Engine.system.*`, releases.
