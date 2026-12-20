@@ -865,7 +865,7 @@ fn screenshot_bmp(path: &Path) -> Result<(), String> {
             &mut info,
             DIB_RGB_COLORS,
         );
-        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteObject(bitmap);
         let _ = DeleteDC(mem_dc);
         let _ = ReleaseDC(None, screen_dc);
         let data_size = pixels.len() as u32;
@@ -935,8 +935,7 @@ fn make_system_object<'js>(
             require_permission(&ctx, &volume_state, "volume")?;
             let endpoint =
                 audio_endpoint_volume().map_err(|m| js_err(&ctx, &format!("volume failed: {m}")))?;
-            endpoint
-                .GetMasterVolumeLevelScalar()
+            unsafe { endpoint.GetMasterVolumeLevelScalar() }
                 .map_err(|e| js_err(&ctx, &format!("volume failed: {e}")))
         })?,
     )?;
@@ -948,32 +947,34 @@ fn make_system_object<'js>(
             require_permission(&ctx, &set_volume_state, "volume")?;
             let endpoint = audio_endpoint_volume()
                 .map_err(|m| js_err(&ctx, &format!("setVolume failed: {m}")))?;
-            endpoint
-                .SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())
+            unsafe { endpoint.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null()) }
                 .map_err(|e| js_err(&ctx, &format!("setVolume failed: {e}")))
         })?,
     )?;
 
+    let volume_up_state = state.clone();
     obj.set(
         "volumeUp",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
-            require_permission(&ctx, &volume_state, "volume")?;
+            require_permission(&ctx, &volume_up_state, "volume")?;
             send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_UP);
             Ok(())
         })?,
     )?;
+    let volume_down_state = state.clone();
     obj.set(
         "volumeDown",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
-            require_permission(&ctx, &volume_state, "volume")?;
+            require_permission(&ctx, &volume_down_state, "volume")?;
             send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_DOWN);
             Ok(())
         })?,
     )?;
+    let mute_state = state.clone();
     obj.set(
         "mute",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
-            require_permission(&ctx, &volume_state, "volume")?;
+            require_permission(&ctx, &mute_state, "volume")?;
             send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_MUTE);
             Ok(())
         })?,
