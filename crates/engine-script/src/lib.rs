@@ -45,9 +45,6 @@ struct ScriptState {
     base_dir: PathBuf,
     storage_path: PathBuf,
     grants_path: PathBuf,
-    /// Capabilities declared in experience.json (folder experiences only).
-    permissions: Vec<String>,
-    has_manifest: bool,
     /// Most recently created window (used as notify balloon owner).
     last_window: std::sync::Mutex<Option<WindowId>>,
 }
@@ -612,20 +609,6 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn capability_description(capability: &str) -> &'static str {
-    match capability {
-        "battery" => "read your battery level and charging state",
-        "volume" => "read or change your system volume",
-        "media" => "send media playback keys (play/pause/next/previous)",
-        "clipboard" => "read or write the clipboard",
-        "stats" => "read CPU, memory and disk usage",
-        "notify" => "show system notifications",
-        "screenshot" => "capture a screenshot of the screen",
-        "shell" => "open URLs or files with the default app",
-        _ => "use a system capability",
-    }
-}
-
 fn load_grants(path: &Path) -> Vec<String> {
     std::fs::read_to_string(path)
         .ok()
@@ -633,58 +616,19 @@ fn load_grants(path: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn save_grants(path: &Path, grants: &[String]) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| err(format!("cannot create grants dir {}: {e}", parent.display())))?;
-    }
-    let text = serde_json::to_string(&grants.to_vec())
-        .map_err(|e| err(format!("cannot serialise grants: {e}")))?;
-    std::fs::write(path, text)
-        .map_err(|e| err(format!("cannot write grants {}: {e}", path.display())))
-}
-
-/// Gate a system capability: persisted grant wins; a folder experience must
-/// declare the capability in experience.json; otherwise ask the user once
-/// (remembered per experience in data/<name>/permissions.json).
+/// Gate a system capability. The per-experience permission toggles
+/// (data/<name>/permissions.json, flipped in the launcher) are the single
+/// source of truth: a capability runs only while its toggle is on.
 fn require_permission(ctx: &Ctx, state: &ScriptState, capability: &str) -> Result<(), Error> {
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
-    use windows_core::PCWSTR;
-
     if load_grants(&state.grants_path).iter().any(|g| g == capability) {
-        return Ok(());
-    }
-    if state.has_manifest && !state.permissions.iter().any(|p| p == capability) {
-        return Err(js_err(
-            ctx,
-            &format!(
-                "permission '{capability}' was not declared in experience.json permissions"
-            ),
-        ));
-    }
-    let text = wide(&format!(
-        "Experience \"{}\" wants to {}.\n\nCapability: {}\n\nAllow it? FluidOS will remember this choice for this experience.",
-        state.name,
-        capability_description(capability),
-        capability
-    ));
-    let caption = wide("FluidOS permission");
-    let answer = unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR(text.as_ptr()),
-            PCWSTR(caption.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION,
-        )
-    };
-    if answer == IDYES {
-        let mut grants = load_grants(&state.grants_path);
-        grants.push(capability.to_string());
-        save_grants(&state.grants_path, &grants)
-            .map_err(|e| js_err(ctx, &format!("cannot save permission grant: {e}")))?;
         Ok(())
     } else {
-        Err(js_err(ctx, &format!("permission denied: {capability}")))
+        Err(js_err(
+            ctx,
+            &format!(
+                "permission '{capability}' is turned off for this experience - enable it in the FluidOS launcher"
+            ),
+        ))
     }
 }
 
@@ -1376,7 +1320,7 @@ fn storage_path_for(name: &str) -> PathBuf {
     exe_dir.join("data").join(sanitize_name(name)).join("storage.json")
 }
 
-fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<String>, bool)> {
+fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
     if path.is_dir() {
         let base_dir = path.to_path_buf();
         let mut name = base_dir
@@ -1384,10 +1328,8 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<Strin
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "experience".to_string());
         let mut entry_name = "main.js".to_string();
-        let mut permissions: Vec<String> = Vec::new();
         let manifest = base_dir.join("experience.json");
-        let has_manifest = manifest.exists();
-        if has_manifest {
+        if manifest.exists() {
             let text = std::fs::read_to_string(&manifest).map_err(|e| {
                 err(format!("cannot read manifest {}: {e}", manifest.display()))
             })?;
@@ -1401,15 +1343,9 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<Strin
                         break;
                     }
                 }
-                if let Some(list) = value.get("permissions").and_then(|v| v.as_array()) {
-                    permissions = list
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect();
-                }
             }
         }
-        Ok((name, base_dir.clone(), base_dir.join(entry_name), permissions, has_manifest))
+        Ok((name, base_dir.clone(), base_dir.join(entry_name)))
     } else {
         let base_dir = path
             .parent()
@@ -1419,7 +1355,7 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<Strin
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "experience".to_string());
-        Ok((name, base_dir, path.to_path_buf(), Vec::new(), false))
+        Ok((name, base_dir, path.to_path_buf()))
     }
 }
 
@@ -1427,7 +1363,7 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<Strin
 /// running script (its JS context, timers and handlers are dropped).
 /// Called on the UI thread (from drag-drop, CLI args).
 pub fn run_dropped(path: &Path) -> CoreResult<()> {
-    let (name, base_dir, entry, permissions, has_manifest) = resolve_entry(path)?;
+    let (name, base_dir, entry) = resolve_entry(path)?;
     let source = std::fs::read_to_string(&entry)
         .map_err(|e| err(format!("cannot read script {}: {e}", entry.display())))?;
     let storage_path = storage_path_for(&name);
@@ -1437,8 +1373,6 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         base_dir,
         storage_path,
         grants_path,
-        permissions,
-        has_manifest,
         last_window: std::sync::Mutex::new(None),
     });
 
