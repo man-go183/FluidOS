@@ -301,6 +301,12 @@ pub enum UiEventKind {
     /// Cross-thread app message (WM_USER+2137); `key_code` carries the code.
     /// Used by the supervisor to receive commands from the editor thread.
     AppMessage,
+    /// Global hotkey (WM_HOTKEY); `key_code` carries the registered hotkey id.
+    HotKey,
+    /// Tray icon callback (registered callback message); `key_code` carries
+    /// the mouse message (low word of lparam, e.g. WM_LBUTTONUP), `x`
+    /// carries the tray icon id (wparam).
+    TrayCallback,
 }
 
 /// Input event dispatched to the registered handler on the UI thread.
@@ -322,6 +328,10 @@ pub struct UiEvent {
 pub type UiEventHandler = Box<dyn FnMut(UiEvent) + Send>;
 pub type TickHandler = Box<dyn FnMut() + Send>;
 pub type DropScriptHandler = Box<dyn FnMut(std::path::PathBuf) + Send>;
+/// Close-veto handler: return true from WM_CLOSE to keep the window alive
+/// (the handler is responsible for hiding it if anything). Windows without
+/// a veto (or when no handler is registered) close normally.
+pub type CloseVetoHandler = Box<dyn FnMut(WindowId) -> bool + Send>;
 
 /// Register (or clear, with `None`) the UI-event handler. Invoked on the
 /// UI thread from the window procedure — safe to call JS bindings there.
@@ -348,6 +358,50 @@ pub fn set_drop_script_handler(handler: Option<DropScriptHandler>) {
     platform::set_drop_script_handler(handler);
     #[cfg(not(windows))]
     let _ = handler;
+}
+
+/// Register (or clear) the WM_CLOSE veto handler. Returning true keeps the
+/// window (supervisor launcher hides itself instead of exiting).
+pub fn set_close_veto_handler(handler: Option<CloseVetoHandler>) {
+    #[cfg(windows)]
+    platform::set_close_veto_handler(handler);
+    #[cfg(not(windows))]
+    let _ = handler;
+}
+
+/// Show or hide a window without destroying it.
+pub fn set_visible(id: WindowId, visible: bool) -> CoreResult<()> {
+    #[cfg(windows)]
+    return platform::set_visible(id, visible);
+    #[cfg(not(windows))]
+    {
+        let _ = (id, visible);
+        Ok(())
+    }
+}
+
+/// Register a global hotkey (id 1) for a window: `modifiers` is a
+/// HOT_KEY_MODIFIERS bitmask (MOD_CONTROL=2, MOD_ALT=1, MOD_SHIFT=4,
+/// MOD_WIN=8), `vk` a virtual-key code. Fires as UiEventKind::HotKey.
+pub fn register_hotkey(id: WindowId, modifiers: u32, vk: u32) -> CoreResult<()> {
+    #[cfg(windows)]
+    return platform::register_hotkey(id, modifiers, vk);
+    #[cfg(not(windows))]
+    {
+        let _ = (id, modifiers, vk);
+        Ok(())
+    }
+}
+
+/// Unregister the global hotkey (id 1) previously registered for a window.
+pub fn unregister_hotkey(id: WindowId) -> CoreResult<()> {
+    #[cfg(windows)]
+    return platform::unregister_hotkey(id);
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -391,15 +445,16 @@ mod platform {
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HOT_KEY_MODIFIERS,
         GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
         CS_VREDRAW,
         GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY,
-        WM_DROPFILES, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        RegisterHotKey, UnregisterHotKey, WM_CLOSE, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+        WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST,
+        SW_HIDE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
 
@@ -427,6 +482,7 @@ mod platform {
         static EVENT_HANDLER: RefCell<Option<UiEventHandler>> = const { RefCell::new(None) };
         static TICK_HANDLER: RefCell<Option<TickHandler>> = const { RefCell::new(None) };
         static DROP_SCRIPT_HANDLER: RefCell<Option<DropScriptHandler>> = const { RefCell::new(None) };
+        static CLOSE_VETO_HANDLER: RefCell<Option<super::CloseVetoHandler>> = const { RefCell::new(None) };
     }
 
     fn err(message: String) -> CoreError {
@@ -708,6 +764,40 @@ mod platform {
             DestroyWindow(hwnd);
         }
         tracing::info!(window_id = id.0, "window closed PASS");
+        Ok(())
+    }
+
+    pub fn set_close_veto_handler(handler: Option<super::CloseVetoHandler>) {
+        CLOSE_VETO_HANDLER.with(|cell| *cell.borrow_mut() = handler);
+    }
+
+    pub fn set_visible(id: WindowId, visible: bool) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.visible = visible;
+            }
+        });
+        Ok(())
+    }
+
+    pub fn register_hotkey(id: WindowId, modifiers: u32, vk: u32) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            RegisterHotKey(hwnd, 1, HOT_KEY_MODIFIERS(modifiers), vk)
+                .map_err(|e| err(format!("RegisterHotKey failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn unregister_hotkey(id: WindowId) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        unsafe {
+            UnregisterHotKey(hwnd, 1).map_err(|e| err(format!("UnregisterHotKey failed: {e}")))?;
+        }
         Ok(())
     }
 
@@ -1005,6 +1095,45 @@ mod platform {
             crate::APP_MESSAGE => {
                 // WM_USER+2137: cross-thread app message (e.g. editor -> supervisor).
                 dispatch_ui_event(hwnd, UiEventKind::AppMessage, 0, 0, 0, wparam.0 as u32, '\0');
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                // Vetoable close: the registered handler decides (supervisor
+                // launcher hides itself so experiences keep running). No
+                // handler (or false) falls through to the default destroy.
+                let window_id = WINDOWS.with(|cell| {
+                    cell.borrow()
+                        .iter()
+                        .find(|(_, state)| state.hwnd == hwnd)
+                        .map(|(id, _)| *id)
+                });
+                let vetoed = window_id
+                    .and_then(|id| {
+                        CLOSE_VETO_HANDLER.with(|cell| cell.borrow_mut().as_mut().map(|h| h(id)))
+                    })
+                    .unwrap_or(false);
+                if vetoed {
+                    LRESULT(0)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
+            WM_HOTKEY => {
+                dispatch_ui_event(hwnd, UiEventKind::HotKey, 0, 0, 0, wparam.0 as u32, '\0');
+                LRESULT(0)
+            }
+            // Tray icon callback message (0x8001 = WM_APP+1, registered by
+            // the supervisor via NOTIFYICONDATAW.uCallbackMessage).
+            0x8001 => {
+                dispatch_ui_event(
+                    hwnd,
+                    UiEventKind::TrayCallback,
+                    wparam.0 as i32,
+                    0,
+                    0,
+                    (lparam.0 & 0xFFFF) as u32,
+                    '\0',
+                );
                 LRESULT(0)
             }
             WM_DESTROY => {
