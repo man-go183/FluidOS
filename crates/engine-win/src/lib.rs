@@ -1008,13 +1008,19 @@ mod platform {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                let remaining = WINDOWS.with(|cell| {
+                let (remaining, remaining_visible) = WINDOWS.with(|cell| {
                     let mut map = cell.borrow_mut();
                     map.retain(|_, state| state.hwnd != hwnd);
-                    map.len()
+                    let visible = map.values().filter(|s| s.options.visible).count();
+                    (map.len(), visible)
                 });
-                tracing::info!(hwnd = hwnd.0 as isize, remaining, "window destroyed");
-                if remaining == 0 {
+                tracing::info!(hwnd = hwnd.0 as isize, remaining, remaining_visible, "window destroyed");
+                // Quit when no VISIBLE windows remain. Invisible windows (the
+                // runtime mode's hidden keep-alive) must not block exit:
+                // closing the experience's last visible window ends the
+                // process, while a windowless background script (no destroy
+                // event at all) still stays alive on its timers.
+                if remaining_visible == 0 {
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
