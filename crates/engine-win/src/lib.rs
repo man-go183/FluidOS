@@ -1564,7 +1564,6 @@ mod platform {
         // mutations below (dropping the target releases the back buffer).
         let swapchain = surface.swapchain.clone();
         let factory = surface.d2d_factory.clone();
-        drop(surface);
         state.target = None;
         state.images.clear();
         let result = unsafe {
@@ -1894,13 +1893,13 @@ mod tests {
         assert_eq!(elements.len(), 3);
         assert_eq!(elements[0].kind, UiElementKind::Window);
         assert_eq!(elements[0].name, "My Window");
-        assert_eq!(elements[0].control_type_id(), 50032);
+        assert_eq!(elements[0].kind.control_type_id(), 50032);
         assert_eq!(elements[1].kind, UiElementKind::Text);
         assert_eq!(elements[1].name, "hello");
-        assert_eq!(elements[1].control_type_id(), 50020);
+        assert_eq!(elements[1].kind.control_type_id(), 50020);
         assert_eq!(elements[2].kind, UiElementKind::Image);
         assert_eq!(elements[2].name, "cat.png");
-        assert_eq!(elements[2].control_type_id(), 50021);
+        assert_eq!(elements[2].kind.control_type_id(), 50021);
     }
 
     #[test]

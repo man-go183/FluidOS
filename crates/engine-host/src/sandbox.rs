@@ -214,7 +214,7 @@ pub fn create_pipe_server_sandboxed(pipe_name: &str) -> Option<usize> {
             bInheritHandle: BOOL(0),
         };
         let security = if converted.as_bool() && !descriptor.is_null() {
-            Some(&attributes)
+            Some(&attributes as *const _)
         } else {
             None
         };

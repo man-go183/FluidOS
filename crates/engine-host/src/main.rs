@@ -2724,7 +2724,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
                     y,
                     w,
                     h,
-                    launcher_hwnd,
+                    windows::Win32::Foundation::HWND(launcher_hwnd as *mut core::ffi::c_void),
                     None,
                     hinstance,
                     None,
@@ -2760,7 +2760,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
                 }
             });
             // Tray icon + global hotkey (Ctrl+Alt+Space) + close-to-tray veto.
-            add_tray_icon(launcher_hwnd);
+            add_tray_icon(windows::Win32::Foundation::HWND(launcher_hwnd as *mut core::ffi::c_void));
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.tray_added = true;
@@ -3061,7 +3061,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
                 | WINDOW_STYLE(0x0004) // ES_MULTILINE
                 | WINDOW_STYLE(0x0040) // ES_AUTOVSCROLL
                 | WINDOW_STYLE(0x1000); // ES_WANTRETURN
-        let rich_supported = !LoadLibraryW(windows_core::w!("Msftedit.dll")).is_invalid();
+        let rich_supported = LoadLibraryW(windows_core::w!("Msftedit.dll")).is_ok();
         let make_edit_control = |class: PCWSTR| {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -3421,7 +3421,7 @@ fn editor_apply_run(
 ) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::Controls::RichEdit::{
-        CHARFORMAT2W, CFE_BOLD, CFE_EFFECTS, CFM_BOLD, CFM_COLOR, CFM_ITALIC, EM_EXSETSEL,
+        CHARFORMAT2W, CFE_BOLD, CFE_EFFECTS, CFE_ITALIC, CFM_BOLD, CFM_COLOR, CFM_ITALIC, EM_EXSETSEL,
         EM_SETCHARFORMAT,
     };
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -3656,7 +3656,7 @@ unsafe extern "system" fn editor_proc(
     use windows::Win32::Graphics::Gdi::{SetBkColor, SetTextColor};
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, DestroyWindow, GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
-        PostMessageW, PostQuitMessage, SendMessageW,
+        PostMessageW, PostQuitMessage, SendMessageW, SetWindowTextW,
     };
     const WM_COMMAND: u32 = 0x0111;
     const WM_CTLCOLOREDIT: u32 = 0x0133;
