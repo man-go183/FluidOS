@@ -147,7 +147,13 @@ window lists experiences found in the `Experiences` folder next to the exe
 files). Each experience runs in its **own runtime process**
 (`fluidos.exe --runtime <path> --pipe <name>`); the supervisor spawns and
 stops them (Launch/Stop buttons, double-click a row, or drag a folder/`.js`
-onto the launcher). Supervisor ↔ runtime communicate over a named pipe
+onto the launcher). **Dropping installs**: a dropped folder is copied to
+`Experiences/<name>/` and a dropped single `.js` becomes
+`Experiences/<stem>/main.js`; the installed copy is listed, selected, and
+launched (manual placement in `Experiences/` also works and launches in
+place). `experience.json` is optional — it only overrides the experience
+name and entry file (defaults: folder/file name and `main.js`).
+Supervisor ↔ runtime communicate over a named pipe
 (heartbeat `PONG`s + lifecycle); each runtime’s stdout/stderr is captured to
 `data/<experience>/supervisor.log`. If the supervisor exits it stops all
 runtimes; if the supervisor dies unexpectedly, runtimes notice the broken
@@ -155,8 +161,11 @@ pipe and exit (no orphans).
 
 - **Closing windows:** Esc is a normal key event for the experience to handle
   — the engine never force-closes on Esc. Experience windows close when the
-  experience calls `close()`, or from the launcher’s Stop. There is no
-  persistent console window in normal use; diagnostics go to log files.
+  experience calls `close()`, or from the launcher’s Stop. Closing an
+  experience’s last visible window ends its runtime process. There is no
+  console window in normal use (GUI subsystem exe): the supervisor’s own
+  log lines go to `data/supervisor.log`, each runtime’s output to
+  `data/<experience>/supervisor.log`.
 - **Editor:** *Edit* on a folder experience opens the built-in editor
   (file list + code text area). **Save writes the file; Restart stops the
   running experience and starts it again from the saved files** — saving
