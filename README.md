@@ -182,13 +182,34 @@ Engine.system.clipboardSet("text");
 Engine.system.cpu();            // percent 0..100 (since previous call)
 Engine.system.memory();         // {totalMB, availableMB, loadPercent}
 Engine.system.disk();           // {freeMB, totalMB} for C:\ (path optional)
+Engine.system.uptimeSeconds();  // seconds since boot
+Engine.system.cpuCount();       // logical processors
+Engine.system.osVersion();      // "10.0.22631 ..."
+Engine.system.computerName(); Engine.system.userName();
+Engine.system.env("PATH");      // string | null
+Engine.system.isElevated();     // admin token?
+Engine.system.drives();         // ["C: fixed", ...]
+Engine.system.gpu();            // {name, dedicatedMB}
+Engine.system.outputDevices();  // audio endpoint ids
+Engine.system.inputDevices();
+Engine.system.defaultOutput();  // default output device id
+Engine.system.network();        // {ipv4:[...], wifi:bool, ethernet:bool}
+Engine.system.displays();       // [{name, primary, x, y, width, height, dpi}]
+Engine.system.screen();         // {width, height} primary
+Engine.system.listWindows();    // visible top-level window titles
+Engine.system.processes();      // {count, names:[...]}
 Engine.system.notify("Title", "Body");
 Engine.system.screenshot();     // saves BMP next to the script, returns its path
 Engine.system.openUrl("https://example.com");
+Engine.system.openPath("C:\\some\\path");
 ```
 
-Capabilities: `battery`, `volume`, `media`, `clipboard`, `stats`, `notify`,
-`screenshot`, `shell`.
+Capabilities (12 toggles): `battery`, `volume`, `media`, `clipboard`,
+`stats`, `notify`, `screenshot`, `shell`, `network`, `display`, `windows`,
+`processes`. Harder families (brightness control, media-session state,
+Wi-Fi SSID/signal, default-device switching, controlling other apps'
+windows/processes, registry, global hotkeys, file watching) are Build 4
+scope — each needs its own design and test, not just a wrapper.
 
 - **Legacy direct mode still works:** `fluidos.exe <path-to.js-or-folder>`
   runs the experience in-process (Build 2 behaviour, old host window).
@@ -202,3 +223,7 @@ Capabilities: `battery`, `volume`, `media`, `clipboard`, `stats`, `notify`,
 3. **Product shell (this build)** — supervisor/process-per-experience + named-pipe IPC,
    launcher, built-in editor (explicit Save; Restart applies saved files),
    permissions, `Engine.system.*`, releases.
+4. **Complicated system families (next build)** — brightness control,
+   media-session state, Wi-Fi details, default audio device switching,
+   controlling other apps' windows/processes, registry, global hotkeys,
+   file watching. Each gets its own toggle + design + runtime test.
