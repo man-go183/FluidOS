@@ -14,13 +14,20 @@
 //! Timers (`setTimeout`/`setInterval`) and input events are serviced from
 //! the Win32 message loop: `engine-win` calls the tick/event handlers
 //! registered here, which dispatch into the live JS context on the UI thread.
+//!
+//! rquickjs 0.15 notes (verified against the crate sources): `Object::new`
+//! and `Function::new(ctx, closure)` both return `Result`; there is no
+//! `From<closure> for Function`; `Rest`/`Opt` live in `rquickjs::function`;
+//! optional trailing JS arguments must be `Opt<T>` params or omitting them
+//! raises a MissingArgs error at runtime.
 
 use engine_core::{CoreError, CoreResult};
 use engine_win::{
     Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, WindowShape,
     WindowStateInfo, WindowStyle,
 };
-use rquickjs::{Ctx, Error, Function, IntoJs, Object, Promise, Rest, Runtime, Value};
+use rquickjs::function::{Opt, Rest};
+use rquickjs::{Ctx, Error, FromJs, Function, IntoJs, Object, Runtime, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -107,7 +114,9 @@ fn js_err(ctx: &Ctx, message: &str) -> Error {
 
 fn value_to_string(ctx: &Ctx, value: &Value) -> String {
     if let Some(s) = value.as_string() {
-        return s.to_string_lossy().into_owned();
+        if let Ok(text) = s.to_string_lossy() {
+            return text;
+        }
     }
     if let Some(i) = value.as_int() {
         return i.to_string();
@@ -124,8 +133,10 @@ fn value_to_string(ctx: &Ctx, value: &Value) -> String {
     if value.is_undefined() {
         return "undefined".to_string();
     }
-    if let Ok(text) = ctx.json_stringify(value.clone()) {
-        return text;
+    if let Ok(Some(text)) = ctx.json_stringify(value.clone()) {
+        if let Ok(s) = text.to_string_lossy() {
+            return s;
+        }
     }
     value.type_name().to_string()
 }
@@ -172,34 +183,38 @@ fn resolve_asset(state: &ScriptState, path: &str) -> PathBuf {
     }
 }
 
+fn get_opt<'js, T: FromJs<'js>>(opts: &Object<'js>, key: &str) -> Result<Option<T>, String> {
+    opts.get(key).map_err(|e| e.to_string())
+}
+
 fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     let mut options = WindowOptions::default();
-    if let Some(title) = opts.get::<_, Option<String>>("title")? {
+    if let Some(title) = get_opt::<String>(opts, "title")? {
         if !title.is_empty() {
             options.title = title;
         }
     }
-    if let Some(x) = opts.get::<_, Option<i32>>("x")? {
+    if let Some(x) = get_opt::<i32>(opts, "x")? {
         options.x = x;
     }
-    if let Some(y) = opts.get::<_, Option<i32>>("y")? {
+    if let Some(y) = get_opt::<i32>(opts, "y")? {
         options.y = y;
     }
-    if let Some(width) = opts.get::<_, Option<i32>>("width")? {
+    if let Some(width) = get_opt::<i32>(opts, "width")? {
         options.width = width;
     }
-    if let Some(height) = opts.get::<_, Option<i32>>("height")? {
+    if let Some(height) = get_opt::<i32>(opts, "height")? {
         options.height = height;
     }
-    if let Some(style) = opts.get::<_, Option<String>>("style")? {
+    if let Some(style) = get_opt::<String>(opts, "style")? {
         options.style = match style.to_ascii_lowercase().as_str() {
             "borderless" => WindowStyle::Borderless,
             "titled" => WindowStyle::Titled,
             other => return Err(format!("unknown window style '{other}' (titled|borderless)")),
         };
     }
-    if let Some(shape) = opts.get::<_, Option<String>>("shape")? {
-        let radius_opt = opts.get::<_, Option<f32>>("radius")?;
+    if let Some(shape) = get_opt::<String>(opts, "shape")? {
+        let radius_opt = get_opt::<f32>(opts, "radius")?;
         let (name, inline_radius) = match shape.split_once(':') {
             Some((name, rest)) => (name.to_string(), rest.parse::<f32>().ok()),
             None => (shape.clone(), None),
@@ -217,34 +232,37 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
             }
         };
     }
-    if let Some(alpha) = opts.get::<_, Option<i32>>("alpha")? {
+    if let Some(alpha) = get_opt::<i32>(opts, "alpha")? {
         options.alpha = alpha.clamp(0, 255) as u8;
     }
-    if let Some(on_top) = opts.get::<_, Option<bool>>("alwaysOnTop")? {
+    if let Some(on_top) = get_opt::<bool>(opts, "alwaysOnTop")? {
         options.always_on_top = on_top;
     }
-    if let Some(click) = opts.get::<_, Option<bool>>("clickThrough")? {
+    if let Some(click) = get_opt::<bool>(opts, "clickThrough")? {
         options.click_through = click;
     }
-    if let Some(visible) = opts.get::<_, Option<bool>>("visible")? {
+    if let Some(visible) = get_opt::<bool>(opts, "visible")? {
         options.visible = visible;
     }
     Ok(options)
 }
 
-fn register_event(
-    ctx: &Ctx,
+fn register_event<'js>(
+    ctx: &Ctx<'js>,
     kind: Option<&str>,
     window_id: Option<u64>,
-    func: Function,
+    func: Function<'js>,
 ) -> Result<(), Error> {
-    let register: Function = ctx.globals().get("__fluidosRegisterEvent")?;
+    let register: Function<'js> = ctx.globals().get("__fluidosRegisterEvent")?;
     let _ = register.call::<_, Value>((kind.map(str::to_string), window_id, func))?;
     Ok(())
 }
 
-fn make_state_object(ctx: Ctx, info: &WindowStateInfo) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx);
+fn make_state_object<'js>(
+    ctx: Ctx<'js>,
+    info: &WindowStateInfo,
+) -> Result<Object<'js>, Error> {
+    let obj = Object::new(ctx)?;
     obj.set("id", info.id.0)?;
     obj.set("x", info.x)?;
     obj.set("y", info.y)?;
@@ -266,25 +284,44 @@ fn queue(
         .map_err(|e| js_err(ctx, &format!("{what} failed: {e}")))
 }
 
-fn make_window_handle(
-    ctx: Ctx,
+fn add_event_method<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    name: &'static str,
+    kind: &'static str,
+    id: WindowId,
+) -> Result<(), Error> {
+    obj.set(
+        name,
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
+            register_event(&ctx, Some(kind), Some(id.0), func)
+        })?,
+    )
+}
+
+fn make_window_handle<'js>(
+    ctx: Ctx<'js>,
     id: WindowId,
     state: &Arc<ScriptState>,
-) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx);
+) -> Result<Object<'js>, Error> {
+    let obj = Object::new(ctx.clone())?;
     obj.set("id", id.0)?;
 
     obj.set(
         "clear",
-        Function::from(move |ctx: Ctx, color: String| -> Result<(), Error> {
-            let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
-            queue(&ctx, id, DrawCommand::Clear(parsed), "clear")
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, color: String| -> Result<(), Error> {
+                let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
+                queue(&ctx, id, DrawCommand::Clear(parsed), "clear")
+            },
+        )?,
     )?;
     obj.set(
         "fillRect",
-        Function::from(
-            move |ctx: Ctx, x: f32, y: f32, w: f32, h: f32, color: String| -> Result<(), Error> {
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, x: f32, y: f32, w: f32, h: f32, color: String| -> Result<(), Error> {
                 let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
                 queue(
                     &ctx,
@@ -293,12 +330,13 @@ fn make_window_handle(
                     "fillRect",
                 )
             },
-        ),
+        )?,
     )?;
     obj.set(
         "fillRoundedRect",
-        Function::from(
-            move |ctx: Ctx,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>,
                   x: f32,
                   y: f32,
                   w: f32,
@@ -321,12 +359,13 @@ fn make_window_handle(
                     "fillRoundedRect",
                 )
             },
-        ),
+        )?,
     )?;
     obj.set(
         "fillEllipse",
-        Function::from(
-            move |ctx: Ctx, cx: f32, cy: f32, rx: f32, ry: f32, color: String| -> Result<(), Error> {
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, cx: f32, cy: f32, rx: f32, ry: f32, color: String| -> Result<(), Error> {
                 let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
                 queue(
                     &ctx,
@@ -335,18 +374,19 @@ fn make_window_handle(
                     "fillEllipse",
                 )
             },
-        ),
+        )?,
     )?;
     obj.set(
         "text",
-        Function::from(
-            move |ctx: Ctx,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>,
                   content: String,
                   x: f32,
                   y: f32,
                   size: f32,
                   color: String,
-                  max_width: Option<f32>|
+                  max_width: Opt<f32>|
                   -> Result<(), Error> {
                 let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
                 queue(
@@ -356,7 +396,7 @@ fn make_window_handle(
                         content,
                         x,
                         y,
-                        width: max_width.unwrap_or(800.0),
+                        width: max_width.0.unwrap_or(800.0),
                         height: size * 1.8,
                         size,
                         color: parsed,
@@ -364,19 +404,20 @@ fn make_window_handle(
                     "text",
                 )
             },
-        ),
+        )?,
     )?;
     let image_state = state.clone();
     obj.set(
         "image",
-        Function::from(
-            move |ctx: Ctx,
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>,
                   path: String,
                   x: f32,
                   y: f32,
                   w: f32,
                   h: f32,
-                  opacity: Option<f32>|
+                  opacity: Opt<f32>|
                   -> Result<(), Error> {
                 let resolved = resolve_asset(&image_state, &path);
                 queue(
@@ -388,90 +429,77 @@ fn make_window_handle(
                         y,
                         width: w,
                         height: h,
-                        opacity: opacity.unwrap_or(1.0),
+                        opacity: opacity.0.unwrap_or(1.0),
                     },
                     "image",
                 )
             },
-        ),
+        )?,
     )?;
     obj.set(
         "setAlpha",
-        Function::from(move |ctx: Ctx, alpha: i32| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, alpha: i32| -> Result<(), Error> {
             engine_win::set_alpha(id, alpha.clamp(0, 255) as u8)
                 .map_err(|e| js_err(&ctx, &format!("setAlpha failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "setClickThrough",
-        Function::from(move |ctx: Ctx, on: bool| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, on: bool| -> Result<(), Error> {
             engine_win::set_click_through(id, on)
                 .map_err(|e| js_err(&ctx, &format!("setClickThrough failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "setAlwaysOnTop",
-        Function::from(move |ctx: Ctx, on: bool| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, on: bool| -> Result<(), Error> {
             engine_win::set_always_on_top(id, on)
                 .map_err(|e| js_err(&ctx, &format!("setAlwaysOnTop failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "setPosition",
-        Function::from(move |ctx: Ctx, x: i32, y: i32| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, x: i32, y: i32| -> Result<(), Error> {
             engine_win::set_position(id, x, y)
                 .map_err(|e| js_err(&ctx, &format!("setPosition failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "setSize",
-        Function::from(move |ctx: Ctx, w: i32, h: i32| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, w: i32, h: i32| -> Result<(), Error> {
             engine_win::set_size(id, w, h)
                 .map_err(|e| js_err(&ctx, &format!("setSize failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "close",
-        Function::from(move |ctx: Ctx| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
             engine_win::close_window(id)
                 .map_err(|e| js_err(&ctx, &format!("close failed: {e}")))
-        }),
+        })?,
     )?;
     obj.set(
         "getState",
-        Function::from(move |ctx: Ctx| -> Result<Option<Object<'_>>, Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<Option<Object<'_>>, Error> {
             match engine_win::window_state(id) {
                 Some(info) => make_state_object(ctx, &info).map(Some),
                 None => Ok(None),
             }
-        }),
+        })?,
     )?;
 
     // Per-window event registration helpers.
-    fn add_event_method(
-        obj: &Object,
-        name: &'static str,
-        kind: &'static str,
-        id: WindowId,
-    ) -> Result<(), Error> {
-        obj.set(
-            name,
-            Function::from(move |ctx: Ctx, func: Function| -> Result<(), Error> {
-                register_event(&ctx, Some(kind), Some(id.0), func)
-            }),
-        )
-    }
-    add_event_method(&obj, "onMouseDown", "mouseDown", id)?;
-    add_event_method(&obj, "onMouseUp", "mouseUp", id)?;
-    add_event_method(&obj, "onMouseMove", "mouseMove", id)?;
-    add_event_method(&obj, "onMouseDoubleClick", "mouseDoubleClick", id)?;
-    add_event_method(&obj, "onKeyDown", "keyDown", id)?;
-    add_event_method(&obj, "onKeyUp", "keyUp", id)?;
+    add_event_method(&ctx, &obj, "onMouseDown", "mouseDown", id)?;
+    add_event_method(&ctx, &obj, "onMouseUp", "mouseUp", id)?;
+    add_event_method(&ctx, &obj, "onMouseMove", "mouseMove", id)?;
+    add_event_method(&ctx, &obj, "onMouseDoubleClick", "mouseDoubleClick", id)?;
+    add_event_method(&ctx, &obj, "onKeyDown", "keyDown", id)?;
+    add_event_method(&ctx, &obj, "onKeyUp", "keyUp", id)?;
     obj.set(
         "onEvent",
-        Function::from(move |ctx: Ctx, func: Function| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
             register_event(&ctx, None, Some(id.0), func)
-        }),
+        })?,
     )?;
 
     Ok(obj)
@@ -495,55 +523,67 @@ fn storage_save(path: &Path, map: &HashMap<String, String>) -> CoreResult<()> {
         .map_err(|e| err(format!("cannot write storage {}: {e}", path.display())))
 }
 
-fn make_storage_object(ctx: Ctx, state: &Arc<ScriptState>) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx);
+fn make_storage_object<'js>(
+    ctx: Ctx<'js>,
+    state: &Arc<ScriptState>,
+) -> Result<Object<'js>, Error> {
+    let obj = Object::new(ctx.clone())?;
     let set_path = state.storage_path.clone();
     obj.set(
         "set",
-        Function::from(move |ctx: Ctx, key: String, value: String| -> Result<bool, Error> {
-            let mut map = storage_load(&set_path);
-            map.insert(key, value);
-            storage_save(&set_path, &map)
-                .map_err(|e| js_err(&ctx, &format!("storage.set failed: {e}")))?;
-            Ok(true)
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, key: String, value: String| -> Result<bool, Error> {
+                let mut map = storage_load(&set_path);
+                map.insert(key, value);
+                storage_save(&set_path, &map)
+                    .map_err(|e| js_err(&ctx, &format!("storage.set failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
     )?;
     let get_path = state.storage_path.clone();
     obj.set(
         "get",
-        Function::from(move |_ctx: Ctx, key: String| -> Option<String> {
-            storage_load(&get_path).get(&key).cloned()
-        }),
+        Function::new(
+            ctx.clone(),
+            move |_ctx: Ctx<'_>, key: String| -> Option<String> {
+                storage_load(&get_path).get(&key).cloned()
+            },
+        )?,
     )?;
     let del_path = state.storage_path.clone();
     obj.set(
         "delete",
-        Function::from(move |ctx: Ctx, key: String| -> Result<bool, Error> {
-            let mut map = storage_load(&del_path);
-            let existed = map.remove(&key).is_some();
-            if existed {
-                storage_save(&del_path, &map)
-                    .map_err(|e| js_err(&ctx, &format!("storage.delete failed: {e}")))?;
-            }
-            Ok(existed)
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, key: String| -> Result<bool, Error> {
+                let mut map = storage_load(&del_path);
+                let existed = map.remove(&key).is_some();
+                if existed {
+                    storage_save(&del_path, &map)
+                        .map_err(|e| js_err(&ctx, &format!("storage.delete failed: {e}")))?;
+                }
+                Ok(existed)
+            },
+        )?,
     )?;
     let keys_path = state.storage_path.clone();
     obj.set(
         "keys",
-        Function::from(move |_ctx: Ctx| -> Vec<String> {
+        Function::new(ctx.clone(), move |_ctx: Ctx<'_>| -> Vec<String> {
             let mut keys: Vec<String> = storage_load(&keys_path).into_keys().collect();
             keys.sort();
             keys
-        }),
+        })?,
     )?;
     let clear_path = state.storage_path.clone();
     obj.set(
         "clear",
-        Function::from(move |ctx: Ctx| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
             storage_save(&clear_path, &HashMap::new())
                 .map_err(|e| js_err(&ctx, &format!("storage.clear failed: {e}")))
-        }),
+        })?,
     )?;
     Ok(obj)
 }
@@ -559,70 +599,76 @@ fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
     let globals = ctx.globals();
 
     // console.* -> tracing (visible in the app console next to test logs).
-    let console = Object::new(ctx.clone());
+    let console = Object::new(ctx.clone())?;
     console.set(
         "log",
-        Function::from(|ctx: Ctx, args: Rest<Value>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
             tracing::info!(target: "js", "{}", format_args(&ctx, &args));
-        }),
+        })?,
     )?;
     console.set(
         "warn",
-        Function::from(|ctx: Ctx, args: Rest<Value>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
             tracing::warn!(target: "js", "{}", format_args(&ctx, &args));
-        }),
+        })?,
     )?;
     console.set(
         "error",
-        Function::from(|ctx: Ctx, args: Rest<Value>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
             tracing::error!(target: "js", "{}", format_args(&ctx, &args));
-        }),
+        })?,
     )?;
     globals.set("console", console)?;
 
     // Engine.* object.
-    let engine = Object::new(ctx.clone());
+    let engine = Object::new(ctx.clone())?;
     engine.set("version", SCRIPT_API_VERSION)?;
     let create_state = state.clone();
     engine.set(
         "createWindow",
-        Function::from(move |ctx: Ctx, opts: Object| -> Result<Object<'_>, Error> {
-            let options =
-                parse_options(&opts).map_err(|m| js_err(&ctx, &m))?;
-            let id = engine_win::create_window(&options, Vec::new())
-                .map_err(|e| js_err(&ctx, &format!("createWindow failed: {e}")))?;
-            make_window_handle(ctx, id, &create_state)
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, opts: Object<'_>| -> Result<Object<'_>, Error> {
+                let options =
+                    parse_options(&opts).map_err(|m| js_err(&ctx, &m))?;
+                let id = engine_win::create_window(&options, Vec::new())
+                    .map_err(|e| js_err(&ctx, &format!("createWindow failed: {e}")))?;
+                make_window_handle(ctx, id, &create_state)
+            },
+        )?,
     )?;
     engine.set(
         "closeWindow",
-        Function::from(move |ctx: Ctx, target: Value| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, target: Value<'_>| -> Result<(), Error> {
             let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
             engine_win::close_window(id)
                 .map_err(|e| js_err(&ctx, &format!("closeWindow failed: {e}")))
-        }),
+        })?,
     )?;
     engine.set(
         "getWindowState",
-        Function::from(move |ctx: Ctx, target: Value| -> Result<Option<Object<'_>>, Error> {
-            let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
-            match engine_win::window_state(id) {
-                Some(info) => make_state_object(ctx, &info).map(Some),
-                None => Ok(None),
-            }
-        }),
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, target: Value<'_>| -> Result<Option<Object<'_>>, Error> {
+                let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
+                match engine_win::window_state(id) {
+                    Some(info) => make_state_object(ctx, &info).map(Some),
+                    None => Ok(None),
+                }
+            },
+        )?,
     )?;
     engine.set(
         "log",
-        Function::from(|ctx: Ctx, args: Rest<Value>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
             tracing::info!(target: "js", "{}", format_args(&ctx, &args));
-        }),
+        })?,
     )?;
     engine.set(
         "onEvent",
-        Function::from(move |ctx: Ctx, func: Function| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
             register_event(&ctx, None, None, func)
-        }),
+        })?,
     )?;
     engine.set("storage", make_storage_object(ctx.clone(), state)?)?;
     globals.set("Engine", engine)?;
@@ -658,7 +704,9 @@ fn dispatch_event(ev: UiEvent) {
         let Ok(func) = ctx.globals().get::<_, Function>("__fluidosDispatchEvent") else {
             return;
         };
-        let obj = Object::new(ctx.clone());
+        let Ok(obj) = Object::new(ctx.clone()) else {
+            return;
+        };
         let kind = match ev.kind {
             UiEventKind::MouseMove => "mouseMove",
             UiEventKind::MouseDown => "mouseDown",
@@ -754,7 +802,7 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
 
 /// Run a dropped `.js` file or experience folder. Replaces any previously
 /// running script (its JS context, timers and handlers are dropped).
-/// Called on the UI thread (from drag-drop, F2-style pickers, CLI args).
+/// Called on the UI thread (from drag-drop, CLI args).
 pub fn run_dropped(path: &Path) -> CoreResult<()> {
     let (name, base_dir, entry) = resolve_entry(path)?;
     let source = std::fs::read_to_string(&entry)
@@ -786,16 +834,14 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
             }
             Err(e) => Err(e),
         }
-    })
-    .transpose()
-    .map_err(|e| err(format!("script setup failed: {e}")))?;
+    });
 
     match result {
-        Ok(_) => {
+        Some(Ok(())) => {
             tracing::info!(experience = %name, entry = %entry.display(), "script running (Build 2 JS input port)");
             Ok(())
         }
-        Err(e) => {
+        Some(Err(e)) => {
             let detail = with_current(|ctx, _rt| value_to_string(&ctx, &ctx.catch()))
                 .unwrap_or_default();
             Err(err(format!(
@@ -807,5 +853,6 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
                 }
             )))
         }
+        None => Err(err("script runtime was not installed".to_string())),
     }
 }
