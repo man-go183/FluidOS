@@ -243,8 +243,8 @@ fn register_event(
     Ok(())
 }
 
-fn make_state_object(ctx: &Ctx, info: &WindowStateInfo) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx.clone());
+fn make_state_object(ctx: Ctx, info: &WindowStateInfo) -> Result<Object<'_>, Error> {
+    let obj = Object::new(ctx);
     obj.set("id", info.id.0)?;
     obj.set("x", info.x)?;
     obj.set("y", info.y)?;
@@ -267,11 +267,11 @@ fn queue(
 }
 
 fn make_window_handle(
-    ctx: &Ctx,
+    ctx: Ctx,
     id: WindowId,
     state: &Arc<ScriptState>,
 ) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx.clone());
+    let obj = Object::new(ctx);
     obj.set("id", id.0)?;
 
     obj.set(
@@ -441,27 +441,32 @@ fn make_window_handle(
         "getState",
         Function::from(move |ctx: Ctx| -> Result<Option<Object<'_>>, Error> {
             match engine_win::window_state(id) {
-                Some(info) => make_state_object(&ctx, &info).map(Some),
+                Some(info) => make_state_object(ctx, &info).map(Some),
                 None => Ok(None),
             }
         }),
     )?;
 
     // Per-window event registration helpers.
-    let mut add_event_method = |name: &'static str, kind: &'static str| -> Result<(), Error> {
+    fn add_event_method(
+        obj: &Object,
+        name: &'static str,
+        kind: &'static str,
+        id: WindowId,
+    ) -> Result<(), Error> {
         obj.set(
             name,
             Function::from(move |ctx: Ctx, func: Function| -> Result<(), Error> {
                 register_event(&ctx, Some(kind), Some(id.0), func)
             }),
         )
-    };
-    add_event_method("onMouseDown", "mouseDown")?;
-    add_event_method("onMouseUp", "mouseUp")?;
-    add_event_method("onMouseMove", "mouseMove")?;
-    add_event_method("onMouseDoubleClick", "mouseDoubleClick")?;
-    add_event_method("onKeyDown", "keyDown")?;
-    add_event_method("onKeyUp", "keyUp")?;
+    }
+    add_event_method(&obj, "onMouseDown", "mouseDown", id)?;
+    add_event_method(&obj, "onMouseUp", "mouseUp", id)?;
+    add_event_method(&obj, "onMouseMove", "mouseMove", id)?;
+    add_event_method(&obj, "onMouseDoubleClick", "mouseDoubleClick", id)?;
+    add_event_method(&obj, "onKeyDown", "keyDown", id)?;
+    add_event_method(&obj, "onKeyUp", "keyUp", id)?;
     obj.set(
         "onEvent",
         Function::from(move |ctx: Ctx, func: Function| -> Result<(), Error> {
@@ -490,8 +495,8 @@ fn storage_save(path: &Path, map: &HashMap<String, String>) -> CoreResult<()> {
         .map_err(|e| err(format!("cannot write storage {}: {e}", path.display())))
 }
 
-fn make_storage_object(ctx: &Ctx, state: &Arc<ScriptState>) -> Result<Object<'_>, Error> {
-    let obj = Object::new(ctx.clone());
+fn make_storage_object(ctx: Ctx, state: &Arc<ScriptState>) -> Result<Object<'_>, Error> {
+    let obj = Object::new(ctx);
     let set_path = state.storage_path.clone();
     obj.set(
         "set",
@@ -550,7 +555,7 @@ fn format_args(ctx: &Ctx, args: &Rest<Value>) -> String {
         .join(" ")
 }
 
-fn setup_globals(ctx: &Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
+fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
     let globals = ctx.globals();
 
     // console.* -> tracing (visible in the app console next to test logs).
@@ -586,7 +591,7 @@ fn setup_globals(ctx: &Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
                 parse_options(&opts).map_err(|m| js_err(&ctx, &m))?;
             let id = engine_win::create_window(&options, Vec::new())
                 .map_err(|e| js_err(&ctx, &format!("createWindow failed: {e}")))?;
-            make_window_handle(&ctx, id, &create_state)
+            make_window_handle(ctx, id, &create_state)
         }),
     )?;
     engine.set(
@@ -602,7 +607,7 @@ fn setup_globals(ctx: &Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
         Function::from(move |ctx: Ctx, target: Value| -> Result<Option<Object<'_>>, Error> {
             let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
             match engine_win::window_state(id) {
-                Some(info) => make_state_object(&ctx, &info).map(Some),
+                Some(info) => make_state_object(ctx, &info).map(Some),
                 None => Ok(None),
             }
         }),
@@ -619,7 +624,7 @@ fn setup_globals(ctx: &Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
             register_event(&ctx, None, None, func)
         }),
     )?;
-    engine.set("storage", make_storage_object(ctx, state)?)?;
+    engine.set("storage", make_storage_object(ctx.clone(), state)?)?;
     globals.set("Engine", engine)?;
 
     // JS-side timers + event dispatch plumbing.
@@ -641,10 +646,10 @@ fn finish_value(value: &Value) {
     }
 }
 
-fn with_current<R>(f: impl FnOnce(&Ctx, &ScriptRuntime) -> R) -> Option<R> {
+fn with_current<R>(f: impl FnOnce(Ctx, &ScriptRuntime) -> R) -> Option<R> {
     CURRENT.with(|cell| {
         let guard = cell.borrow();
-        guard.as_ref().map(|rt| rt.context.with(|ctx| f(&ctx, rt)))
+        guard.as_ref().map(|rt| rt.context.with(|ctx| f(ctx, rt)))
     })
 }
 
@@ -673,7 +678,7 @@ fn dispatch_event(ev: UiEvent) {
         if let Ok(result) = func.call::<_, Value>((obj,)) {
             finish_value(&result);
         }
-        drain_jobs(ctx);
+        drain_jobs(&ctx);
     });
 }
 
@@ -683,7 +688,7 @@ fn tick_js() {
             if let Ok(result) = func.call::<_, Value>(()) {
                 finish_value(&result);
             }
-            drain_jobs(ctx);
+            drain_jobs(&ctx);
         }
     });
 }
@@ -791,7 +796,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
             Ok(())
         }
         Err(e) => {
-            let detail = with_current(|ctx, _rt| value_to_string(ctx, &ctx.catch()))
+            let detail = with_current(|ctx, _rt| value_to_string(&ctx, &ctx.catch()))
                 .unwrap_or_default();
             Err(err(format!(
                 "script '{name}' failed: {e}{}",
