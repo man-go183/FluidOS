@@ -662,7 +662,6 @@ fn send_virtual_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY
 }
 
 fn mm_enumerator() -> Result<windows::Win32::Media::Audio::IMMDeviceEnumerator, String> {
-    use windows::Win32::Media::Audio::IMMDeviceEnumerator;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
     use windows_core::GUID;
     unsafe {
@@ -720,19 +719,17 @@ fn wide_slice_string(units: &[u16]) -> String {
 
 fn env_var(name: &str) -> Option<String> {
     use windows::Win32::System::Environment::GetEnvironmentVariableW;
-    use windows_core::{PCWSTR, PWSTR};
+    use windows_core::PCWSTR;
     let name_wide = wide(name);
     unsafe {
-        let size = GetEnvironmentVariableW(PCWSTR(name_wide.as_ptr()), PWSTR::null(), 0);
+        // windows 0.58: (name, Option<&mut [u16]>) -> u32, no size argument.
+        // First call with None returns required size incl. terminating NUL.
+        let size = GetEnvironmentVariableW(PCWSTR(name_wide.as_ptr()), None);
         if size == 0 {
             return None;
         }
-        let mut buffer = vec![0u16; size as usize + 1];
-        let copied = GetEnvironmentVariableW(
-            PCWSTR(name_wide.as_ptr()),
-            PWSTR(buffer.as_mut_ptr()),
-            buffer.len() as u32,
-        );
+        let mut buffer = vec![0u16; size as usize];
+        let copied = GetEnvironmentVariableW(PCWSTR(name_wide.as_ptr()), Some(&mut buffer));
         if copied == 0 {
             return None;
         }
@@ -813,7 +810,7 @@ fn os_version_string() -> Result<String, String> {
 fn drives_list() -> Vec<String> {
     use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
     use windows_core::PCWSTR;
-    let mask = GetLogicalDrives();
+    let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
     for i in 0..26u32 {
         if mask & (1u32 << i) != 0 {
@@ -840,11 +837,11 @@ fn gpu_info() -> Result<(String, u64), String> {
         unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.map_err(|e| e.to_string())?;
     let mut fallback: Option<(String, u64)> = None;
     for i in 0..8u32 {
-        let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(i) {
+        let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(i) } {
             Ok(a) => a,
             Err(_) => break,
         };
-        let desc = adapter.GetDesc1().map_err(|e| e.to_string())?;
+        let desc = unsafe { adapter.GetDesc1() }.map_err(|e| e.to_string())?;
         let name = wide_slice_string(&desc.Description);
         let mb = (desc.DedicatedVideoMemory / 1_048_576) as u64;
         if fallback.is_none() {
@@ -1663,7 +1660,7 @@ fn make_system_object<'js>(
             require_permission(&ctx, &displays_state, "display")?;
             let list = displays_info().map_err(|m| js_err(&ctx, &format!("displays failed: {m}")))?;
             let arr = rquickjs::Array::new(ctx.clone())?;
-            for d in list {
+            for (idx, d) in list.into_iter().enumerate() {
                 let o = Object::new(ctx.clone())?;
                 o.set("name", d.name)?;
                 o.set("primary", d.primary)?;
@@ -1672,7 +1669,7 @@ fn make_system_object<'js>(
                 o.set("width", d.width)?;
                 o.set("height", d.height)?;
                 o.set("dpi", d.dpi)?;
-                arr.push(o)?;
+                arr.set(idx, o.into_js(&ctx)?)?;
             }
             arr.into_js(&ctx)
         })?,
