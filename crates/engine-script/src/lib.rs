@@ -95,8 +95,8 @@ globalThis.__fluidosRegisterEvent = function (kind, windowId, fn) {
 };
 globalThis.__fluidosDispatchEvent = function (ev) {
   for (const h of globalThis.__fluidosEventHandlers) {
-    if (h.kind !== null && h.kind !== ev.type) continue;
-    if (h.windowId !== null && h.windowId !== ev.windowId) continue;
+    if (h.kind != null && h.kind !== ev.type) continue;
+    if (h.windowId != null && h.windowId !== ev.windowId) continue;
     try {
       const r = h.fn(ev);
       if (r && r.catch) r.catch((e) => console.error(e));
@@ -254,7 +254,17 @@ fn register_event<'js>(
     func: Function<'js>,
 ) -> Result<(), Error> {
     let register: Function<'js> = ctx.globals().get("__fluidosRegisterEvent")?;
-    let _ = register.call::<_, Value>((kind.map(str::to_string), window_id, func))?;
+    // Send JS null (not undefined) for wildcard kind/windowId: Option<T>
+    // converts to undefined, which the JS dispatcher's null checks miss.
+    let kind_value = match kind {
+        Some(k) => k.to_string().into_js(ctx)?,
+        None => Value::new_null(ctx.clone()),
+    };
+    let window_value = match window_id {
+        Some(id) => id.into_js(ctx)?,
+        None => Value::new_null(ctx.clone()),
+    };
+    let _ = register.call::<_, Value>((kind_value, window_value, func))?;
     Ok(())
 }
 
