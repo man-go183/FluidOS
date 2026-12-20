@@ -13,4 +13,12 @@ path = "src/main.rs"
 engine-core = { path = "../engine-core" }
 engine-script = { path = "../engine-script" }
 engine-win = { path = "../engine-win" }
+serde_json = "1"
 tracing = "0.1"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
+    "Win32_UI_WindowsAndMessaging",
+] }
