@@ -1837,6 +1837,7 @@ fn with_current<R>(f: impl FnOnce(Ctx, &ScriptRuntime) -> R) -> Option<R> {
 }
 
 fn dispatch_event(ev: UiEvent) {
+    arm_js_deadline();
     let _ = with_current(|ctx, _rt| {
         let Ok(func) = ctx.globals().get::<_, Function>("__fluidosDispatchEvent") else {
             return;
@@ -1853,6 +1854,8 @@ fn dispatch_event(ev: UiEvent) {
             UiEventKind::KeyUp => "keyUp",
             UiEventKind::Char => "char",
             UiEventKind::AppMessage => "appMessage",
+            UiEventKind::HotKey => "hotkey",
+            UiEventKind::TrayCallback => "trayCallback",
         };
         let _ = obj.set("type", kind);
         let _ = obj.set("windowId", ev.window_id.0);
@@ -1866,9 +1869,11 @@ fn dispatch_event(ev: UiEvent) {
         }
         drain_jobs(&ctx);
     });
+    clear_js_deadline();
 }
 
 fn tick_js() {
+    arm_js_deadline();
     let _ = with_current(|ctx, _rt| {
         if let Ok(func) = ctx.globals().get::<_, Function>("__fluidosTick") {
             if let Ok(result) = func.call::<_, Value>(()) {
@@ -1877,6 +1882,25 @@ fn tick_js() {
             drain_jobs(&ctx);
         }
     });
+    clear_js_deadline();
+}
+
+// --- JS execution deadline (resource limit) ---
+// The QuickJS interrupt handler polls this thread-local deadline while
+// script code runs (top-level eval, event handlers, timer callbacks).
+// A script stuck in a long/infinite loop gets interrupted with a JS
+// exception instead of hanging its runtime process forever; the
+// supervisor's heartbeat watchdog is the backstop.
+thread_local! {
+    static JS_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn arm_js_deadline() {
+    JS_DEADLINE.with(|cell| cell.set(Some(std::time::Instant::now() + std::time::Duration::from_secs(10))));
+}
+
+fn clear_js_deadline() {
+    JS_DEADLINE.with(|cell| cell.set(None));
 }
 
 fn sanitize_name(raw: &str) -> String {
@@ -1892,6 +1916,14 @@ fn sanitize_name(raw: &str) -> String {
 }
 
 fn storage_path_for(name: &str) -> PathBuf {
+    // Host may redirect the data root via config (FLUIDOS_DATA_DIR env,
+    // absolute path). Supervisor sets it for runtime children; direct
+    // mode sets it in-process from the same config.
+    if let Ok(dir) = std::env::var("FLUIDOS_DATA_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir).join(sanitize_name(name)).join("storage.json");
+        }
+    }
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
@@ -1956,6 +1988,13 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
     });
 
     let runtime = Runtime::new().map_err(|e| err(format!("Runtime::new failed: {e}")))?;
+    runtime.set_interrupt_handler(Some(Box::new(|| {
+        JS_DEADLINE.with(|cell| {
+            cell.get()
+                .map(|deadline| std::time::Instant::now() > deadline)
+                .unwrap_or(false)
+        })
+    })));
     let context = rquickjs::Context::full(&runtime)
         .map_err(|e| err(format!("Context::full failed: {e}")))?;
     CURRENT.with(|cell| {
@@ -1967,6 +2006,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
     engine_win::set_event_handler(Some(Box::new(dispatch_event)));
     engine_win::set_tick_handler(Some(Box::new(tick_js)));
 
+    arm_js_deadline();
     let result = with_current(|ctx, rt| -> Result<(), Error> {
         setup_globals(ctx.clone(), &rt.state)?;
         let promise = ctx.eval_promise(source.into_bytes())?;
@@ -1980,6 +2020,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
             Err(e) => Err(e),
         }
     });
+    clear_js_deadline();
 
     match result {
         Some(Ok(())) => {
