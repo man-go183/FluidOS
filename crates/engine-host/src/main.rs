@@ -45,7 +45,7 @@ fn exe_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
+        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -851,9 +851,14 @@ fn run_runtime(path: PathBuf, pipe_name: String) -> CoreResult<()> {
         .map(|usize_handle| HANDLE(usize_handle as *mut core::ffi::c_void));
     if let Some(handle) = handle {
         let _ = pipe_write(handle, format!("HELLO {name}\n").as_bytes());
+        // HANDLE (*mut c_void) is not Send, so both threads capture the raw
+        // handle as usize and rebuild HANDLE inside (same pattern as the
+        // supervisor's pipe reader).
+        let handle_usize = handle.0 as usize;
         // Reader: supervisor commands. EOF/errors mean the supervisor is
         // gone — exit rather than orphan.
         std::thread::spawn(move || {
+            let handle = HANDLE(handle_usize as *mut core::ffi::c_void);
             let mut buffer = [0u8; 4096];
             loop {
                 let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
@@ -865,9 +870,10 @@ fn run_runtime(path: PathBuf, pipe_name: String) -> CoreResult<()> {
                 }
             }
         });
-        let heartbeat_handle = handle;
+        let heartbeat_handle_usize = handle_usize;
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(3));
+            let heartbeat_handle = HANDLE(heartbeat_handle_usize as *mut core::ffi::c_void);
             if !pipe_write(heartbeat_handle, b"PONG\n") {
                 std::process::exit(0);
             }
@@ -977,7 +983,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize) {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(editor_proc),
             hInstance: hinstance,
-            hbrBackground: Some(bg_brush),
+            hbrBackground: bg_brush,
             lpszClassName: windows_core::w!("FluidOSEditor"),
             ..Default::default()
         };
@@ -1026,8 +1032,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize) {
             16,
             220,
             520,
-            Some(hwnd),
-            Some(HMENU(IDC_FILELIST as *mut core::ffi::c_void)),
+            hwnd,
+            HMENU(IDC_FILELIST as *mut core::ffi::c_void),
             hinstance,
             None,
         );
@@ -1047,8 +1053,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize) {
             16,
             640,
             520,
-            Some(hwnd),
-            Some(HMENU(IDC_EDIT as *mut core::ffi::c_void)),
+            hwnd,
+            HMENU(IDC_EDIT as *mut core::ffi::c_void),
             hinstance,
             None,
         );
@@ -1061,8 +1067,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize) {
             600,
             560,
             24,
-            Some(hwnd),
-            Some(HMENU(IDC_STATUS as *mut core::ffi::c_void)),
+            hwnd,
+            HMENU(IDC_STATUS as *mut core::ffi::c_void),
             hinstance,
             None,
         );
@@ -1082,8 +1088,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize) {
                 596,
                 if id == IDC_RUN { 150 } else { 90 },
                 30,
-                Some(hwnd),
-                Some(HMENU(id as *mut core::ffi::c_void)),
+                hwnd,
+                HMENU(id as *mut core::ffi::c_void),
                 hinstance,
                 None,
             );
@@ -1151,7 +1157,7 @@ fn editor_set_status(hwnd: windows::Win32::Foundation::HWND, text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SetWindowTextW};
     use windows_core::PCWSTR;
     unsafe {
-        let status = GetDlgItem(hwnd, IDC_STATUS);
+        let status = GetDlgItem(hwnd, IDC_STATUS).unwrap_or_default();
         if !status.0.is_null() {
             let text_wide = wide(text);
             let _ = SetWindowTextW(status, PCWSTR(text_wide.as_ptr()));
@@ -1167,7 +1173,7 @@ fn editor_load_file(
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW, SetWindowTextW};
     use windows_core::PCWSTR;
     unsafe {
-        let edit = GetDlgItem(hwnd, IDC_EDIT);
+        let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
         let full = state.root.join(relative);
         state.current = Some(relative.to_path_buf());
         state.loading = true;
@@ -1215,7 +1221,7 @@ unsafe extern "system" fn editor_proc(
                 let code = (wparam.0 >> 16) as u32;
                 match id {
                     IDC_FILELIST if code == 1 => {
-                        let list = GetDlgItem(hwnd, IDC_FILELIST);
+                        let list = GetDlgItem(hwnd, IDC_FILELIST).unwrap_or_default();
                         let index = SendMessageW(list, 0x0188, WPARAM(0), LPARAM(0)).0 as i32;
                         if index >= 0 {
                             if let Some(relative) = state.files.get(index as usize).cloned() {
@@ -1236,7 +1242,7 @@ unsafe extern "system" fn editor_proc(
                         let Some(relative) = state.current.clone() else {
                             return LRESULT(0);
                         };
-                        let edit = GetDlgItem(hwnd, IDC_EDIT);
+                        let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
                         let len = GetWindowTextLengthW(edit).max(0) as usize;
                         let mut buffer = vec![0u16; len + 1];
                         let copied = GetWindowTextW(edit, &mut buffer);
