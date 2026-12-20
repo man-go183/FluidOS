@@ -1007,9 +1007,11 @@ fn run_runtime(path: PathBuf, pipe_name: String) -> CoreResult<()> {
         Ok(()) => tracing::info!(experience = %name, "runtime experience started"),
         Err(e) => {
             tracing::error!(experience = %name, error = %e, "runtime experience failed");
-            // Keep the process alive briefly so the supervisor log captures
-            // the failure, then exit with the loop below ending quickly:
-            // no visible windows were created, so run_app returns at once.
+            // Brief pause so the piped log line flushes to the supervisor,
+            // then exit instead of hanging on the hidden keep-alive window:
+            // a failed script must not linger as a phantom "running" process.
+            std::thread::sleep(Duration::from_millis(500));
+            return Ok(());
         }
     }
 
