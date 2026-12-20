@@ -220,6 +220,8 @@ struct Hit {
 enum HitAction {
     ToggleRun,
     Edit,
+    /// Index into CAPABILITIES.
+    Permission(usize),
 }
 
 struct Supervisor {
@@ -254,6 +256,21 @@ const COL_TEAL: Color = Color::new(20, 184, 166, 255);
 const ROW_Y0: f32 = 118.0;
 const ROW_H: f32 = 58.0;
 
+/// The 8 engine capabilities, in launcher-toggle order. Names must match
+/// engine-script's require_permission capability strings. The toggles
+/// (data/<experience>/permissions.json) are the single permission store:
+/// a capability runs only while its toggle is on for that experience.
+const CAPABILITIES: [(&str, &str); 8] = [
+    ("battery", "Battery"),
+    ("volume", "Volume"),
+    ("media", "Media keys"),
+    ("clipboard", "Clipboard"),
+    ("stats", "CPU/RAM/disk"),
+    ("notify", "Notifications"),
+    ("screenshot", "Screenshot"),
+    ("shell", "Open links"),
+];
+
 fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
     let mut out: Vec<ExpEntry> = Vec::new();
     if let Ok(read) = std::fs::read_dir(dir) {
@@ -281,6 +298,53 @@ fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
 impl Supervisor {
     fn running_by_name(&self, name: &str) -> Option<usize> {
         self.running.iter().position(|r| r.name == name)
+    }
+
+    fn permissions_path(&self, entry_name: &str) -> PathBuf {
+        self.exe_dir
+            .join("data")
+            .join(sanitize_name(entry_name))
+            .join("permissions.json")
+    }
+
+    fn load_toggles(&self, entry_name: &str) -> Vec<String> {
+        std::fs::read_to_string(self.permissions_path(entry_name))
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn toggle_permission(&mut self, entry: usize, cap_index: usize) {
+        let Some(entry_data) = self.entries.get(entry).cloned() else {
+            return;
+        };
+        let Some((capability, label)) = CAPABILITIES.get(cap_index).copied() else {
+            return;
+        };
+        let mut toggles = self.load_toggles(&entry_data.name);
+        let now_on = if toggles.iter().any(|g| g == capability) {
+            toggles.retain(|g| g != capability);
+            false
+        } else {
+            toggles.push(capability.to_string());
+            true
+        };
+        let path = self.permissions_path(&entry_data.name);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let saved = serde_json::to_string(&toggles)
+            .ok()
+            .and_then(|text| std::fs::write(&path, text).ok());
+        self.status = match saved {
+            Some(()) => format!(
+                "{label} {} for {}",
+                if now_on { "on" } else { "off" },
+                entry_data.name
+            ),
+            None => format!("could not save permission toggle for {}", entry_data.name),
+        };
+        self.dirty = true;
     }
 
     fn append_log(&self, name: &str, line: &str) {
@@ -499,6 +563,7 @@ impl Supervisor {
                     self.selected = Some(entry);
                     match what {
                         HitAction::ToggleRun => self.toggle_entry(entry),
+                        HitAction::Permission(cap) => self.toggle_permission(entry, cap),
                         HitAction::Edit => {
                             if let Some(entry_data) = self.entries.get(entry).cloned() {
                                 if entry_data.path.is_dir() {
@@ -717,6 +782,60 @@ impl Supervisor {
                     w: 84.0,
                     h: 32.0,
                 });
+            }
+        }
+
+        // Permission toggles for the selected experience: one chip per
+        // capability, teal = on. Clicking a chip flips that experience's
+        // toggle and persists it immediately.
+        if let Some(selected_index) = self.selected {
+            if let Some(entry) = self.entries.get(selected_index).cloned() {
+                let toggles = self.load_toggles(&entry.name);
+                commands.push(DrawCommand::Text {
+                    content: format!("Permissions - {}", entry.name),
+                    x: 24.0,
+                    y: 398.0,
+                    width: 712.0,
+                    height: 24.0,
+                    size: 14.0,
+                    color: COL_MUTED,
+                });
+                for (cap_index, (capability, label)) in CAPABILITIES.iter().enumerate() {
+                    let col = (cap_index % 4) as f32;
+                    let row = (cap_index / 4) as f32;
+                    let x = 24.0 + col * 180.0;
+                    let y = 424.0 + row * 34.0;
+                    let on = toggles.iter().any(|g| g == capability);
+                    commands.push(DrawCommand::FillRoundedRectangle {
+                        x,
+                        y,
+                        width: 170.0,
+                        height: 28.0,
+                        radius: 8.0,
+                        color: if on {
+                            COL_TEAL
+                        } else {
+                            Color::new(51, 65, 85, 255)
+                        },
+                    });
+                    commands.push(DrawCommand::Text {
+                        content: format!("{} {}", label, if on { "ON" } else { "OFF" }),
+                        x: x + 12.0,
+                        y: y + 5.0,
+                        width: 150.0,
+                        height: 20.0,
+                        size: 13.0,
+                        color: if on { COL_DARK_TEXT } else { COL_TEXT },
+                    });
+                    hits.push(Hit {
+                        entry: selected_index,
+                        action: HitAction::Permission(cap_index),
+                        x,
+                        y,
+                        w: 170.0,
+                        h: 28.0,
+                    });
+                }
             }
         }
 
