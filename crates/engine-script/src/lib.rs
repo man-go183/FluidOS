@@ -41,8 +41,15 @@ fn err(message: String) -> CoreError {
 
 /// Per-experience state captured by the JS closures.
 struct ScriptState {
+    name: String,
     base_dir: PathBuf,
     storage_path: PathBuf,
+    grants_path: PathBuf,
+    /// Capabilities declared in experience.json (folder experiences only).
+    permissions: Vec<String>,
+    has_manifest: bool,
+    /// Most recently created window (used as notify balloon owner).
+    last_window: std::sync::Mutex<Option<WindowId>>,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -601,6 +608,565 @@ fn make_storage_object<'js>(
     Ok(obj)
 }
 
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn capability_description(capability: &str) -> &'static str {
+    match capability {
+        "battery" => "read your battery level and charging state",
+        "volume" => "read or change your system volume",
+        "media" => "send media playback keys (play/pause/next/previous)",
+        "clipboard" => "read or write the clipboard",
+        "stats" => "read CPU, memory and disk usage",
+        "notify" => "show system notifications",
+        "screenshot" => "capture a screenshot of the screen",
+        "shell" => "open URLs or files with the default app",
+        _ => "use a system capability",
+    }
+}
+
+fn load_grants(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_grants(path: &Path, grants: &[String]) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| err(format!("cannot create grants dir {}: {e}", parent.display())))?;
+    }
+    let text = serde_json::to_string(&grants.to_vec())
+        .map_err(|e| err(format!("cannot serialise grants: {e}")))?;
+    std::fs::write(path, text)
+        .map_err(|e| err(format!("cannot write grants {}: {e}", path.display())))
+}
+
+/// Gate a system capability: persisted grant wins; a folder experience must
+/// declare the capability in experience.json; otherwise ask the user once
+/// (remembered per experience in data/<name>/permissions.json).
+fn require_permission(ctx: &Ctx, state: &ScriptState, capability: &str) -> Result<(), Error> {
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, IDYES, MB_ICONQUESTION, MB_YESNO};
+    use windows_core::PCWSTR;
+
+    if load_grants(&state.grants_path).iter().any(|g| g == capability) {
+        return Ok(());
+    }
+    if state.has_manifest && !state.permissions.iter().any(|p| p == capability) {
+        return Err(js_err(
+            ctx,
+            &format!(
+                "permission '{capability}' was not declared in experience.json permissions"
+            ),
+        ));
+    }
+    let text = wide(&format!(
+        "Experience \"{}\" wants to {}.\n\nCapability: {}\n\nAllow it? FluidOS will remember this choice for this experience.",
+        state.name,
+        capability_description(capability),
+        capability
+    ));
+    let caption = wide("FluidOS permission");
+    let answer = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(caption.as_ptr()),
+            MB_YESNO | MB_ICONQUESTION,
+        )
+    };
+    if answer == IDYES {
+        let mut grants = load_grants(&state.grants_path);
+        grants.push(capability.to_string());
+        save_grants(&state.grants_path, &grants)
+            .map_err(|e| js_err(ctx, &format!("cannot save permission grant: {e}")))?;
+        Ok(())
+    } else {
+        Err(js_err(ctx, &format!("permission denied: {capability}")))
+    }
+}
+
+fn send_virtual_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+    };
+    let down = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: Default::default(),
+                ..Default::default()
+            },
+        },
+    };
+    let up = INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: KEYEVENTF_KEYUP,
+                ..Default::default()
+            },
+        },
+    };
+    unsafe {
+        SendInput(&[down, up], std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+fn audio_endpoint_volume(
+) -> Result<windows::Win32::Media::Audio::IAudioEndpointVolume, String> {
+    use windows::Win32::Media::Audio::{eMultimedia, eRender, IAudioEndpointVolume, IMMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows_core::GUID;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // MMDeviceEnumerator coclass {BCDE0395-E52F-467C-8E3D-C4579291692E}
+        let clsid = GUID::from_u128(0xBCDE0395_E52F_467C_8E3D_C4579291692E);
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&clsid, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .map_err(|e| e.to_string())?;
+        let volume: IAudioEndpointVolume = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| e.to_string())?;
+        Ok(volume)
+    }
+}
+
+thread_local! {
+    static LAST_CPU_TIMES: RefCell<Option<(u64, u64, u64)>> = const { RefCell::new(None) };
+}
+
+fn cpu_percent() -> f32 {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::SystemInformation::GetSystemTimes;
+    unsafe {
+        let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_err() {
+            return 0.0;
+        }
+        let pack = |t: &FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
+        let now = (pack(&idle), pack(&kernel), pack(&user));
+        let percent = LAST_CPU_TIMES.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let result = match *guard {
+                Some((pi, pk, pu)) => {
+                    let total = (now.1 + now.2).saturating_sub(pk + pu);
+                    let busy = total.saturating_sub(now.0.saturating_sub(pi));
+                    if total > 0 {
+                        (busy as f32 / total as f32 * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            *guard = Some(now);
+            result
+        });
+        percent
+    }
+}
+
+fn fill_wide(dst: &mut [u16], text: &str) {
+    let mut count = 0;
+    for unit in text.encode_utf16() {
+        if count + 1 >= dst.len() {
+            break;
+        }
+        dst[count] = unit;
+        count += 1;
+    }
+    dst[count] = 0;
+}
+
+fn notify_balloon(hwnd_usize: usize, title: &str, body: &str) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
+    use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
+    unsafe {
+        let Ok(icon) = LoadIconW(None, IDI_APPLICATION) else {
+            return false;
+        };
+        let mut data: NOTIFYICONDATAW = core::mem::zeroed();
+        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = HWND(hwnd_usize as *mut core::ffi::c_void);
+        data.uID = 77;
+        data.uFlags = NIF_ICON | NIF_INFO;
+        data.hIcon = icon;
+        fill_wide(&mut data.szTip, "FluidOS");
+        fill_wide(&mut data.szInfo, body);
+        fill_wide(&mut data.szInfoTitle, title);
+        if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+                }
+            });
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn screenshot_bmp(path: &Path) -> Result<(), String> {
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, DIB_RGB_COLORS, SRCCOPY,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let screen_dc = GetDC(None);
+        let mem_dc = CreateCompatibleDC(screen_dc).map_err(|e| e.to_string())?;
+        let width = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let height = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height).map_err(|e| e.to_string())?;
+        let _ = SelectObject(mem_dc, bitmap);
+        BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY).map_err(|e| e.to_string())?;
+        let mut info: BITMAPINFO = core::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = -height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        let _ = DeleteObject(bitmap.into());
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+        let data_size = pixels.len() as u32;
+        let mut out: Vec<u8> = Vec::with_capacity(54 + pixels.len());
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54 + data_size).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&(-height).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&data_size.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&pixels);
+        std::fs::write(path, out).map_err(|e| format!("cannot write screenshot {path:?}: {e}"))?;
+        Ok(())
+    }
+}
+
+fn make_system_object<'js>(
+    ctx: Ctx<'js>,
+    state: &Arc<ScriptState>,
+) -> Result<Object<'js>, Error> {
+    let obj = Object::new(ctx.clone())?;
+
+    let battery_state = state.clone();
+    obj.set(
+        "battery",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &battery_state, "battery")?;
+            use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+            let mut status = SYSTEM_POWER_STATUS {
+                ACLineStatus: 0,
+                BatteryFlag: 0,
+                BatteryLifePercent: 0,
+                SystemStatusFlag: 0,
+                BatteryLifeTime: 0,
+                BatteryFullLifeTime: 0,
+            };
+            unsafe {
+                GetSystemPowerStatus(&mut status)
+                    .map_err(|e| js_err(&ctx, &format!("battery failed: {e}")))?;
+            }
+            let info = Object::new(ctx.clone())?;
+            if status.BatteryLifePercent == 255 {
+                info.set("percent", Value::new_null(ctx.clone()))?;
+            } else {
+                info.set("percent", status.BatteryLifePercent)?;
+            }
+            info.set("charging", status.BatteryFlag & 8 != 0)?;
+            info.set("acOnline", status.ACLineStatus == 1)?;
+            info.set("saver", status.SystemStatusFlag & 1 != 0)?;
+            info.into_js(&ctx)
+        })?,
+    )?;
+
+    let volume_state = state.clone();
+    obj.set(
+        "volume",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<f32, Error> {
+            require_permission(&ctx, &volume_state, "volume")?;
+            let endpoint =
+                audio_endpoint_volume().map_err(|m| js_err(&ctx, &format!("volume failed: {m}")))?;
+            endpoint
+                .GetMasterVolumeLevelScalar()
+                .map_err(|e| js_err(&ctx, &format!("volume failed: {e}")))
+        })?,
+    )?;
+
+    let set_volume_state = state.clone();
+    obj.set(
+        "setVolume",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, level: f32| -> Result<(), Error> {
+            require_permission(&ctx, &set_volume_state, "volume")?;
+            let endpoint = audio_endpoint_volume()
+                .map_err(|m| js_err(&ctx, &format!("setVolume failed: {m}")))?;
+            endpoint
+                .SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), None)
+                .map_err(|e| js_err(&ctx, &format!("setVolume failed: {e}")))
+        })?,
+    )?;
+
+    obj.set(
+        "volumeUp",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
+            require_permission(&ctx, &volume_state, "volume")?;
+            send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_UP);
+            Ok(())
+        })?,
+    )?;
+    obj.set(
+        "volumeDown",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
+            require_permission(&ctx, &volume_state, "volume")?;
+            send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_DOWN);
+            Ok(())
+        })?,
+    )?;
+    obj.set(
+        "mute",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
+            require_permission(&ctx, &volume_state, "volume")?;
+            send_virtual_key(windows::Win32::UI::Input::KeyboardAndMouse::VK_VOLUME_MUTE);
+            Ok(())
+        })?,
+    )?;
+
+    let media_state = state.clone();
+    let media_keys: [(&str, windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY); 4] = [
+        ("mediaPlayPause", windows::Win32::UI::Input::KeyboardAndMouse::VK_MEDIA_PLAY_PAUSE),
+        ("mediaNext", windows::Win32::UI::Input::KeyboardAndMouse::VK_MEDIA_NEXT_TRACK),
+        ("mediaPrevious", windows::Win32::UI::Input::KeyboardAndMouse::VK_MEDIA_PREV_TRACK),
+        ("mediaStop", windows::Win32::UI::Input::KeyboardAndMouse::VK_MEDIA_STOP),
+    ];
+    for (name, vk) in media_keys {
+        let media_capability_state = media_state.clone();
+        obj.set(
+            name,
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<(), Error> {
+                require_permission(&ctx, &media_capability_state, "media")?;
+                send_virtual_key(vk);
+                Ok(())
+            })?,
+        )?;
+    }
+
+    let clipboard_state = state.clone();
+    obj.set(
+        "clipboardGet",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &clipboard_state, "clipboard")?;
+            use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, CF_UNICODETEXT};
+            use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+            unsafe {
+                let opened = OpenClipboard(None);
+                if opened.is_err() {
+                    return Err(js_err(&ctx, "clipboardGet failed: cannot open clipboard"));
+                }
+                let read = (|| -> Result<Option<String>, String> {
+                    let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).map_err(|e| e.to_string())?;
+                    let ptr = GlobalLock(handle) as *const u16;
+                    if ptr.is_null() {
+                        return Err("GlobalLock failed".to_string());
+                    }
+                    let mut units: Vec<u16> = Vec::new();
+                    for i in 0..1_048_576 {
+                        let unit = *ptr.add(i);
+                        if unit == 0 {
+                            break;
+                        }
+                        units.push(unit);
+                    }
+                    let _ = GlobalUnlock(handle);
+                    Ok(Some(String::from_utf16_lossy(&units)))
+                })();
+                let _ = CloseClipboard();
+                match read {
+                    Ok(Some(text)) => text.into_js(&ctx),
+                    _ => Ok(Value::new_null(ctx)),
+                }
+            }
+        })?,
+    )?;
+
+    let clipboard_set_state = state.clone();
+    obj.set(
+        "clipboardSet",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> Result<bool, Error> {
+            require_permission(&ctx, &clipboard_set_state, "clipboard")?;
+            use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, CF_UNICODETEXT};
+            use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+            unsafe {
+                OpenClipboard(None).map_err(|e| js_err(&ctx, &format!("clipboardSet failed: {e}")))?;
+                let outcome: Result<bool, String> = (|| {
+                    EmptyClipboard().map_err(|e| e.to_string())?;
+                    let units = wide(&text);
+                    let handle = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2).map_err(|e| e.to_string())?;
+                    let ptr = GlobalLock(handle) as *mut u16;
+                    if ptr.is_null() {
+                        return Err("GlobalLock failed".to_string());
+                    }
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
+                    let _ = GlobalUnlock(handle);
+                    SetClipboardData(CF_UNICODETEXT.0 as u32, handle).map_err(|e| e.to_string())?;
+                    Ok(true)
+                })();
+                let _ = CloseClipboard();
+                outcome.map_err(|m| js_err(&ctx, &format!("clipboardSet failed: {m}")))
+            }
+        })?,
+    )?;
+
+    let stats_state = state.clone();
+    obj.set(
+        "cpu",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<f32, Error> {
+            require_permission(&ctx, &stats_state, "stats")?;
+            Ok(cpu_percent())
+        })?,
+    )?;
+
+    let memory_state = state.clone();
+    obj.set(
+        "memory",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &memory_state, "stats")?;
+            use windows::Win32::System::Memory::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            let mut status: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
+            status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            unsafe {
+                GlobalMemoryStatusEx(&mut status)
+                    .map_err(|e| js_err(&ctx, &format!("memory failed: {e}")))?;
+            }
+            let info = Object::new(ctx.clone())?;
+            info.set("totalMB", (status.ullTotalPhys / 1_048_576) as u32)?;
+            info.set("availableMB", (status.ullAvailPhys / 1_048_576) as u32)?;
+            info.set("loadPercent", status.dwMemoryLoad)?;
+            info.into_js(&ctx)
+        })?,
+    )?;
+
+    let disk_state = state.clone();
+    obj.set(
+        "disk",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, path: Opt<String>| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &disk_state, "stats")?;
+                use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+                use windows_core::PCWSTR;
+                let target = path.0.unwrap_or_else(|| "C:\\".to_string());
+                let target_wide = wide(&target);
+                let (mut free, mut total) = (0u64, 0u64);
+                unsafe {
+                    GetDiskFreeSpaceExW(
+                        PCWSTR(target_wide.as_ptr()),
+                        Some(&mut free),
+                        Some(&mut total),
+                        None,
+                    )
+                    .map_err(|e| js_err(&ctx, &format!("disk failed: {e}")))?;
+                }
+                let info = Object::new(ctx.clone())?;
+                info.set("freeMB", (free / 1_048_576) as u32)?;
+                info.set("totalMB", (total / 1_048_576) as u32)?;
+                info.into_js(&ctx)
+            },
+        )?,
+    )?;
+
+    let notify_state = state.clone();
+    obj.set(
+        "notify",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, title: String, body: String| -> Result<bool, Error> {
+                require_permission(&ctx, &notify_state, "notify")?;
+                let hwnd = notify_state
+                    .last_window
+                    .lock()
+                    .unwrap()
+                    .and_then(engine_win::hwnd_of)
+                    .unwrap_or(0);
+                Ok(notify_balloon(hwnd, &title, &body))
+            },
+        )?,
+    )?;
+
+    let screenshot_state = state.clone();
+    obj.set(
+        "screenshot",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, path: Opt<String>| -> Result<String, Error> {
+                require_permission(&ctx, &screenshot_state, "screenshot")?;
+                let target = match path.0 {
+                    Some(p) => resolve_asset(&screenshot_state, &p),
+                    None => screenshot_state.base_dir.join("screenshot.bmp"),
+                };
+                screenshot_bmp(&target)
+                    .map_err(|m| js_err(&ctx, &format!("screenshot failed: {m}")))?;
+                Ok(target.to_string_lossy().into_owned())
+            },
+        )?,
+    )?;
+
+    let shell_state = state.clone();
+    obj.set(
+        "openUrl",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String| -> Result<bool, Error> {
+            require_permission(&ctx, &shell_state, "shell")?;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows_core::PCWSTR;
+            let url_wide = wide(&url);
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR(url_wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            Ok(result.0 as isize > 32)
+        })?,
+    )?;
+
+    Ok(obj)
+}
+
 fn format_args<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>) -> String {
     args.iter()
         .map(|v| value_to_string(ctx, v))
@@ -646,6 +1212,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     parse_options(&opts).map_err(|m| js_err(&ctx, &m))?;
                 let id = engine_win::create_window(&options, Vec::new())
                     .map_err(|e| js_err(&ctx, &format!("createWindow failed: {e}")))?;
+                *create_state.last_window.lock().unwrap() = Some(id);
                 make_window_handle(ctx, id, &create_state)
             },
         )?,
@@ -684,6 +1251,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
         })?,
     )?;
     engine.set("storage", make_storage_object(ctx.clone(), state)?)?;
+    engine.set("system", make_system_object(ctx.clone(), state)?)?;
     globals.set("Engine", engine)?;
 
     // JS-side timers + event dispatch plumbing.
@@ -737,6 +1305,7 @@ fn dispatch_event(ev: UiEvent) {
             UiEventKind::KeyDown => "keyDown",
             UiEventKind::KeyUp => "keyUp",
             UiEventKind::Char => "char",
+            UiEventKind::AppMessage => "appMessage",
         };
         let _ = obj.set("type", kind);
         let _ = obj.set("windowId", ev.window_id.0);
@@ -783,7 +1352,7 @@ fn storage_path_for(name: &str) -> PathBuf {
     exe_dir.join("data").join(sanitize_name(name)).join("storage.json")
 }
 
-fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
+fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf, Vec<String>, bool)> {
     if path.is_dir() {
         let base_dir = path.to_path_buf();
         let mut name = base_dir
@@ -791,8 +1360,10 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "experience".to_string());
         let mut entry_name = "main.js".to_string();
+        let mut permissions: Vec<String> = Vec::new();
         let manifest = base_dir.join("experience.json");
-        if manifest.exists() {
+        let has_manifest = manifest.exists();
+        if has_manifest {
             let text = std::fs::read_to_string(&manifest).map_err(|e| {
                 err(format!("cannot read manifest {}: {e}", manifest.display()))
             })?;
@@ -806,9 +1377,15 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
                         break;
                     }
                 }
+                if let Some(list) = value.get("permissions").and_then(|v| v.as_array()) {
+                    permissions = list
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                }
             }
         }
-        Ok((name, base_dir.clone(), base_dir.join(entry_name)))
+        Ok((name, base_dir.clone(), base_dir.join(entry_name), permissions, has_manifest))
     } else {
         let base_dir = path
             .parent()
@@ -818,7 +1395,7 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "experience".to_string());
-        Ok((name, base_dir, path.to_path_buf()))
+        Ok((name, base_dir, path.to_path_buf(), Vec::new(), false))
     }
 }
 
@@ -826,11 +1403,20 @@ fn resolve_entry(path: &Path) -> CoreResult<(String, PathBuf, PathBuf)> {
 /// running script (its JS context, timers and handlers are dropped).
 /// Called on the UI thread (from drag-drop, CLI args).
 pub fn run_dropped(path: &Path) -> CoreResult<()> {
-    let (name, base_dir, entry) = resolve_entry(path)?;
+    let (name, base_dir, entry, permissions, has_manifest) = resolve_entry(path)?;
     let source = std::fs::read_to_string(&entry)
         .map_err(|e| err(format!("cannot read script {}: {e}", entry.display())))?;
     let storage_path = storage_path_for(&name);
-    let state = Arc::new(ScriptState { base_dir, storage_path });
+    let grants_path = storage_path.with_file_name("permissions.json");
+    let state = Arc::new(ScriptState {
+        name: name.clone(),
+        base_dir,
+        storage_path,
+        grants_path,
+        permissions,
+        has_manifest,
+        last_window: std::sync::Mutex::new(None),
+    });
 
     let runtime = Runtime::new().map_err(|e| err(format!("Runtime::new failed: {e}")))?;
     let context = rquickjs::Context::full(&runtime)
