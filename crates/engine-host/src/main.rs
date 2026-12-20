@@ -256,11 +256,11 @@ const COL_TEAL: Color = Color::new(20, 184, 166, 255);
 const ROW_Y0: f32 = 118.0;
 const ROW_H: f32 = 58.0;
 
-/// The 8 engine capabilities, in launcher-toggle order. Names must match
+/// The engine capabilities, in launcher-toggle order. Names must match
 /// engine-script's require_permission capability strings. The toggles
 /// (data/<experience>/permissions.json) are the single permission store:
 /// a capability runs only while its toggle is on for that experience.
-const CAPABILITIES: [(&str, &str); 8] = [
+const CAPABILITIES: [(&str, &str); 12] = [
     ("battery", "Battery"),
     ("volume", "Volume"),
     ("media", "Media keys"),
@@ -269,6 +269,10 @@ const CAPABILITIES: [(&str, &str); 8] = [
     ("notify", "Notifications"),
     ("screenshot", "Screenshot"),
     ("shell", "Open links"),
+    ("network", "Network"),
+    ("display", "Display"),
+    ("windows", "Windows"),
+    ("processes", "Processes"),
 ];
 
 fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
@@ -843,7 +847,7 @@ impl Supervisor {
         commands.push(DrawCommand::Text {
             content: status_short,
             x: 24.0,
-            y: 496.0,
+            y: 600.0,
             width: 712.0,
             height: 24.0,
             size: 12.0,
@@ -852,7 +856,7 @@ impl Supervisor {
         commands.push(DrawCommand::Text {
             content: "Drag an experience folder or .js file here to launch it.".to_string(),
             x: 24.0,
-            y: 520.0,
+            y: 624.0,
             width: 712.0,
             height: 24.0,
             size: 12.0,
@@ -931,7 +935,7 @@ fn run_supervisor(config: &EngineConfig) -> CoreResult<()> {
         x: 120,
         y: 80,
         width: 760,
-        height: 560,
+        height: 660,
         ..WindowOptions::default()
     };
     let launcher = engine_win::create_window(&options, Vec::new())?;
