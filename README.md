@@ -38,6 +38,9 @@ compiles — it only runs the downloaded `.exe` for visual checks.
 
 ## How to run the Build 1 test (on your PC, execution only)
 
+> Build 1 is proven. The test script itself is supplied separately (not
+> shipped in the repo/artifact); this section is the record of the format.
+
 1. Double-click `fluidos.exe`. A window appears saying
    *"Drag a test file onto this window"*.
 2. Drag **`tests\build1-test.txt`** (from the unzipped artifact) onto that
@@ -70,7 +73,7 @@ Backend (in the Actions run):
 
 - [ ] `cargo test` green (4 engine-core config tests + 3 engine-win tests).
 
-In-exe test-log expectations (from `tests\build1-test.txt`):
+In-exe test-log expectations (Build 1 script was supplied separately and is not shipped; Build 1 is proven — a full PASS run is on record):
 
 - [ ] Every line `PASS`, `SUMMARY failed=0` (any `FAIL` line names its line).
 
