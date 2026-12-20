@@ -161,12 +161,13 @@ pipe and exit (no orphans).
   (file list + code text area). **Save writes the file; Restart stops the
   running experience and starts it again from the saved files** — saving
   never reloads anything by itself.
-- **Permissions:** system capabilities must be declared in `experience.json`:
-  `"permissions": ["battery", "volume", ...]`. First use of a declared
-  capability prompts once (“Allow …?”) and is remembered per experience in
-  `data/<experience>/permissions.json`. Undeclared capabilities are denied
-  with a JS error. Single `.js` files (no manifest) go through the same
-  one-time prompt.
+- **Permissions:** one toggle per capability **per experience**, flipped in
+  the launcher (select the experience, click its toggle chips under the
+  list; persisted per experience in `data/<experience>/permissions.json`).
+  A capability runs only while its toggle is on; off = JS error. There is
+  no manifest declaration and no runtime prompt — the launcher toggles are
+  the single source of truth, the same for folder experiences and single
+  `.js` files.
 - **System APIs (`Engine.system.*`, all permission-gated):**
 
 ```js
