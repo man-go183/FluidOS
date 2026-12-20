@@ -718,8 +718,9 @@ fn send_virtual_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY
 }
 
 fn audio_endpoint_volume(
-) -> Result<windows::Win32::Media::Audio::IAudioEndpointVolume, String> {
-    use windows::Win32::Media::Audio::{eMultimedia, eRender, IAudioEndpointVolume, IMMDeviceEnumerator};
+) -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator};
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
     use windows_core::GUID;
     unsafe {
@@ -744,7 +745,7 @@ thread_local! {
 
 fn cpu_percent() -> f32 {
     use windows::Win32::Foundation::FILETIME;
-    use windows::Win32::System::SystemInformation::GetSystemTimes;
+    use windows::Win32::System::Threading::GetSystemTimes;
     unsafe {
         let mut idle = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
         let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
@@ -805,10 +806,17 @@ fn notify_balloon(hwnd_usize: usize, title: &str, body: &str) -> bool {
         fill_wide(&mut data.szInfo, body);
         fill_wide(&mut data.szInfoTitle, title);
         if Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+            // NOTIFYICONDATAW contains HWND (*mut c_void), which is not Send,
+            // so the cleanup thread captures only the raw hwnd as usize and
+            // rebuilds a minimal struct (cbSize/hWnd/uID identify the icon).
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 unsafe {
-                    let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+                    let mut delete_data: NOTIFYICONDATAW = core::mem::zeroed();
+                    delete_data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                    delete_data.hWnd = HWND(hwnd_usize as *mut core::ffi::c_void);
+                    delete_data.uID = 77;
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &delete_data);
                 }
             });
             true
@@ -826,10 +834,19 @@ fn screenshot_bmp(path: &Path) -> Result<(), String> {
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
     unsafe {
         let screen_dc = GetDC(None);
-        let mem_dc = CreateCompatibleDC(screen_dc).map_err(|e| e.to_string())?;
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.0.is_null() {
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleDC failed".to_string());
+        }
         let width = GetSystemMetrics(SM_CXSCREEN).max(1);
         let height = GetSystemMetrics(SM_CYSCREEN).max(1);
-        let bitmap = CreateCompatibleBitmap(screen_dc, width, height).map_err(|e| e.to_string())?;
+        let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
+        if bitmap.0.is_null() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err("CreateCompatibleBitmap failed".to_string());
+        }
         let _ = SelectObject(mem_dc, bitmap);
         BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY).map_err(|e| e.to_string())?;
         let mut info: BITMAPINFO = core::mem::zeroed();
@@ -932,7 +949,7 @@ fn make_system_object<'js>(
             let endpoint = audio_endpoint_volume()
                 .map_err(|m| js_err(&ctx, &format!("setVolume failed: {m}")))?;
             endpoint
-                .SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), None)
+                .SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null())
                 .map_err(|e| js_err(&ctx, &format!("setVolume failed: {e}")))
         })?,
     )?;
@@ -986,16 +1003,19 @@ fn make_system_object<'js>(
         "clipboardGet",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
             require_permission(&ctx, &clipboard_state, "clipboard")?;
-            use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard, CF_UNICODETEXT};
+            use windows::Win32::Foundation::HGLOBAL;
+            use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
             use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+            // CF_UNICODETEXT = 13 (no typed const exists in windows 0.58).
+            const CF_UNICODETEXT: u32 = 13;
             unsafe {
                 let opened = OpenClipboard(None);
                 if opened.is_err() {
                     return Err(js_err(&ctx, "clipboardGet failed: cannot open clipboard"));
                 }
                 let read = (|| -> Result<Option<String>, String> {
-                    let handle = GetClipboardData(CF_UNICODETEXT.0 as u32).map_err(|e| e.to_string())?;
-                    let ptr = GlobalLock(handle) as *const u16;
+                    let handle = GetClipboardData(CF_UNICODETEXT).map_err(|e| e.to_string())?;
+                    let ptr = GlobalLock(HGLOBAL(handle.0)) as *const u16;
                     if ptr.is_null() {
                         return Err("GlobalLock failed".to_string());
                     }
@@ -1007,7 +1027,7 @@ fn make_system_object<'js>(
                         }
                         units.push(unit);
                     }
-                    let _ = GlobalUnlock(handle);
+                    let _ = GlobalUnlock(HGLOBAL(handle.0));
                     Ok(Some(String::from_utf16_lossy(&units)))
                 })();
                 let _ = CloseClipboard();
@@ -1024,8 +1044,11 @@ fn make_system_object<'js>(
         "clipboardSet",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> Result<bool, Error> {
             require_permission(&ctx, &clipboard_set_state, "clipboard")?;
-            use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, CF_UNICODETEXT};
+            use windows::Win32::Foundation::HANDLE;
+            use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
             use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+            // CF_UNICODETEXT = 13 (no typed const exists in windows 0.58).
+            const CF_UNICODETEXT: u32 = 13;
             unsafe {
                 OpenClipboard(None).map_err(|e| js_err(&ctx, &format!("clipboardSet failed: {e}")))?;
                 let outcome: Result<bool, String> = (|| {
@@ -1038,7 +1061,7 @@ fn make_system_object<'js>(
                     }
                     std::ptr::copy_nonoverlapping(units.as_ptr(), ptr, units.len());
                     let _ = GlobalUnlock(handle);
-                    SetClipboardData(CF_UNICODETEXT.0 as u32, handle).map_err(|e| e.to_string())?;
+                    SetClipboardData(CF_UNICODETEXT, HANDLE(handle.0)).map_err(|e| e.to_string())?;
                     Ok(true)
                 })();
                 let _ = CloseClipboard();
@@ -1061,7 +1084,7 @@ fn make_system_object<'js>(
         "memory",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
             require_permission(&ctx, &memory_state, "stats")?;
-            use windows::Win32::System::Memory::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
             let mut status: MEMORYSTATUSEX = unsafe { core::mem::zeroed() };
             status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
             unsafe {
