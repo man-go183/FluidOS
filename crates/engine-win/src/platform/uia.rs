@@ -51,7 +51,7 @@ unsafe fn container_from(this: *mut c_void, offset: usize) -> *mut RawProvider {
     unsafe { (this as *mut u8).sub(offset) as *mut RawProvider }
 }
 
-fn this(hwnd: usize, index: usize) -> *mut RawProvider {
+fn new_provider(hwnd: usize, index: usize) -> *mut RawProvider {
     Box::into_raw(Box::new(RawProvider {
         simple_vtbl: &SIMPLE_VTBL,
         fragment_vtbl: &FRAGMENT_VTBL,
@@ -283,7 +283,7 @@ unsafe extern "system" fn navigate(
         None
     };
     if let Some(target_index) = target {
-        let created = this(hwnd_usize, target_index);
+        let created = new_provider(hwnd_usize, target_index);
         unsafe {
             *out = (created as *mut u8).add(fragment_offset()) as *mut c_void;
         }
@@ -371,7 +371,7 @@ unsafe extern "system" fn fragment_root(this: *mut c_void, out: *mut *mut c_void
         unsafe { add_ref(container) };
         container
     } else {
-        this(hwnd_usize, 0)
+        new_provider(hwnd_usize, 0)
     };
     unsafe { *out = (root_container as *mut u8).add(root_offset()) as *mut c_void };
     S_OK
@@ -443,7 +443,7 @@ unsafe extern "system" fn get_focus(this: *mut c_void, out: *mut *mut c_void) ->
 
 // Rename helper to avoid clashing with the `this` constructor above.
 fn this_provider(hwnd: usize, index: usize) -> *mut RawProvider {
-    this(hwnd, index)
+    new_provider(hwnd, index)
 }
 
 static SIMPLE_VTBL: IRawElementProviderSimple_Vtbl = IRawElementProviderSimple_Vtbl {
@@ -495,7 +495,7 @@ pub fn handle_get_object(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT 
         };
     }
     unsafe {
-        let container = this(hwnd.0 as usize, 0);
+        let container = new_provider(hwnd.0 as usize, 0);
         let iface_raw = IRawElementProviderSimple::from_raw(container as *mut c_void);
         let owned = std::mem::ManuallyDrop::new(iface_raw);
         let result = UiaReturnRawElementProvider(hwnd, wparam, lparam, &*owned);

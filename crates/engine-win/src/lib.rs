@@ -544,7 +544,7 @@ mod platform {
     };
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11CreateDevice, ID3D11Device, D3D11_SDK_VERSION,
+        ID3D11Device, D3D11_SDK_VERSION,
     };
     use windows::Win32::Graphics::DirectComposition::{
         DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
@@ -1463,9 +1463,6 @@ mod platform {
             let buffer: IDXGISurface = swapchain
                 .GetBuffer(0)
                 .map_err(|e| format!("DXGI GetBuffer failed: {e}"))?;
-            let buffer_unk: windows::core::IUnknown = buffer
-                .cast()
-                .map_err(|e| format!("DXGI surface cast to IUnknown failed: {e}"))?;
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
                     format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -1474,7 +1471,7 @@ mod platform {
                 ..Default::default()
             };
             factory
-                .CreateDxgiSurfaceRenderTarget(&buffer_unk, &props)
+                .CreateDxgiSurfaceRenderTarget(&buffer, &props)
                 .map_err(|e| format!("CreateDxgiSurfaceRenderTarget failed: {e}"))
         }
     }
