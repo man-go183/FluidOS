@@ -3631,7 +3631,7 @@ mod tests {
     #[test]
     fn parse_hotkey_parses_modifiers_and_keys() {
         assert_eq!(parse_hotkey("Control+Alt", "Space").unwrap(), (3, 0x20));
-        assert_eq!(parse_hotkey("", "F5").unwrap(), (0, 0x7B));
+        assert_eq!(parse_hotkey("", "F5").unwrap(), (0, 0x74));
         assert_eq!(parse_hotkey("Shift", "k").unwrap(), (4, b'K' as u32));
         assert!(parse_hotkey("Bogus", "A").is_err());
         assert!(parse_hotkey("Ctrl", "NotAKey").is_err());
