@@ -661,18 +661,25 @@ fn send_virtual_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY
     }
 }
 
-fn audio_endpoint_volume(
-) -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String> {
-    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-    use windows::Win32::Media::Audio::{eMultimedia, eRender, IMMDeviceEnumerator};
+fn mm_enumerator() -> Result<windows::Win32::Media::Audio::IMMDeviceEnumerator, String> {
+    use windows::Win32::Media::Audio::IMMDeviceEnumerator;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
     use windows_core::GUID;
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         // MMDeviceEnumerator coclass {BCDE0395-E52F-467C-8E3D-C4579291692E}
         let clsid = GUID::from_u128(0xBCDE0395_E52F_467C_8E3D_C4579291692E);
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&clsid, None, CLSCTX_ALL).map_err(|e| e.to_string())?;
+        CoCreateInstance(&clsid, None, CLSCTX_ALL).map_err(|e| e.to_string())
+    }
+}
+
+fn audio_endpoint_volume(
+) -> Result<windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume, String> {
+    use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+    use windows::Win32::Media::Audio::{eMultimedia, eRender};
+    use windows::Win32::System::Com::CLSCTX_ALL;
+    let enumerator = mm_enumerator()?;
+    unsafe {
         let device = enumerator
             .GetDefaultAudioEndpoint(eRender, eMultimedia)
             .map_err(|e| e.to_string())?;
@@ -680,6 +687,358 @@ fn audio_endpoint_volume(
             .Activate(CLSCTX_ALL, None)
             .map_err(|e| e.to_string())?;
         Ok(volume)
+    }
+}
+
+/// Read a NUL-terminated UTF-16 string from a raw pointer (OS-owned buffer;
+/// we copy out and never free it — a tiny process-lifetime leak per call,
+/// acceptable here and avoids PWSTR ownership differences across APIs).
+fn wide_ptr_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut units: Vec<u16> = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let unit = unsafe { *ptr.add(offset) };
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        offset += 1;
+        if offset >= 4096 {
+            break;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn wide_slice_string(units: &[u16]) -> String {
+    let end = units.iter().position(|u| *u == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn env_var(name: &str) -> Option<String> {
+    use windows::Win32::System::Environment::GetEnvironmentVariableW;
+    use windows_core::{PCWSTR, PWSTR};
+    let name_wide = wide(name);
+    unsafe {
+        let size = GetEnvironmentVariableW(PCWSTR(name_wide.as_ptr()), PWSTR::null(), 0);
+        if size == 0 {
+            return None;
+        }
+        let mut buffer = vec![0u16; size as usize + 1];
+        let copied = GetEnvironmentVariableW(
+            PCWSTR(name_wide.as_ptr()),
+            PWSTR(buffer.as_mut_ptr()),
+            buffer.len() as u32,
+        );
+        if copied == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..copied as usize]))
+    }
+}
+
+fn audio_device_ids(dataflow: windows::Win32::Media::Audio::EDataFlow) -> Result<Vec<String>, String> {
+    use windows::Win32::Media::Audio::DEVICE_STATE_ACTIVE;
+    let enumerator = mm_enumerator()?;
+    unsafe {
+        let collection = enumerator
+            .EnumAudioEndpoints(dataflow, DEVICE_STATE_ACTIVE)
+            .map_err(|e| e.to_string())?;
+        let count = collection.GetCount().map_err(|e| e.to_string())?;
+        let mut ids = Vec::new();
+        for i in 0..count {
+            let device = collection.Item(i).map_err(|e| e.to_string())?;
+            let id = device.GetId().map_err(|e| e.to_string())?;
+            ids.push(wide_ptr_string(id.0));
+        }
+        Ok(ids)
+    }
+}
+
+fn default_output_id() -> Result<String, String> {
+    use windows::Win32::Media::Audio::{eMultimedia, eRender};
+    let enumerator = mm_enumerator()?;
+    unsafe {
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .map_err(|e| e.to_string())?;
+        let id = device.GetId().map_err(|e| e.to_string())?;
+        Ok(wide_ptr_string(id.0))
+    }
+}
+
+fn is_elevated() -> Result<bool, String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ACCESS_MASK, TOKEN_ELEVATION};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token = windows::Win32::Foundation::HANDLE::default();
+        // TOKEN_QUERY = 8
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS_MASK(8), &mut token)
+            .map_err(|e| e.to_string())?;
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned: u32 = 0;
+        let result = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut TOKEN_ELEVATION as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        let _ = CloseHandle(token);
+        result.map_err(|e| e.to_string())?;
+        Ok(elevation.TokenIsElevated != 0)
+    }
+}
+
+fn os_version_string() -> Result<String, String> {
+    use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut info = OSVERSIONINFOW::default();
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    unsafe {
+        GetVersionExW(&mut info).map_err(|e| e.to_string())?;
+    }
+    let csd = wide_slice_string(&info.szCSDVersion);
+    Ok(format!(
+        "{}.{}.{} {}",
+        info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber, csd
+    )
+    .trim()
+    .to_string())
+}
+
+fn drives_list() -> Vec<String> {
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    use windows_core::PCWSTR;
+    let mask = GetLogicalDrives();
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1u32 << i) != 0 {
+            let letter = (b'A' + i as u8) as char;
+            let root = wide(&format!("{letter}:\\"));
+            let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+            let label = match kind {
+                2 => "removable",
+                3 => "fixed",
+                4 => "network",
+                5 => "cdrom",
+                6 => "ramdisk",
+                _ => "unknown",
+            };
+            out.push(format!("{letter}: {label}"));
+        }
+    }
+    out
+}
+
+fn gpu_info() -> Result<(String, u64), String> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1};
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }.map_err(|e| e.to_string())?;
+    let mut fallback: Option<(String, u64)> = None;
+    for i in 0..8u32 {
+        let adapter: IDXGIAdapter1 = match factory.EnumAdapters1(i) {
+            Ok(a) => a,
+            Err(_) => break,
+        };
+        let desc = adapter.GetDesc1().map_err(|e| e.to_string())?;
+        let name = wide_slice_string(&desc.Description);
+        let mb = (desc.DedicatedVideoMemory / 1_048_576) as u64;
+        if fallback.is_none() {
+            fallback = Some((name.clone(), mb));
+        }
+        if mb > 0 {
+            return Ok((name, mb));
+        }
+    }
+    fallback.ok_or_else(|| "no GPU adapter found".to_string())
+}
+
+fn network_info() -> Result<(Vec<String>, bool, bool), String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GET_ADAPTERS_ADDRESSES_FLAGS, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::SOCKET_ADDRESS;
+    let mut buffer = vec![0u8; 32768];
+    let mut ipv4: Vec<String> = Vec::new();
+    let mut wifi = false;
+    let mut ethernet = false;
+    unsafe {
+        let mut size = buffer.len() as u32;
+        let mut ret = GetAdaptersAddresses(
+            0,
+            GET_ADAPTERS_ADDRESSES_FLAGS(0),
+            None,
+            Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+            &mut size,
+        );
+        while ret == 111 {
+            buffer.resize(size as usize, 0);
+            size = buffer.len() as u32;
+            ret = GetAdaptersAddresses(
+                0,
+                GET_ADAPTERS_ADDRESSES_FLAGS(0),
+                None,
+                Some(buffer.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH),
+                &mut size,
+            );
+        }
+        if ret != 0 {
+            return Err(format!("GetAdaptersAddresses failed ({ret})"));
+        }
+        let mut cur = buffer.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+        while !cur.is_null() {
+            let adapter = &*cur;
+            // MIB_IF_TYPE: 6 = ethernet, 71 = IEEE 802.11 (Wi-Fi)
+            match adapter.IfType {
+                71 => wifi = true,
+                6 => ethernet = true,
+                _ => {}
+            }
+            let mut uni = adapter.FirstUnicastAddress;
+            while !uni.is_null() {
+                let entry = &*uni;
+                let base = (&entry.Address as *const SOCKET_ADDRESS) as *const u8;
+                let family = *(base as *const u16);
+                if family == 2 {
+                    let b = std::slice::from_raw_parts(base.add(4), 4);
+                    ipv4.push(format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]));
+                }
+                uni = entry.Next;
+            }
+            cur = adapter.Next;
+        }
+    }
+    Ok((ipv4, wifi, ethernet))
+}
+
+struct DisplayInfo {
+    name: String,
+    primary: bool,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    dpi: u32,
+}
+
+unsafe extern "system" fn enum_display_proc(
+    hmonitor: windows::Win32::Graphics::Gdi::HMONITOR,
+    _hdc: windows::Win32::Graphics::Gdi::HDC,
+    _clip: *mut windows::Win32::Foundation::RECT,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFOEXW};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let list = &mut *(lparam.0 as *mut Vec<DisplayInfo>);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+        if GetMonitorInfoW(hmonitor, &mut info.monitorInfo).as_bool() {
+            let rc = info.monitorInfo.rcMonitor;
+            let (mut dx, mut dy) = (0u32, 0u32);
+            let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            list.push(DisplayInfo {
+                name: wide_slice_string(&info.szDevice),
+                // MONITORINFOF_PRIMARY = 1
+                primary: info.monitorInfo.dwFlags & 1 != 0,
+                x: rc.left,
+                y: rc.top,
+                width: rc.right - rc.left,
+                height: rc.bottom - rc.top,
+                dpi: dx,
+            });
+        }
+    }
+    windows::Win32::Foundation::BOOL(1)
+}
+
+fn displays_info() -> Result<Vec<DisplayInfo>, String> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC};
+    let mut list: Vec<DisplayInfo> = Vec::new();
+    let ok = unsafe {
+        EnumDisplayMonitors(
+            HDC::default(),
+            None,
+            Some(enum_display_proc),
+            LPARAM(&mut list as *mut Vec<DisplayInfo> as isize),
+        )
+    };
+    if !ok.as_bool() {
+        return Err("EnumDisplayMonitors failed".to_string());
+    }
+    Ok(list)
+}
+
+unsafe extern "system" fn enum_window_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW, IsWindowVisible};
+    unsafe {
+        let list = &mut *(lparam.0 as *mut Vec<String>);
+        if list.len() >= 64 {
+            return BOOL(0);
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut buffer = vec![0u16; len as usize + 1];
+                let copied = GetWindowTextW(hwnd, &mut buffer);
+                if copied > 0 {
+                    let title = String::from_utf16_lossy(&buffer[..copied.min(len) as usize]);
+                    if !title.trim().is_empty() {
+                        list.push(title);
+                    }
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn list_window_titles() -> Vec<String> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let mut list: Vec<String> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window_proc),
+            LPARAM(&mut list as *mut Vec<String> as isize),
+        );
+    }
+    list
+}
+
+fn process_names() -> Result<(u32, Vec<String>), String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, CREATE_TOOLHELP_SNAPSHOT_FLAGS,
+        PROCESSENTRY32W,
+    };
+    unsafe {
+        // TH32CS_SNAPPROCESS = 2
+        let snapshot = CreateToolhelp32Snapshot(CREATE_TOOLHELP_SNAPSHOT_FLAGS(2), 0)
+            .map_err(|e| e.to_string())?;
+        let mut entry = PROCESSENTRY32W::default();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut names: Vec<String> = Vec::new();
+        let mut count: u32 = 0;
+        let mut result = Process32FirstW(snapshot, &mut entry);
+        while result.is_ok() {
+            count += 1;
+            if names.len() < 24 {
+                names.push(wide_slice_string(&entry.szExeFile));
+            }
+            result = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+        Ok((count, names))
     }
 }
 
@@ -1129,6 +1488,229 @@ fn make_system_object<'js>(
                 )
             };
             Ok(result.0 as isize > 32)
+        })?,
+    )?;
+
+    let open_path_state = state.clone();
+    obj.set(
+        "openPath",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> Result<bool, Error> {
+            require_permission(&ctx, &open_path_state, "shell")?;
+            use windows::Win32::UI::Shell::ShellExecuteW;
+            use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+            use windows_core::PCWSTR;
+            let path_wide = wide(&path);
+            let result = unsafe {
+                ShellExecuteW(
+                    None,
+                    windows_core::w!("open"),
+                    PCWSTR(path_wide.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            Ok(result.0 as isize > 32)
+        })?,
+    )?;
+
+    // --- stats extras (same "stats" toggle) ---
+    let uptime_state = state.clone();
+    obj.set(
+        "uptimeSeconds",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<u64, Error> {
+            require_permission(&ctx, &uptime_state, "stats")?;
+            use windows::Win32::System::SystemInformation::GetTickCount64;
+            Ok(unsafe { GetTickCount64() } / 1000)
+        })?,
+    )?;
+
+    let cpu_count_state = state.clone();
+    obj.set(
+        "cpuCount",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<u32, Error> {
+            require_permission(&ctx, &cpu_count_state, "stats")?;
+            use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+            let mut info = SYSTEM_INFO::default();
+            unsafe {
+                GetSystemInfo(&mut info);
+            }
+            Ok(info.dwNumberOfProcessors)
+        })?,
+    )?;
+
+    let os_version_state = state.clone();
+    obj.set(
+        "osVersion",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String, Error> {
+            require_permission(&ctx, &os_version_state, "stats")?;
+            os_version_string().map_err(|m| js_err(&ctx, &format!("osVersion failed: {m}")))
+        })?,
+    )?;
+
+    let computer_name_state = state.clone();
+    obj.set(
+        "computerName",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String, Error> {
+            require_permission(&ctx, &computer_name_state, "stats")?;
+            Ok(env_var("COMPUTERNAME").unwrap_or_else(|| "unknown".to_string()))
+        })?,
+    )?;
+
+    let user_name_state = state.clone();
+    obj.set(
+        "userName",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String, Error> {
+            require_permission(&ctx, &user_name_state, "stats")?;
+            Ok(env_var("USERNAME").unwrap_or_else(|| "unknown".to_string()))
+        })?,
+    )?;
+
+    let env_state = state.clone();
+    obj.set(
+        "env",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, name: String| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &env_state, "stats")?;
+            match env_var(&name) {
+                Some(v) => v.into_js(&ctx),
+                None => Ok(Value::new_null(ctx)),
+            }
+        })?,
+    )?;
+
+    let elevated_state = state.clone();
+    obj.set(
+        "isElevated",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool, Error> {
+            require_permission(&ctx, &elevated_state, "stats")?;
+            is_elevated().map_err(|m| js_err(&ctx, &format!("isElevated failed: {m}")))
+        })?,
+    )?;
+
+    let drives_state = state.clone();
+    obj.set(
+        "drives",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &drives_state, "stats")?;
+            Ok(drives_list())
+        })?,
+    )?;
+
+    let gpu_state = state.clone();
+    obj.set(
+        "gpu",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &gpu_state, "stats")?;
+            let (name, dedicated_mb) =
+                gpu_info().map_err(|m| js_err(&ctx, &format!("gpu failed: {m}")))?;
+            let info = Object::new(ctx.clone())?;
+            info.set("name", name)?;
+            info.set("dedicatedMB", dedicated_mb)?;
+            info.into_js(&ctx)
+        })?,
+    )?;
+
+    // --- volume extras (same "volume" toggle) ---
+    let out_devices_state = state.clone();
+    obj.set(
+        "outputDevices",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &out_devices_state, "volume")?;
+            use windows::Win32::Media::Audio::eRender;
+            audio_device_ids(eRender).map_err(|m| js_err(&ctx, &format!("outputDevices failed: {m}")))
+        })?,
+    )?;
+
+    let in_devices_state = state.clone();
+    obj.set(
+        "inputDevices",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &in_devices_state, "volume")?;
+            use windows::Win32::Media::Audio::eCapture;
+            audio_device_ids(eCapture).map_err(|m| js_err(&ctx, &format!("inputDevices failed: {m}")))
+        })?,
+    )?;
+
+    let default_out_state = state.clone();
+    obj.set(
+        "defaultOutput",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<String, Error> {
+            require_permission(&ctx, &default_out_state, "volume")?;
+            default_output_id().map_err(|m| js_err(&ctx, &format!("defaultOutput failed: {m}")))
+        })?,
+    )?;
+
+    // --- new toggles: network / display / windows / processes ---
+    let network_state = state.clone();
+    obj.set(
+        "network",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &network_state, "network")?;
+            let (ipv4, wifi, ethernet) =
+                network_info().map_err(|m| js_err(&ctx, &format!("network failed: {m}")))?;
+            let info = Object::new(ctx.clone())?;
+            info.set("ipv4", ipv4)?;
+            info.set("wifi", wifi)?;
+            info.set("ethernet", ethernet)?;
+            info.into_js(&ctx)
+        })?,
+    )?;
+
+    let displays_state = state.clone();
+    obj.set(
+        "displays",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &displays_state, "display")?;
+            let list = displays_info().map_err(|m| js_err(&ctx, &format!("displays failed: {m}")))?;
+            let arr = rquickjs::Array::new(ctx.clone())?;
+            for d in list {
+                let o = Object::new(ctx.clone())?;
+                o.set("name", d.name)?;
+                o.set("primary", d.primary)?;
+                o.set("x", d.x)?;
+                o.set("y", d.y)?;
+                o.set("width", d.width)?;
+                o.set("height", d.height)?;
+                o.set("dpi", d.dpi)?;
+                arr.push(o)?;
+            }
+            arr.into_js(&ctx)
+        })?,
+    )?;
+
+    let screen_state = state.clone();
+    obj.set(
+        "screen",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &screen_state, "display")?;
+            use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+            let info = Object::new(ctx.clone())?;
+            info.set("width", GetSystemMetrics(SM_CXSCREEN))?;
+            info.set("height", GetSystemMetrics(SM_CYSCREEN))?;
+            info.into_js(&ctx)
+        })?,
+    )?;
+
+    let windows_state = state.clone();
+    obj.set(
+        "listWindows",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &windows_state, "windows")?;
+            Ok(list_window_titles())
+        })?,
+    )?;
+
+    let processes_state = state.clone();
+    obj.set(
+        "processes",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &processes_state, "processes")?;
+            let (count, names) =
+                process_names().map_err(|m| js_err(&ctx, &format!("processes failed: {m}")))?;
+            let info = Object::new(ctx.clone())?;
+            info.set("count", count)?;
+            info.set("names", names)?;
+            info.into_js(&ctx)
         })?,
     )?;
 
