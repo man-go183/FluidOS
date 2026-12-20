@@ -480,10 +480,10 @@ fn make_window_handle<'js>(
     )?;
     obj.set(
         "getState",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Option<Object<'js>>, Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
             match engine_win::window_state(id) {
-                Some(info) => make_state_object(ctx, &info).map(Some),
-                None => Ok(None),
+                Some(info) => make_state_object(ctx.clone(), &info)?.into_js(&ctx),
+                None => Ok(Value::new_null(ctx)),
             }
         })?,
     )?;
@@ -547,8 +547,11 @@ fn make_storage_object<'js>(
         "get",
         Function::new(
             ctx.clone(),
-            move |_ctx: Ctx<'_>, key: String| -> Option<String> {
-                storage_load(&get_path).get(&key).cloned()
+            move |ctx: Ctx<'js>, key: String| -> Result<Value<'js>, Error> {
+                match storage_load(&get_path).get(&key).cloned() {
+                    Some(v) => v.into_js(&ctx),
+                    None => Ok(Value::new_null(ctx)),
+                }
             },
         )?,
     )?;
@@ -649,11 +652,11 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
         "getWindowState",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, target: Value<'js>| -> Result<Option<Object<'js>>, Error> {
+            move |ctx: Ctx<'js>, target: Value<'js>| -> Result<Value<'js>, Error> {
                 let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
                 match engine_win::window_state(id) {
-                    Some(info) => make_state_object(ctx, &info).map(Some),
-                    None => Ok(None),
+                    Some(info) => make_state_object(ctx.clone(), &info)?.into_js(&ctx),
+                    None => Ok(Value::new_null(ctx)),
                 }
             },
         )?,
@@ -678,11 +681,20 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
     Ok(())
 }
 
-/// Drain queued microtasks/jobs after a callback, by awaiting a promise
-/// that settles one microtask later (FIFO ensures earlier jobs run first).
+/// Drain the QuickJS job queue after a callback (promise reactions and
+/// async/await continuations). Uses the library's own drain, which runs
+/// jobs until the queue is empty; it stops at the first throwing job, so
+/// we loop to continue with the rest and log each failure instead of
+/// silently dropping the exception.
 fn drain_jobs(ctx: &Ctx) {
-    if let Ok(promise) = ctx.eval_promise("(async () => { await null; })()") {
-        let _ = promise.finish::<Value>();
+    for _ in 0..1024 {
+        match ctx.drain_jobs() {
+            Ok(()) => break,
+            Err(_) => {
+                let v = ctx.catch();
+                tracing::error!(target: "js", "job failed: {}", value_to_string(ctx, &v));
+            }
+        }
     }
 }
 
