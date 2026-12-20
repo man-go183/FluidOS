@@ -1682,8 +1682,8 @@ fn make_system_object<'js>(
             require_permission(&ctx, &screen_state, "display")?;
             use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
             let info = Object::new(ctx.clone())?;
-            info.set("width", GetSystemMetrics(SM_CXSCREEN))?;
-            info.set("height", GetSystemMetrics(SM_CYSCREEN))?;
+            info.set("width", unsafe { GetSystemMetrics(SM_CXSCREEN) })?;
+            info.set("height", unsafe { GetSystemMetrics(SM_CYSCREEN) })?;
             info.into_js(&ctx)
         })?,
     )?;
