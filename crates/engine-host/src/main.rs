@@ -15,7 +15,7 @@
 
 use engine_core::{CoreError, CoreResult, EngineConfig};
 use engine_win::{
-    Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions,
+    Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, APP_MESSAGE,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -26,8 +26,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// WM_USER+2137 — must match engine-win's AppMessage dispatch.
-const APP_MESSAGE: u32 = 0x0400 + 2137;
+/// `APP_MESSAGE` (WM_USER+2137) is owned by engine-win and imported above,
+/// so the editor's PostMessageW and engine-win's dispatch arm can't drift.
 const APP_CODE_EDITOR_RUN: u32 = 1;
 const APP_CODE_EDITOR_CLOSED: u32 = 2;
 
