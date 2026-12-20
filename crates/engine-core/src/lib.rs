@@ -29,6 +29,14 @@ pub fn init_logging_to_file(level: &str, path: &std::path::Path) {
         .with_env_filter(filter)
         .with_ansi(false)
         .with_writer(move || -> Box<dyn std::io::Write> {
+            // Rotate at 1 MiB: supervisor.log -> supervisor.log.1 (previous
+            // .1 is replaced). Checked per event; volume here is low.
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > 1_000_000 {
+                    let rotated = path.with_extension("log.1");
+                    let _ = std::fs::rename(&path, rotated);
+                }
+            }
             match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
                 Ok(file) => Box::new(file),
                 Err(_) => Box::new(std::io::sink()),
