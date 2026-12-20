@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 //! FluidOS binary — Build 3 modes:
 //! - **Supervisor (default):** owns the launcher window, scans the
 //!   Experiences folder, spawns one runtime process per running experience,
@@ -275,6 +276,28 @@ const CAPABILITIES: [(&str, &str); 12] = [
     ("processes", "Processes"),
 ];
 
+/// Recursively copy a dropped experience folder into Experiences/<name>/.
+/// A top-level `data` directory is skipped: runtime data always lives in
+/// <exe>/data/<experience>/, never inside the experience folder.
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+    for entry in std::fs::read_dir(src).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        if name == "data" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_dir_all(&from, &to)?;
+        } else {
+            std::fs::copy(&from, &to).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
 fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
     let mut out: Vec<ExpEntry> = Vec::new();
     if let Ok(read) = std::fs::read_dir(dir) {
@@ -365,6 +388,53 @@ impl Supervisor {
             {
                 let _ = writeln!(file, "{line}");
             }
+        }
+    }
+
+    /// Install a dropped path into Experiences/ and launch the installed
+    /// copy. This is the end-user install flow: dropping a folder or a
+    /// single .js on the launcher makes it a permanent, listed experience
+    /// (with launcher toggles and a working editor). Manual placement in
+    /// Experiences/ keeps working too — such paths launch in place.
+    fn install_and_launch(&mut self, path: PathBuf) {
+        match self.install(&path) {
+            Ok(installed) => {
+                self.entries = scan_entries(&self.experiences_dir);
+                let name = experience_name(&installed);
+                if let Some(index) = self.entries.iter().position(|e| e.name == name) {
+                    self.selected = Some(index);
+                }
+                self.status = format!("installed {name}");
+                self.launch(installed);
+            }
+            Err(e) => {
+                self.status = format!("install failed: {e}");
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn install(&self, path: &Path) -> Result<PathBuf, String> {
+        // Already a top-level entry inside Experiences/? Launch in place.
+        let canon_exp = std::fs::canonicalize(&self.experiences_dir)
+            .unwrap_or_else(|_| self.experiences_dir.clone());
+        let canon_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        if canon_path.parent() == Some(canon_exp.as_path()) {
+            return Ok(path.to_path_buf());
+        }
+        let name = sanitize_name(&experience_name(path));
+        if path.is_dir() {
+            let dest = self.experiences_dir.join(&name);
+            copy_dir_all(path, &dest)?;
+            Ok(dest)
+        } else {
+            // Single file: install as Experiences/<stem>/main.js so the
+            // folder entry rule applies and the editor can list/edit it.
+            let dest_dir = self.experiences_dir.join(&name);
+            std::fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+            let dest = dest_dir.join("main.js");
+            std::fs::copy(path, &dest).map_err(|e| e.to_string())?;
+            Ok(dest_dir)
         }
     }
 
@@ -921,7 +991,7 @@ fn run_supervisor(config: &EngineConfig) -> CoreResult<()> {
     engine_win::set_drop_script_handler(Some(Box::new(|path: PathBuf| {
         SUPERVISOR.with(|cell| {
             if let Some(sup) = cell.borrow_mut().as_mut() {
-                sup.launch(path);
+                sup.install_and_launch(path);
                 if sup.dirty {
                     sup.draw();
                     sup.dirty = false;
@@ -1502,7 +1572,19 @@ fn run() -> CoreResult<()> {
     }
 
     let config = EngineConfig::load_or_default(&config_path)?;
-    engine_core::init_logging(&config.log_level);
+    if runtime_path.is_some() {
+        // Runtime children log to stdout: the supervisor pipes it into
+        // data/<experience>/supervisor.log. The GUI subsystem does not
+        // affect piped handles, so capture keeps working with no console.
+        engine_core::init_logging(&config.log_level);
+    } else {
+        // Supervisor / direct modes: no console window (GUI subsystem), so
+        // the process's own log lines go to a file instead of stdout.
+        engine_core::init_logging_to_file(
+            &config.log_level,
+            &exe_dir().join("data").join("supervisor.log"),
+        );
+    }
 
     if let Some(path) = runtime_path {
         let pipe = pipe_name.unwrap_or_default();
