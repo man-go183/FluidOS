@@ -171,7 +171,7 @@ fn connect_pipe_client(pipe_name: &str) -> Option<usize> {
                 None,
                 OPEN_EXISTING,
                 FILE_FLAGS_AND_ATTRIBUTES(0),
-                None::<HANDLE>,
+                HANDLE(std::ptr::null_mut()),
             );
             if let Ok(handle) = result {
                 return Some(handle.0 as usize);
