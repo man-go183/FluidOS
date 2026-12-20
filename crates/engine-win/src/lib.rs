@@ -192,6 +192,20 @@ pub fn run_app(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResul
     }
 }
 
+/// Run the message loop without creating a window (windows must already
+/// have been created via `create_window`). Returns when the last window
+/// is closed / quit is posted. Build 3 supervisor entry point.
+pub fn run_message_loop() -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::run_message_loop()
+    }
+    #[cfg(not(windows))]
+    {
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
 /// Outcome of running an external test file through the test runner.
 #[derive(Debug, Clone)]
 pub struct TestReport {
@@ -255,6 +269,19 @@ pub fn window_state(id: WindowId) -> Option<WindowStateInfo> {
     }
 }
 
+/// Raw HWND (as usize) for a window, for cross-thread PostMessage use.
+pub fn hwnd_of(id: WindowId) -> Option<usize> {
+    #[cfg(windows)]
+    {
+        platform::hwnd_of(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiEventKind {
     MouseMove,
@@ -264,6 +291,9 @@ pub enum UiEventKind {
     KeyDown,
     KeyUp,
     Char,
+    /// Cross-thread app message (WM_USER+2137); `key_code` carries the code.
+    /// Used by the supervisor to receive commands from the editor thread.
+    AppMessage,
 }
 
 /// Input event dispatched to the registered handler on the UI thread.
@@ -508,6 +538,10 @@ mod platform {
                 always_on_top: state.options.always_on_top,
             })
         })
+    }
+
+    pub fn hwnd_of(id: WindowId) -> Option<usize> {
+        get_hwnd(id).ok().map(|hwnd| hwnd.0 as usize)
     }
 
     pub fn set_event_handler(handler: Option<UiEventHandler>) {
@@ -762,7 +796,7 @@ mod platform {
         Ok(())
     }
 
-    fn run_message_loop() -> CoreResult<()> {
+    pub fn run_message_loop() -> CoreResult<()> {
         unsafe {
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -918,9 +952,9 @@ mod platform {
             }
             WM_KEYDOWN => {
                 dispatch_ui_event(hwnd, UiEventKind::KeyDown, 0, 0, 0, wparam.0 as u32, '\0');
-                if wparam.0 == 0x1B {
-                    DestroyWindow(hwnd);
-                } else if wparam.0 == 0x71 && (lparam.0 & (1 << 30)) == 0 {
+                // No hardcoded Esc-close (Build 3): Esc is a normal key event;
+                // the experience/supervisor code decides what it means.
+                if wparam.0 == 0x71 && (lparam.0 & (1 << 30)) == 0 {
                     // VK_F2 (non-repeat): backup file picker if drag-drop fails
                     open_test_file_picker(hwnd);
                 }
@@ -959,6 +993,11 @@ mod platform {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 dispatch_ui_event(hwnd, UiEventKind::MouseDoubleClick, x, y, 1, 0, '\0');
+                LRESULT(0)
+            }
+            0x0400 + 2137 => {
+                // WM_USER+2137: cross-thread app message (e.g. editor -> supervisor).
+                dispatch_ui_event(hwnd, UiEventKind::AppMessage, 0, 0, 0, wparam.0 as u32, '\0');
                 LRESULT(0)
             }
             WM_DESTROY => {
