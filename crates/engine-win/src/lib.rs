@@ -7,6 +7,13 @@
 
 use engine_core::{CoreError, CoreResult};
 
+/// `WM_USER + 2137` (3161): cross-thread app message. The editor thread
+/// posts this to the launcher/supervisor window; `window_proc` forwards it
+/// as `UiEventKind::AppMessage` with the code in the event's `key_code`.
+/// A named const is required here — match arms take patterns, and
+/// `0x0400 + 2137` is an expression, not a pattern.
+pub const APP_MESSAGE: u32 = 0x0400 + 2137;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WindowId(pub u64);
 
@@ -995,7 +1002,7 @@ mod platform {
                 dispatch_ui_event(hwnd, UiEventKind::MouseDoubleClick, x, y, 1, 0, '\0');
                 LRESULT(0)
             }
-            0x0400 + 2137 => {
+            APP_MESSAGE => {
                 // WM_USER+2137: cross-thread app message (e.g. editor -> supervisor).
                 dispatch_ui_event(hwnd, UiEventKind::AppMessage, 0, 0, 0, wparam.0 as u32, '\0');
                 LRESULT(0)
