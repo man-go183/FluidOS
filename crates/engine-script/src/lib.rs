@@ -112,7 +112,7 @@ fn js_err(ctx: &Ctx, message: &str) -> Error {
     }
 }
 
-fn value_to_string(ctx: &Ctx, value: &Value) -> String {
+fn value_to_string<'js>(ctx: &Ctx<'js>, value: &Value<'js>) -> String {
     if let Some(s) = value.as_string() {
         if let Ok(text) = s.to_string_lossy() {
             return text;
@@ -293,7 +293,7 @@ fn add_event_method<'js>(
 ) -> Result<(), Error> {
     obj.set(
         name,
-        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, func: Function<'js>| {
             register_event(&ctx, Some(kind), Some(id.0), func)
         })?,
     )
@@ -480,7 +480,7 @@ fn make_window_handle<'js>(
     )?;
     obj.set(
         "getState",
-        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<Option<Object<'_>>, Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Option<Object<'js>>, Error> {
             match engine_win::window_state(id) {
                 Some(info) => make_state_object(ctx, &info).map(Some),
                 None => Ok(None),
@@ -497,7 +497,7 @@ fn make_window_handle<'js>(
     add_event_method(&ctx, &obj, "onKeyUp", "keyUp", id)?;
     obj.set(
         "onEvent",
-        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, func: Function<'js>| {
             register_event(&ctx, None, Some(id.0), func)
         })?,
     )?;
@@ -588,33 +588,33 @@ fn make_storage_object<'js>(
     Ok(obj)
 }
 
-fn format_args(ctx: &Ctx, args: &Rest<Value>) -> String {
+fn format_args<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>) -> String {
     args.iter()
         .map(|v| value_to_string(ctx, v))
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
+fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Error> {
     let globals = ctx.globals();
 
     // console.* -> tracing (visible in the app console next to test logs).
     let console = Object::new(ctx.clone())?;
     console.set(
         "log",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             tracing::info!(target: "js", "{}", format_args(&ctx, &args));
         })?,
     )?;
     console.set(
         "warn",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             tracing::warn!(target: "js", "{}", format_args(&ctx, &args));
         })?,
     )?;
     console.set(
         "error",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             tracing::error!(target: "js", "{}", format_args(&ctx, &args));
         })?,
     )?;
@@ -628,7 +628,7 @@ fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
         "createWindow",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, opts: Object<'_>| -> Result<Object<'_>, Error> {
+            move |ctx: Ctx<'js>, opts: Object<'js>| -> Result<Object<'js>, Error> {
                 let options =
                     parse_options(&opts).map_err(|m| js_err(&ctx, &m))?;
                 let id = engine_win::create_window(&options, Vec::new())
@@ -649,7 +649,7 @@ fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
         "getWindowState",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, target: Value<'_>| -> Result<Option<Object<'_>>, Error> {
+            move |ctx: Ctx<'js>, target: Value<'js>| -> Result<Option<Object<'js>>, Error> {
                 let id = value_window_id(&target).map_err(|m| js_err(&ctx, &m))?;
                 match engine_win::window_state(id) {
                     Some(info) => make_state_object(ctx, &info).map(Some),
@@ -660,13 +660,13 @@ fn setup_globals(ctx: Ctx, state: &Arc<ScriptState>) -> Result<(), Error> {
     )?;
     engine.set(
         "log",
-        Function::new(ctx.clone(), |ctx: Ctx<'_>, args: Rest<Value<'_>>| {
+        Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             tracing::info!(target: "js", "{}", format_args(&ctx, &args));
         })?,
     )?;
     engine.set(
         "onEvent",
-        Function::new(ctx.clone(), move |ctx: Ctx<'_>, func: Function<'_>| {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, func: Function<'js>| {
             register_event(&ctx, None, None, func)
         })?,
     )?;
@@ -823,7 +823,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
     engine_win::set_tick_handler(Some(Box::new(tick_js)));
 
     let result = with_current(|ctx, rt| -> Result<(), Error> {
-        setup_globals(ctx, &rt.state)?;
+        setup_globals(ctx.clone(), &rt.state)?;
         let promise = ctx.eval_promise(source.into_bytes())?;
         match promise.finish::<Value>() {
             Ok(_) => Ok(()),
