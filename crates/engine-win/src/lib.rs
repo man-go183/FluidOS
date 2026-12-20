@@ -1002,7 +1002,7 @@ mod platform {
                 dispatch_ui_event(hwnd, UiEventKind::MouseDoubleClick, x, y, 1, 0, '\0');
                 LRESULT(0)
             }
-            APP_MESSAGE => {
+            crate::APP_MESSAGE => {
                 // WM_USER+2137: cross-thread app message (e.g. editor -> supervisor).
                 dispatch_ui_event(hwnd, UiEventKind::AppMessage, 0, 0, 0, wparam.0 as u32, '\0');
                 LRESULT(0)
