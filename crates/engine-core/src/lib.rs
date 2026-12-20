@@ -1,8 +1,10 @@
 pub mod config;
 pub mod error;
+pub mod settings;
 
 pub use config::EngineConfig;
 pub use error::CoreError;
+pub use settings::AppSettings;
 
 pub type CoreResult<T> = Result<T, CoreError>;
 

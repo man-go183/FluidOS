@@ -289,6 +289,117 @@ pub fn hwnd_of(id: WindowId) -> Option<usize> {
     }
 }
 
+/// Paint timing for the calling process's windows (profiling).
+/// `frame_ms` = last paint duration, `fps` = exponential moving
+/// average of paints per second, `frames` = total paints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FrameStats {
+    pub frame_ms: f64,
+    pub fps: f64,
+    pub frames: u64,
+}
+
+pub fn frame_stats() -> FrameStats {
+    #[cfg(windows)]
+    {
+        platform::frame_stats()
+    }
+    #[cfg(not(windows))]
+    {
+        FrameStats { frame_ms: 0.0, fps: 0.0, frames: 0 }
+    }
+}
+
+/// One retained element of a window, derived from its draw commands.
+/// This is the element model the UIA provider exposes: the window
+/// root plus one element per content-bearing command (text/image).
+/// Fill commands are pure paint and produce no element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiElementKind {
+    Window,
+    Text,
+    Image,
+}
+
+impl UiElementKind {
+    /// UIA ControlType ids (UIA_WindowControlTypeId etc.).
+    pub fn control_type_id(self) -> i32 {
+        match self {
+            UiElementKind::Window => 50032,
+            UiElementKind::Text => 50020,
+            UiElementKind::Image => 50021,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UiElement {
+    pub kind: UiElementKind,
+    pub name: String,
+    /// Client-area rectangle in DIPs as drawn.
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Derive the element list for a window from its current commands:
+/// index 0 is always the window root (name = window title), then one
+/// element per Text/Image command in draw order.
+pub fn elements_from_commands(commands: &[DrawCommand], window_title: &str) -> Vec<UiElement> {
+    let mut elements = vec![UiElement {
+        kind: UiElementKind::Window,
+        name: window_title.to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: 0.0,
+    }];
+    for command in commands {
+        match command {
+            DrawCommand::Text { content, x, y, width, height, .. } => {
+                elements.push(UiElement {
+                    kind: UiElementKind::Text,
+                    name: content.clone(),
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                });
+            }
+            DrawCommand::Image { path, x, y, width, height, .. } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                elements.push(UiElement {
+                    kind: UiElementKind::Image,
+                    name,
+                    x: *x,
+                    y: *y,
+                    width: *width,
+                    height: *height,
+                });
+            }
+            _ => {}
+        }
+    }
+    elements
+}
+
+/// Current retained elements of a window (`None` if it doesn't exist).
+pub fn elements_of(id: WindowId) -> Option<Vec<UiElement>> {
+    #[cfg(windows)]
+    {
+        platform::elements_of(id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiEventKind {
     MouseMove,
@@ -380,26 +491,27 @@ pub fn set_visible(id: WindowId, visible: bool) -> CoreResult<()> {
     }
 }
 
-/// Register a global hotkey (id 1) for a window: `modifiers` is a
+/// Register a global hotkey for a window: `hotkey_id` is the caller-chosen
+/// id echoed back in UiEvent::key_code, `modifiers` is a
 /// HOT_KEY_MODIFIERS bitmask (MOD_CONTROL=2, MOD_ALT=1, MOD_SHIFT=4,
 /// MOD_WIN=8), `vk` a virtual-key code. Fires as UiEventKind::HotKey.
-pub fn register_hotkey(id: WindowId, modifiers: u32, vk: u32) -> CoreResult<()> {
+pub fn register_hotkey(id: WindowId, hotkey_id: i32, modifiers: u32, vk: u32) -> CoreResult<()> {
     #[cfg(windows)]
-    return platform::register_hotkey(id, modifiers, vk);
+    return platform::register_hotkey(id, hotkey_id, modifiers, vk);
     #[cfg(not(windows))]
     {
-        let _ = (id, modifiers, vk);
+        let _ = (id, hotkey_id, modifiers, vk);
         Ok(())
     }
 }
 
-/// Unregister the global hotkey (id 1) previously registered for a window.
-pub fn unregister_hotkey(id: WindowId) -> CoreResult<()> {
+/// Unregister a global hotkey previously registered for a window.
+pub fn unregister_hotkey(id: WindowId, hotkey_id: i32) -> CoreResult<()> {
     #[cfg(windows)]
-    return platform::unregister_hotkey(id);
+    return platform::unregister_hotkey(id, hotkey_id);
     #[cfg(not(windows))]
     {
-        let _ = id;
+        let _ = (id, hotkey_id);
         Ok(())
     }
 }
@@ -407,9 +519,9 @@ pub fn unregister_hotkey(id: WindowId) -> CoreResult<()> {
 #[cfg(windows)]
 mod platform {
     use super::{
-        Color, CoreError, CoreResult, DrawCommand, DropScriptHandler, TestReport, TickHandler,
-        UiEvent, UiEventHandler, UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo,
-        WindowStyle,
+        elements_from_commands, Color, CoreError, CoreResult, DrawCommand, DropScriptHandler,
+        FrameStats, TestReport, TickHandler, UiElement, UiElementKind, UiEvent, UiEventHandler,
+        UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo, WindowStyle,
     };
     use std::cell::RefCell;
     use std::collections::HashMap;
@@ -421,7 +533,7 @@ mod platform {
         D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE,
         D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
         D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, ID2D1Bitmap,
-        ID2D1Factory, ID2D1HwndRenderTarget,
+        ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
     };
     use windows::Win32::Graphics::Direct2D::Common::{
         D2D1_COLOR_F, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
@@ -430,6 +542,19 @@ mod platform {
         DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
         DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, IDWriteFactory,
     };
+    use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, D3D11_SDK_VERSION,
+    };
+    use windows::Win32::Graphics::DirectComposition::{
+        DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+    };
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        DXGI_SCALING_NONE, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISurface,
+        IDXGISwapChain1,
+    };
+    use windows::core::Interface as _;
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, PAINTSTRUCT,
         SetWindowRgn, UpdateWindow,
@@ -459,6 +584,7 @@ mod platform {
     };
 
     mod test_runner;
+    mod uia;
     pub use test_runner::run_test_file;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -471,9 +597,93 @@ mod platform {
         commands: Vec<DrawCommand>,
         width: u32,
         height: u32,
-        target: Option<ID2D1HwndRenderTarget>,
+        /// Active 2D render target (HWND or DXGI-surface). All draw
+        /// calls go through the `ID2D1RenderTarget` interface.
+        target: Option<ID2D1RenderTarget>,
+        /// HWND target kept separately: only it exposes `Resize`.
+        hwnd_target: Option<ID2D1HwndRenderTarget>,
+        /// DirectComposition surface when the dcomp backend is active.
+        dcomp: Option<Box<DcompSurface>>,
+        /// Set after a failed DComp attempt: fall back to HWND for good.
+        dcomp_failed: bool,
         dwrite: Option<IDWriteFactory>,
         images: HashMap<PathBuf, ID2D1Bitmap>,
+    }
+
+    /// Live DirectComposition objects for one window. Kept alive for
+    /// the window's lifetime; dropping them tears the visual down.
+    #[allow(dead_code)]
+    struct DcompSurface {
+        _d3d_device: ID3D11Device,
+        _dxgi_factory: IDXGIFactory2,
+        device: IDCompositionDevice,
+        _target: IDCompositionTarget,
+        _visual: IDCompositionVisual,
+        swapchain: IDXGISwapChain1,
+        d2d_factory: ID2D1Factory,
+    }
+
+    // Frame stats are process-wide atomics (not thread-local): the
+    // runtime heartbeat thread reads them while the UI thread paints.
+    static FRAME_MS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FRAME_FPS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn record_frame(elapsed: std::time::Duration) {
+        let ms = elapsed.as_secs_f64() * 1000.0;
+        let instant_fps = if ms > 0.0 { 1000.0 / ms } else { 0.0 };
+        let prev_fps = f64::from_bits(FRAME_FPS_BITS.load(Ordering::SeqCst));
+        let blended = if prev_fps <= 0.0 {
+            instant_fps
+        } else {
+            prev_fps * 0.9 + instant_fps * 0.1
+        };
+        FRAME_MS_BITS.store(ms.to_bits(), Ordering::SeqCst);
+        FRAME_FPS_BITS.store(blended.to_bits(), Ordering::SeqCst);
+        FRAME_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn frame_stats() -> FrameStats {
+        FrameStats {
+            frame_ms: f64::from_bits(FRAME_MS_BITS.load(Ordering::SeqCst)),
+            fps: f64::from_bits(FRAME_FPS_BITS.load(Ordering::SeqCst)),
+            frames: FRAME_COUNT.load(Ordering::SeqCst),
+        }
+    }
+
+    /// Retained elements for a window state (root sizes filled in).
+    fn elements_for_state(state: &NativeWindow) -> Vec<UiElement> {
+        let mut elements = elements_from_commands(&state.commands, &state.options.title);
+        if let Some(root) = elements.first_mut() {
+            root.width = state.width as f32;
+            root.height = state.height as f32;
+        }
+        elements
+    }
+
+    pub fn elements_of(id: WindowId) -> Option<Vec<UiElement>> {
+        WINDOWS.with(|cell| {
+            cell.borrow().get(&id).map(|state| elements_for_state(state))
+        })
+    }
+
+    /// Retained elements looked up by HWND (used by the UIA provider).
+    pub fn elements_of_hwnd(hwnd: HWND) -> Option<Vec<UiElement>> {
+        WINDOWS.with(|cell| {
+            cell.borrow()
+                .values()
+                .find(|s| s.hwnd == hwnd)
+                .map(|state| elements_for_state(state))
+        })
+    }
+
+    /// Whether the environment selects the DComp backend for
+    /// experience windows (`FLUIDOS_RENDER_BACKEND=dcomp`). The host
+    /// sets this in runtime children from Settings; default is HWND.
+    fn dcomp_wanted() -> bool {
+        std::env::var("FLUIDOS_RENDER_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("dcomp"))
+            .unwrap_or(false)
     }
 
     thread_local! {
@@ -714,6 +924,9 @@ mod platform {
                 width: options.width.max(1) as u32,
                 height: options.height.max(1) as u32,
                 target: None,
+                hwnd_target: None,
+                dcomp: None,
+                dcomp_failed: false,
                 dwrite: None,
                 images: HashMap::new(),
             };
@@ -784,19 +997,20 @@ mod platform {
         Ok(())
     }
 
-    pub fn register_hotkey(id: WindowId, modifiers: u32, vk: u32) -> CoreResult<()> {
+    pub fn register_hotkey(id: WindowId, hotkey_id: i32, modifiers: u32, vk: u32) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
         unsafe {
-            RegisterHotKey(hwnd, 1, HOT_KEY_MODIFIERS(modifiers), vk)
+            RegisterHotKey(hwnd, hotkey_id, HOT_KEY_MODIFIERS(modifiers), vk)
                 .map_err(|e| err(format!("RegisterHotKey failed: {e}")))?;
         }
         Ok(())
     }
 
-    pub fn unregister_hotkey(id: WindowId) -> CoreResult<()> {
+    pub fn unregister_hotkey(id: WindowId, hotkey_id: i32) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
         unsafe {
-            UnregisterHotKey(hwnd, 1).map_err(|e| err(format!("UnregisterHotKey failed: {e}")))?;
+            UnregisterHotKey(hwnd, hotkey_id)
+                .map_err(|e| err(format!("UnregisterHotKey failed: {e}")))?;
         }
         Ok(())
     }
@@ -1010,21 +1224,33 @@ mod platform {
         if width == 0 || height == 0 {
             return;
         }
-        let (options, target) = WINDOWS.with(|cell| {
+        let (options, hwnd_target, is_dcomp) = WINDOWS.with(|cell| {
             let mut map = cell.borrow_mut();
             if let Some(state) = map.values_mut().find(|s| s.hwnd == hwnd) {
                 state.width = width;
                 state.height = height;
                 state.options.width = width as i32;
                 state.options.height = height as i32;
-                (Some(state.options.clone()), state.target.clone())
+                (
+                    Some(state.options.clone()),
+                    state.hwnd_target.clone(),
+                    state.dcomp.is_some(),
+                )
             } else {
-                (None, None)
+                (None, None, false)
             }
         });
-        if let (Some(options), Some(target)) = (options, target) {
+        if let Some(options) = options {
             apply_shape(hwnd, &options, width, height);
-            let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
+            if let Some(target) = hwnd_target {
+                let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
+            } else if is_dcomp {
+                WINDOWS.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().values_mut().find(|s| s.hwnd == hwnd) {
+                        resize_dcomp(state, width, height);
+                    }
+                });
+            }
         }
     }
 
@@ -1035,6 +1261,9 @@ mod platform {
         lparam: LPARAM,
     ) -> LRESULT {
         match msg {
+            // WM_GETOBJECT (0x003D): UIA asks for the raw element
+            // provider; ours exposes the retained element tree.
+            0x003D => uia::handle_get_object(hwnd, wparam, lparam),
             WM_PAINT => {
                 paint(hwnd);
                 LRESULT(0)
@@ -1169,9 +1398,25 @@ mod platform {
         }
     }
 
-    fn ensure_target(state: &mut NativeWindow) -> CoreResult<ID2D1HwndRenderTarget> {
+    fn ensure_target(state: &mut NativeWindow) -> CoreResult<ID2D1RenderTarget> {
         if let Some(target) = &state.target {
             return Ok(target.clone());
+        }
+        // DirectComposition backend when selected (env set by the host
+        // from Settings for runtime children). Any failure falls back
+        // to the proven HWND target permanently for this window.
+        if dcomp_wanted() && !state.dcomp_failed {
+            match try_create_dcomp(state) {
+                Ok(target) => {
+                    state.target = Some(target.clone());
+                    return Ok(target);
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "DirectComposition backend unavailable; falling back to HWND rendering");
+                    state.dcomp_failed = true;
+                    state.dcomp = None;
+                }
+            }
         }
         unsafe {
             let factory: ID2D1Factory =
@@ -1199,8 +1444,150 @@ mod platform {
             let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
             let size = target.GetSize();
             tracing::debug!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
-            state.target = Some(target.clone());
-            Ok(target)
+            let render_target: ID2D1RenderTarget = target
+                .cast()
+                .map_err(|e| err(format!("ID2D1HwndRenderTarget cast failed: {e}")))?;
+            state.hwnd_target = Some(target);
+            state.target = Some(render_target.clone());
+            Ok(render_target)
+        }
+    }
+
+    /// (Re)create the D2D render target on the swap chain's back buffer.
+    fn dcomp_render_target(
+        swapchain: &IDXGISwapChain1,
+        factory: &ID2D1Factory,
+    ) -> Result<ID2D1RenderTarget, String> {
+        unsafe {
+            let buffer: IDXGISurface = swapchain
+                .GetBuffer(0)
+                .map_err(|e| format!("DXGI GetBuffer failed: {e}"))?;
+            let buffer_unk: windows::core::IUnknown = buffer
+                .cast()
+                .map_err(|e| format!("DXGI surface cast to IUnknown failed: {e}"))?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                ..Default::default()
+            };
+            factory
+                .CreateDxgiSurfaceRenderTarget(&buffer_unk, &props)
+                .map_err(|e| format!("CreateDxgiSurfaceRenderTarget failed: {e}"))
+        }
+    }
+
+    /// Build the D3D11 -> DXGI swap chain -> DirectComposition chain
+    /// for a window and return its first render target. The window
+    /// region/alpha handling stays HWND-level (SetWindowRgn/layered),
+    /// DComp only replaces how presented frames reach the screen.
+    fn try_create_dcomp(state: &mut NativeWindow) -> Result<ID2D1RenderTarget, String> {
+        unsafe {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut context_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> =
+                None;
+            windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
+            let d3d_device = device_opt.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
+            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()
+                .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+            let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
+            desc.Width = state.width.max(1);
+            desc.Height = state.height.max(1);
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.SampleDesc.Quality = 0;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.BufferCount = 2;
+            desc.Scaling = DXGI_SCALING_NONE;
+            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            desc.AlphaMode = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            let swapchain = dxgi_factory
+                .CreateSwapChainForHwnd(&d3d_device, state.hwnd, &desc, None, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>)
+                .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?;
+            let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
+                .cast()
+                .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
+            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
+                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+            let target = device
+                .CreateTargetForHwnd(state.hwnd, true)
+                .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
+            let visual = device
+                .CreateVisual()
+                .map_err(|e| format!("CreateVisual failed: {e}"))?;
+            let content: windows::core::IUnknown = swapchain
+                .cast()
+                .map_err(|e| format!("swap chain cast to IUnknown failed: {e}"))?;
+            visual
+                .SetContent(&content)
+                .map_err(|e| format!("visual SetContent failed: {e}"))?;
+            target
+                .SetRoot(&visual)
+                .map_err(|e| format!("target SetRoot failed: {e}"))?;
+            device.Commit().map_err(|e| format!("DComp Commit failed: {e}"))?;
+            let d2d_factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+            let surface = Box::new(DcompSurface {
+                _d3d_device: d3d_device,
+                _dxgi_factory: dxgi_factory,
+                device,
+                _target: target,
+                _visual: visual,
+                swapchain,
+                d2d_factory,
+            });
+            let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
+            tracing::info!(hwnd = state.hwnd.0 as isize, "DirectComposition render target created");
+            state.dcomp = Some(surface);
+            Ok(render_target)
+        }
+    }
+
+    /// Resize the DComp swap chain and rebuild its render target
+    /// (DXGI-surface targets cannot be Resized in place).
+    fn resize_dcomp(state: &mut NativeWindow, width: u32, height: u32) {
+        let Some(surface) = state.dcomp.as_deref() else {
+            return;
+        };
+        // Clone the COM pointers so no borrow of `state` survives the
+        // mutations below (dropping the target releases the back buffer).
+        let swapchain = surface.swapchain.clone();
+        let factory = surface.d2d_factory.clone();
+        drop(surface);
+        state.target = None;
+        state.images.clear();
+        let result = unsafe {
+            swapchain
+                .ResizeBuffers(
+                    0,
+                    width.max(1),
+                    height.max(1),
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .map_err(|e| format!("ResizeBuffers failed: {e}"))
+                .and_then(|()| dcomp_render_target(&swapchain, &factory))
+        };
+        match result {
+            Ok(target) => state.target = Some(target),
+            Err(e) => {
+                tracing::warn!(error = %e, "DComp resize failed; disabling DComp for this window");
+                state.dcomp_failed = true;
+                state.dcomp = None;
+            }
         }
     }
 
@@ -1251,7 +1638,7 @@ mod platform {
     }
 
     fn load_bitmap(
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         path: &PathBuf,
     ) -> CoreResult<ID2D1Bitmap> {
         unsafe {
@@ -1284,6 +1671,13 @@ mod platform {
     }
 
     fn render(hwnd: HWND) -> CoreResult<()> {
+        let started = std::time::Instant::now();
+        let result = render_inner(hwnd);
+        record_frame(started.elapsed());
+        result
+    }
+
+    fn render_inner(hwnd: HWND) -> CoreResult<()> {
         WINDOWS.with(|cell| {
             let mut map = cell.borrow_mut();
             let state = map
@@ -1388,6 +1782,19 @@ mod platform {
                     // paint recreates it (device-lost / stale target cases).
                     tracing::error!(error = %e, "EndDraw failed; dropping render target for recreation");
                     state.target = None;
+                    if state.dcomp.is_some() {
+                        // A failed DComp frame means the device is gone;
+                        // disable DComp for this window (HWND fallback).
+                        state.dcomp_failed = true;
+                        state.dcomp = None;
+                    }
+                } else if let Some(surface) = state.dcomp.as_deref() {
+                    // HWND targets present inside EndDraw; DComp needs the
+                    // explicit swap-chain Present to show the frame.
+                    let hr = surface.swapchain.Present(1, DXGI_PRESENT(0));
+                    if hr.0 < 0 {
+                        tracing::warn!(hr = hr.0, "DComp Present failed");
+                    }
                 }
             }
             Ok(())
@@ -1397,7 +1804,7 @@ mod platform {
     #[allow(clippy::too_many_arguments)]
     fn draw_text(
         state: &mut NativeWindow,
-        target: &ID2D1HwndRenderTarget,
+        target: &ID2D1RenderTarget,
         content: &str,
         x: f32,
         y: f32,
@@ -1460,5 +1867,48 @@ mod tests {
     fn ellipse_shape_is_distinct() {
         assert_ne!(WindowShape::Ellipse, WindowShape::Rectangle);
         assert_eq!(WindowShape::Rounded { radius: 12.0 }, WindowShape::Rounded { radius: 12.0 });
+    }
+
+    #[test]
+    fn elements_from_commands_roots_text_and_images_only() {
+        let commands = vec![
+            DrawCommand::Clear(Color::BLACK),
+            DrawCommand::FillRectangle { x: 0.0, y: 0.0, width: 10.0, height: 10.0, color: Color::BLACK },
+            DrawCommand::Text {
+                content: "hello".to_string(),
+                x: 5.0,
+                y: 6.0,
+                width: 100.0,
+                height: 20.0,
+                size: 14.0,
+                color: Color::WHITE,
+            },
+            DrawCommand::Image {
+                path: std::path::PathBuf::from("assets/cat.png"),
+                x: 1.0,
+                y: 2.0,
+                width: 30.0,
+                height: 40.0,
+                opacity: 1.0,
+            },
+        ];
+        let elements = elements_from_commands(&commands, "My Window");
+        assert_eq!(elements.len(), 3);
+        assert_eq!(elements[0].kind, UiElementKind::Window);
+        assert_eq!(elements[0].name, "My Window");
+        assert_eq!(elements[0].control_type_id(), 50032);
+        assert_eq!(elements[1].kind, UiElementKind::Text);
+        assert_eq!(elements[1].name, "hello");
+        assert_eq!(elements[1].control_type_id(), 50020);
+        assert_eq!(elements[2].kind, UiElementKind::Image);
+        assert_eq!(elements[2].name, "cat.png");
+        assert_eq!(elements[2].control_type_id(), 50021);
+    }
+
+    #[test]
+    fn elements_empty_commands_still_have_root() {
+        let elements = elements_from_commands(&[], "Solo");
+        assert_eq!(elements.len(), 1);
+        assert_eq!(elements[0].name, "Solo");
     }
 }

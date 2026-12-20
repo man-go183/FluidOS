@@ -47,6 +47,12 @@ struct ScriptState {
     grants_path: PathBuf,
     /// Most recently created window (used as notify balloon owner).
     last_window: std::sync::Mutex<Option<WindowId>>,
+    /// Pending file-watch notifications ("added:name" etc.), drained on tick.
+    file_events: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Raw watcher directory handles (usize), closed when replaced.
+    watch_handles: Arc<std::sync::Mutex<Vec<usize>>>,
+    /// Sequential hotkey id source for registerHotKey.
+    hotkey_seq: std::sync::Mutex<i32>,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -103,6 +109,18 @@ globalThis.__fluidosDispatchEvent = function (ev) {
     if (h.windowId != null && h.windowId !== ev.windowId) continue;
     try {
       const r = h.fn(ev);
+      if (r && r.catch) r.catch((e) => console.error(e));
+    } catch (e) { console.error(e); }
+  }
+};
+globalThis.__fluidosWatchCallbacks = [];
+globalThis.__fluidosRegisterWatch = function (fn) {
+  globalThis.__fluidosWatchCallbacks.push(fn);
+};
+globalThis.__fluidosNotifyFileChanged = function (info) {
+  for (const cb of globalThis.__fluidosWatchCallbacks) {
+    try {
+      const r = cb(info);
       if (r && r.catch) r.catch((e) => console.error(e));
     } catch (e) { console.error(e); }
   }
@@ -514,6 +532,47 @@ fn make_window_handle<'js>(
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, func: Function<'js>| {
             register_event(&ctx, None, Some(id.0), func)
         })?,
+    )?;
+
+    // Global hotkeys: fire as "hotkey" events with keyCode = the id
+    // returned here (use unregisterHotKey to remove).
+    let hotkey_state = state.clone();
+    obj.set(
+        "registerHotKey",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  mods: String,
+                  key: String,
+                  func: Function<'js>|
+                  -> Result<i32, Error> {
+                require_permission(&ctx, &hotkey_state, "hotkeys")?;
+                let (modifiers, vk) =
+                    parse_hotkey(&mods, &key).map_err(|m| js_err(&ctx, &m))?;
+                let hid = {
+                    let mut seq = hotkey_state.hotkey_seq.lock().unwrap();
+                    *seq += 1;
+                    *seq
+                };
+                engine_win::register_hotkey(id, hid, modifiers, vk)
+                    .map_err(|e| js_err(&ctx, &format!("registerHotKey failed: {e}")))?;
+                register_event(&ctx, Some("hotkey"), Some(id.0), func)?;
+                Ok(hid)
+            },
+        )?,
+    )?;
+    let unregister_state = state.clone();
+    obj.set(
+        "unregisterHotKey",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, hid: i32| -> Result<bool, Error> {
+                require_permission(&ctx, &unregister_state, "hotkeys")?;
+                engine_win::unregister_hotkey(id, hid)
+                    .map(|_| true)
+                    .map_err(|e| js_err(&ctx, &format!("unregisterHotKey failed: {e}")))
+            },
+        )?,
     )?;
 
     Ok(obj)
@@ -1012,7 +1071,7 @@ fn list_window_titles() -> Vec<String> {
     list
 }
 
-fn process_names() -> Result<(u32, Vec<String>), String> {
+fn process_entries() -> Result<Vec<(u32, String)>, String> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, CREATE_TOOLHELP_SNAPSHOT_FLAGS,
@@ -1024,19 +1083,24 @@ fn process_names() -> Result<(u32, Vec<String>), String> {
             .map_err(|e| e.to_string())?;
         let mut entry = PROCESSENTRY32W::default();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-        let mut names: Vec<String> = Vec::new();
-        let mut count: u32 = 0;
+        let mut entries: Vec<(u32, String)> = Vec::new();
         let mut result = Process32FirstW(snapshot, &mut entry);
         while result.is_ok() {
-            count += 1;
-            if names.len() < 24 {
-                names.push(wide_slice_string(&entry.szExeFile));
+            entries.push((entry.th32ProcessID, wide_slice_string(&entry.szExeFile)));
+            if entries.len() >= 8192 {
+                break;
             }
             result = Process32NextW(snapshot, &mut entry);
         }
         let _ = CloseHandle(snapshot);
-        Ok((count, names))
+        Ok(entries)
     }
+}
+
+fn process_names() -> Result<(u32, Vec<String>), String> {
+    let entries = process_entries()?;
+    let count = entries.len() as u32;
+    Ok((count, entries.into_iter().take(24).map(|e| e.1).collect()))
 }
 
 thread_local! {
@@ -1127,6 +1191,12 @@ fn notify_balloon(hwnd_usize: usize, title: &str, body: &str) -> bool {
 }
 
 fn screenshot_bmp(path: &Path) -> Result<(), String> {
+    screenshot_bmp_region(path, 0, 0, 0, 0)
+}
+
+/// Screenshot a screen region (or the full screen when w/h <= 0) to a BMP.
+/// Region is clamped to the screen bounds.
+fn screenshot_bmp_region(path: &Path, region_x: i32, region_y: i32, region_w: i32, region_h: i32) -> Result<(), String> {
     use windows::Win32::Graphics::Gdi::{
         BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
         GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, DIB_RGB_COLORS, SRCCOPY,
@@ -1139,8 +1209,17 @@ fn screenshot_bmp(path: &Path) -> Result<(), String> {
             let _ = ReleaseDC(None, screen_dc);
             return Err("CreateCompatibleDC failed".to_string());
         }
-        let width = GetSystemMetrics(SM_CXSCREEN).max(1);
-        let height = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(1);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(1);
+        let (src_x, src_y, width, height) = if region_w > 0 && region_h > 0 {
+            let x0 = region_x.clamp(0, screen_w - 1);
+            let y0 = region_y.clamp(0, screen_h - 1);
+            let x1 = (region_x + region_w).clamp(x0 + 1, screen_w);
+            let y1 = (region_y + region_h).clamp(y0 + 1, screen_h);
+            (x0, y0, x1 - x0, y1 - y0)
+        } else {
+            (0, 0, screen_w, screen_h)
+        };
         let bitmap = CreateCompatibleBitmap(screen_dc, width, height);
         if bitmap.0.is_null() {
             let _ = DeleteDC(mem_dc);
@@ -1148,7 +1227,7 @@ fn screenshot_bmp(path: &Path) -> Result<(), String> {
             return Err("CreateCompatibleBitmap failed".to_string());
         }
         let _ = SelectObject(mem_dc, bitmap);
-        BitBlt(mem_dc, 0, 0, width, height, screen_dc, 0, 0, SRCCOPY).map_err(|e| e.to_string())?;
+        BitBlt(mem_dc, 0, 0, width, height, screen_dc, src_x, src_y, SRCCOPY).map_err(|e| e.to_string())?;
         let mut info: BITMAPINFO = core::mem::zeroed();
         info.bmiHeader.biSize = std::mem::size_of::<windows::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = width;
@@ -1189,6 +1268,1020 @@ fn screenshot_bmp(path: &Path) -> Result<(), String> {
         std::fs::write(path, out).map_err(|e| format!("cannot write screenshot {path:?}: {e}"))?;
         Ok(())
     }
+}
+
+// --- Batch 2 capability helpers (files/network/audio/registry/wifi/...) ---
+// Signatures verified against the windows-0.58 crate sources.
+
+/// Resolve a script-supplied relative path inside the experience folder.
+/// Absolute paths and `..` escapes are rejected.
+fn scoped_path(state: &ScriptState, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let candidate = Path::new(rel);
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            _ => return Err(format!("path '{rel}' escapes the experience folder")),
+        }
+    }
+    let base =
+        std::fs::canonicalize(&state.base_dir).map_err(|e| format!("experience folder unavailable: {e}"))?;
+    let joined = base.join(candidate);
+    let mut existing = joined.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                existing.pop();
+            }
+            None => break,
+        }
+    }
+    let mut resolved = std::fs::canonicalize(&existing).unwrap_or(existing);
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&base) {
+        return Err(format!("path '{rel}' escapes the experience folder"));
+    }
+    Ok(resolved)
+}
+
+fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+/// Blocking HTTP/HTTPS GET via WinHTTP. Returns (status code, body text).
+fn http_fetch(url: &str) -> Result<(u32, String), String> {
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    };
+    use windows_core::PCWSTR;
+    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err(format!("unsupported URL scheme in '{url}' (want http:// or https://)"));
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+            (h, p.parse::<u16>().unwrap_or(if https { 443 } else { 80 }))
+        }
+        _ => (hostport, if https { 443 } else { 80 }),
+    };
+    if host.is_empty() {
+        return Err(format!("missing host in '{url}'"));
+    }
+    let agent = wide("FluidOS/1.0");
+    let host_wide = wide(host);
+    let path_wide = wide(path);
+    unsafe {
+        let session = WinHttpOpen(
+            PCWSTR(agent.as_ptr()),
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        );
+        if session.is_null() {
+            return Err("WinHttpOpen failed".to_string());
+        }
+        let close_all = |a: *mut core::ffi::c_void, b: *mut core::ffi::c_void, c: *mut core::ffi::c_void| {
+            for h in [a, b, c] {
+                if !h.is_null() {
+                    let _ = WinHttpCloseHandle(h);
+                }
+            }
+        };
+        let connect = WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), port, 0);
+        if connect.is_null() {
+            close_all(session, std::ptr::null_mut(), std::ptr::null_mut());
+            return Err("WinHttpConnect failed".to_string());
+        }
+        let flags = if https { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        let request = WinHttpOpenRequest(
+            connect,
+            windows_core::w!("GET"),
+            PCWSTR(path_wide.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            flags,
+        );
+        if request.is_null() {
+            close_all(session, connect, std::ptr::null_mut());
+            return Err("WinHttpOpenRequest failed".to_string());
+        }
+        let outcome: Result<(u32, String), String> = (|| {
+            WinHttpSendRequest(request, None, None, 0, 0, 0).map_err(|e| e.to_string())?;
+            WinHttpReceiveResponse(request, std::ptr::null_mut()).map_err(|e| e.to_string())?;
+            // Status code (WINHTTP_QUERY_STATUS_CODE = 19).
+            let mut status_buf = vec![0u16; 32];
+            let mut status_len = (status_buf.len() * 2) as u32;
+            let mut status_index = 0u32;
+            let status = match WinHttpQueryHeaders(
+                request,
+                19,
+                PCWSTR::null(),
+                Some(status_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut status_len,
+                &mut status_index,
+            ) {
+                Ok(()) => {
+                    let chars = (status_len as usize / 2).min(status_buf.len());
+                    String::from_utf16_lossy(&status_buf[..chars]).trim().parse::<u32>().unwrap_or(0)
+                }
+                Err(_) => 0,
+            };
+            let mut body: Vec<u8> = Vec::new();
+            let mut chunk = vec![0u8; 8192];
+            loop {
+                let mut read: u32 = 0;
+                WinHttpReadData(
+                    request,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    chunk.len() as u32,
+                    &mut read,
+                )
+                .map_err(|e| e.to_string())?;
+                if read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..read as usize]);
+                if body.len() >= 10 * 1024 * 1024 {
+                    break;
+                }
+            }
+            Ok((status, String::from_utf8_lossy(&body).into_owned()))
+        })();
+        close_all(session, connect, request);
+        outcome
+    }
+}
+
+fn mci_command(command: &str) -> u32 {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Media::Multimedia::mciSendStringW;
+    use windows_core::PCWSTR;
+    let cmd = wide(command);
+    let mut buf = vec![0u16; 256];
+    unsafe { mciSendStringW(PCWSTR(cmd.as_ptr()), Some(&mut buf), HWND::default()) }
+}
+
+fn audio_play_file(path: &Path) -> Result<(), String> {
+    if path.to_string_lossy().contains('"') {
+        return Err("audio path may not contain a quote character".to_string());
+    }
+    let _ = mci_command("stop fluidosAudio");
+    let _ = mci_command("close fluidosAudio");
+    let open = format!("open \"{}\" type mpegvideo alias fluidosAudio", path.display());
+    let ret = mci_command(&open);
+    if ret != 0 {
+        return Err(format!("could not open audio file (MCI error {ret})"));
+    }
+    let ret = mci_command("play fluidosAudio");
+    if ret != 0 {
+        return Err(format!("could not play audio file (MCI error {ret})"));
+    }
+    Ok(())
+}
+
+fn audio_stop() -> bool {
+    let _ = mci_command("stop fluidosAudio");
+    mci_command("close fluidosAudio") == 0
+}
+
+fn registry_root(name: &str) -> Result<windows::Win32::System::Registry::HKEY, String> {
+    use windows::Win32::System::Registry::*;
+    Ok(match name.trim().to_ascii_uppercase().as_str() {
+        "HKCU" | "HKEY_CURRENT_USER" => HKEY_CURRENT_USER,
+        "HKLM" | "HKEY_LOCAL_MACHINE" => HKEY_LOCAL_MACHINE,
+        "HKCR" | "HKEY_CLASSES_ROOT" => HKEY_CLASSES_ROOT,
+        "HKU" | "HKEY_USERS" => HKEY_USERS,
+        "HKCC" | "HKEY_CURRENT_CONFIG" => HKEY_CURRENT_CONFIG,
+        other => {
+            return Err(format!(
+                "unknown registry root '{other}' (want HKCU/HKLM/HKCR/HKU/HKCC)"
+            ))
+        }
+    })
+}
+
+fn registry_read_string(root: &str, subkey: &str, value: &str) -> Result<String, String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, KEY_READ, REG_VALUE_TYPE,
+    };
+    use windows_core::PCWSTR;
+    let root_key = registry_root(root)?;
+    let sub_wide = wide(subkey);
+    let name_wide = wide(value);
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let ret = RegOpenKeyExW(root_key, PCWSTR(sub_wide.as_ptr()), 0, KEY_READ, &mut key);
+        if ret.0 != 0 {
+            return Err(format!("cannot open registry key '{subkey}' (error {})", ret.0));
+        }
+        let outcome: Result<String, String> = (|| {
+            let mut size: u32 = 0;
+            let ret = RegQueryValueExW(
+                key,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                None,
+                None,
+                Some(&mut size),
+            );
+            if ret.0 != 0 {
+                return Err(format!("registry value '{value}' not found (error {})", ret.0));
+            }
+            let mut buf = vec![0u8; size.max(1) as usize];
+            let mut kind = REG_VALUE_TYPE(0);
+            let mut copied = size;
+            let ret = RegQueryValueExW(
+                key,
+                PCWSTR(name_wide.as_ptr()),
+                None,
+                Some(&mut kind),
+                Some(buf.as_mut_ptr()),
+                Some(&mut copied),
+            );
+            if ret.0 != 0 {
+                return Err(format!("cannot read registry value '{value}' (error {})", ret.0));
+            }
+            match kind.0 {
+                1 => {
+                    // REG_SZ: UTF-16LE, NUL-terminated.
+                    let units: Vec<u16> = buf[..copied as usize]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    Ok(wide_slice_string(&units))
+                }
+                4 => {
+                    // REG_DWORD
+                    let mut b = [0u8; 4];
+                    let take = copied.min(4) as usize;
+                    b[..take].copy_from_slice(&buf[..take]);
+                    Ok(u32::from_le_bytes(b).to_string())
+                }
+                other => Err(format!(
+                    "registry value '{value}' has unsupported type {other} (want REG_SZ/REG_DWORD)"
+                )),
+            }
+        })();
+        let _ = RegCloseKey(key);
+        outcome
+    }
+}
+
+fn registry_write_value(
+    root: &str,
+    subkey: &str,
+    value: &str,
+    kind: windows::Win32::System::Registry::REG_VALUE_TYPE,
+    data: &[u8],
+) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, KEY_WRITE, REG_OPEN_CREATE_OPTIONS,
+    };
+    use windows_core::PCWSTR;
+    let root_key = registry_root(root)?;
+    let sub_wide = wide(subkey);
+    let name_wide = wide(value);
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let ret = RegCreateKeyExW(
+            root_key,
+            PCWSTR(sub_wide.as_ptr()),
+            0,
+            PCWSTR::null(),
+            REG_OPEN_CREATE_OPTIONS(0),
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        );
+        if ret.0 != 0 {
+            return Err(format!("cannot create registry key '{subkey}' (error {})", ret.0));
+        }
+        let ret = RegSetValueExW(key, PCWSTR(name_wide.as_ptr()), 0, kind, Some(data));
+        let _ = RegCloseKey(key);
+        if ret.0 != 0 {
+            return Err(format!("cannot write registry value '{value}' (error {})", ret.0));
+        }
+        Ok(())
+    }
+}
+
+fn registry_write_string(root: &str, subkey: &str, value: &str, text: &str) -> Result<(), String> {
+    use windows::Win32::System::Registry::REG_VALUE_TYPE;
+    let units = wide(text);
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for u in &units {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    registry_write_value(root, subkey, value, REG_VALUE_TYPE(1), &bytes)
+}
+
+fn registry_write_dword(root: &str, subkey: &str, value: &str, number: u32) -> Result<(), String> {
+    use windows::Win32::System::Registry::REG_VALUE_TYPE;
+    registry_write_value(root, subkey, value, REG_VALUE_TYPE(4), &number.to_le_bytes())
+}
+
+struct WifiInfo {
+    ssid: String,
+    profile: String,
+    signal: u32,
+    connected: bool,
+}
+
+fn wlan_open() -> Result<windows::Win32::Foundation::HANDLE, String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::WlanOpenHandle;
+    unsafe {
+        let mut handle = HANDLE::default();
+        let mut negotiated: u32 = 0;
+        let ret = WlanOpenHandle(2, None, &mut negotiated, &mut handle);
+        if ret != 0 {
+            return Err(format!("WlanOpenHandle failed ({ret})"));
+        }
+        Ok(handle)
+    }
+}
+
+fn wlan_interface_guids(
+    handle: windows::Win32::Foundation::HANDLE,
+) -> Result<Vec<windows_core::GUID>, String> {
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanEnumInterfaces, WlanFreeMemory, WLAN_INTERFACE_INFO_LIST,
+    };
+    unsafe {
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let ret = WlanEnumInterfaces(handle, None, &mut list);
+        if ret != 0 || list.is_null() {
+            return Err(format!("WlanEnumInterfaces failed ({ret})"));
+        }
+        let count = (*list).dwNumberOfItems as usize;
+        // InterfaceInfo is a [..; 1] placeholder array at the first element.
+        let infos = std::slice::from_raw_parts((*list).InterfaceInfo.as_ptr(), count.max(1));
+        let guids: Vec<windows_core::GUID> =
+            infos.iter().take(count).map(|i| i.InterfaceGuid).collect();
+        WlanFreeMemory(list as *const core::ffi::c_void);
+        Ok(guids)
+    }
+}
+
+fn wifi_info() -> Result<WifiInfo, String> {
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanCloseHandle, WlanFreeMemory, WlanQueryInterface, WLAN_CONNECTION_ATTRIBUTES,
+        wlan_intf_opcode_current_connection,
+    };
+    unsafe {
+        let handle = wlan_open()?;
+        let outcome: Result<WifiInfo, String> = (|| {
+            let guids = wlan_interface_guids(handle)?;
+            for guid in &guids {
+                let mut size: u32 = 0;
+                let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+                let ret = WlanQueryInterface(
+                    handle,
+                    guid,
+                    wlan_intf_opcode_current_connection,
+                    None,
+                    &mut size,
+                    &mut data,
+                    None,
+                );
+                if ret == 0
+                    && !data.is_null()
+                    && (size as usize) >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
+                    let attrs = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let ssid_len =
+                        (attrs.wlanAssociationAttributes.dot11Ssid.uSSIDLength as usize).min(32);
+                    let ssid_bytes = &attrs.wlanAssociationAttributes.dot11Ssid.ucSSID[..ssid_len];
+                    let info = WifiInfo {
+                        ssid: String::from_utf8_lossy(ssid_bytes).into_owned(),
+                        profile: wide_slice_string(&attrs.strProfileName),
+                        signal: attrs.wlanAssociationAttributes.wlanSignalQuality,
+                        connected: attrs.isState.0 == 1,
+                    };
+                    WlanFreeMemory(data);
+                    return Ok(info);
+                }
+                if !data.is_null() {
+                    WlanFreeMemory(data);
+                }
+            }
+            Err("no Wi-Fi interface is connected".to_string())
+        })();
+        let _ = WlanCloseHandle(handle, None);
+        outcome
+    }
+}
+
+fn wifi_connect(ssid: &str, password: Option<&str>) -> Result<(), String> {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::NetworkManagement::WiFi::{
+        WlanCloseHandle, WlanConnect, WlanSetProfile, DOT11_BSS_TYPE, DOT11_SSID,
+        WLAN_CONNECTION_PARAMETERS, wlan_connection_mode_profile,
+    };
+    use windows_core::PCWSTR;
+    let key = match password {
+        Some(p) if !p.is_empty() => format!(
+            "<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>",
+            xml_escape(p)
+        ),
+        _ => String::new(),
+    };
+    let profile_xml = format!(
+        "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{}</name><SSIDConfig><SSID><name>{}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security><authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption>{}</security></MSM></WLANProfile>",
+        xml_escape(ssid),
+        xml_escape(ssid),
+        key
+    );
+    unsafe {
+        let handle = wlan_open()?;
+        let outcome: Result<(), String> = (|| {
+            let guids = wlan_interface_guids(handle)?;
+            let guid = guids
+                .first()
+                .ok_or_else(|| "no Wi-Fi interface found".to_string())?;
+            let xml_wide = wide(&profile_xml);
+            let mut reason: u32 = 0;
+            let ret = WlanSetProfile(
+                handle,
+                guid,
+                0,
+                PCWSTR(xml_wide.as_ptr()),
+                PCWSTR::null(),
+                BOOL(1),
+                None,
+                &mut reason,
+            );
+            if ret != 0 {
+                return Err(format!("WlanSetProfile failed ({ret}, reason {reason})"));
+            }
+            let ssid_bytes = ssid.as_bytes();
+            if ssid_bytes.len() > 32 {
+                return Err("SSID too long".to_string());
+            }
+            let mut dot11 = DOT11_SSID::default();
+            dot11.uSSIDLength = ssid_bytes.len() as u32;
+            dot11.ucSSID[..ssid_bytes.len()].copy_from_slice(ssid_bytes);
+            let ssid_wide = wide(ssid);
+            let params = WLAN_CONNECTION_PARAMETERS {
+                wlanConnectionMode: wlan_connection_mode_profile,
+                strProfile: PCWSTR(ssid_wide.as_ptr()),
+                pDot11Ssid: &mut dot11,
+                pDesiredBssidList: std::ptr::null_mut(),
+                dot11BssType: DOT11_BSS_TYPE(0),
+                dwFlags: 0,
+            };
+            let ret = WlanConnect(handle, guid, &params, None);
+            if ret != 0 {
+                return Err(format!("WlanConnect failed ({ret})"));
+            }
+            Ok(())
+        })();
+        let _ = WlanCloseHandle(handle, None);
+        outcome
+    }
+}
+
+fn run_powershell(script: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW so no console flashes behind the GUI app.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("powershell")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|e| format!("cannot run powershell: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "powershell failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn brightness_get() -> Result<u32, String> {
+    let text = run_powershell(
+        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness",
+    )?;
+    text.parse::<u32>()
+        .map_err(|_| format!("could not read brightness (got '{text}')"))
+}
+
+fn brightness_set(level: u32) -> Result<(), String> {
+    let level = level.min(100);
+    run_powershell(&format!(
+        "Invoke-CimMethod -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={level}}}"
+    ))?;
+    Ok(())
+}
+
+unsafe extern "system" fn enum_window_entry_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::BOOL {
+    use windows::Win32::Foundation::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+    unsafe {
+        let list = &mut *(lparam.0 as *mut Vec<(usize, String)>);
+        if list.len() >= 128 {
+            return BOOL(0);
+        }
+        if IsWindowVisible(hwnd).as_bool() {
+            let len = GetWindowTextLengthW(hwnd);
+            if len > 0 {
+                let mut buffer = vec![0u16; len as usize + 1];
+                let copied = GetWindowTextW(hwnd, &mut buffer);
+                if copied > 0 {
+                    let title = String::from_utf16_lossy(&buffer[..copied.min(len) as usize]);
+                    if !title.trim().is_empty() {
+                        list.push((hwnd.0 as usize, title));
+                    }
+                }
+            }
+        }
+    }
+    BOOL(1)
+}
+
+fn list_window_entries() -> Vec<(usize, String)> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+    let mut list: Vec<(usize, String)> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_window_entry_proc),
+            LPARAM(&mut list as *mut Vec<(usize, String)> as isize),
+        );
+    }
+    list
+}
+
+fn focus_window_title(title: &str) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+    match list_window_entries().iter().find(|(_, t)| t == title) {
+        Some((ptr, _)) => {
+            unsafe { SetForegroundWindow(HWND(*ptr as *mut core::ffi::c_void)).as_bool() }
+        }
+        None => false,
+    }
+}
+
+fn close_app_window_title(title: &str) -> bool {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    match list_window_entries().iter().find(|(_, t)| t == title) {
+        Some((ptr, _)) => unsafe {
+            PostMessageW(HWND(*ptr as *mut core::ffi::c_void), WM_CLOSE, WPARAM(0), LPARAM(0))
+                .is_ok()
+        },
+        None => false,
+    }
+}
+
+fn kill_process_name(exe_name: &str) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, BOOL};
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_ACCESS_RIGHTS,
+    };
+    let Ok(entries) = process_entries() else {
+        return false;
+    };
+    let mut any = false;
+    for (pid, name) in entries.iter().filter(|(_, n)| n == exe_name) {
+        unsafe {
+            // PROCESS_TERMINATE = 1
+            if let Ok(handle) = OpenProcess(PROCESS_ACCESS_RIGHTS(1), BOOL(0), *pid) {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+                any = true;
+            }
+        }
+    }
+    any
+}
+
+fn clipboard_formats() -> Vec<String> {
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EnumClipboardFormats, GetClipboardFormatNameW, OpenClipboard,
+    };
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut format: u32 = 0;
+        loop {
+            format = EnumClipboardFormats(format);
+            if format == 0 || out.len() >= 64 {
+                break;
+            }
+            // Standard clipboard format ids (CF_*); registered formats
+            // carry their own names.
+            let label = match format {
+                1 => "CF_TEXT",
+                2 => "CF_BITMAP",
+                8 => "CF_DIB",
+                13 => "CF_UNICODETEXT",
+                14 => "CF_OEMTEXT",
+                15 => "CF_HDROP",
+                16 => "CF_LOCALE",
+                17 => "CF_DIBV5",
+                _ => "",
+            };
+            if !label.is_empty() {
+                out.push(label.to_string());
+            } else {
+                let mut buf = vec![0u16; 256];
+                let copied = GetClipboardFormatNameW(format, &mut buf);
+                if copied > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                } else {
+                    out.push(format!("CF_FORMAT_{format}"));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+fn clipboard_files() -> Vec<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+    // CF_HDROP = 15
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return Vec::new();
+        }
+        let files = (|| -> Vec<String> {
+            let Ok(handle) = GetClipboardData(15) else {
+                return Vec::new();
+            };
+            let ptr = GlobalLock(HGLOBAL(handle.0));
+            if ptr.is_null() {
+                return Vec::new();
+            }
+            let hdrop = HDROP(ptr);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            let mut out = Vec::new();
+            for i in 0..count.min(256) {
+                let mut buf = vec![0u16; 1024];
+                let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if copied > 0 {
+                    out.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                }
+            }
+            let _ = GlobalUnlock(HGLOBAL(handle.0));
+            out
+        })();
+        let _ = CloseClipboard();
+        files
+    }
+}
+
+fn printers_list() -> Result<Vec<String>, String> {
+    use windows::Win32::Graphics::Printing::{EnumPrintersW, PRINTER_INFO_2W};
+    use windows_core::PCWSTR;
+    unsafe {
+        // PRINTER_ENUM_LOCAL = 2, level 2 = PRINTER_INFO_2W.
+        let mut needed: u32 = 0;
+        let mut returned: u32 = 0;
+        let first = EnumPrintersW(2, PCWSTR::null(), 2, None, &mut needed, &mut returned);
+        if needed == 0 {
+            return first.map(|_| Vec::new()).map_err(|e| e.to_string());
+        }
+        let mut buf = vec![0u8; needed as usize];
+        EnumPrintersW(2, PCWSTR::null(), 2, Some(&mut buf), &mut needed, &mut returned)
+            .map_err(|e| e.to_string())?;
+        let infos =
+            std::slice::from_raw_parts(buf.as_ptr() as *const PRINTER_INFO_2W, returned as usize);
+        Ok(infos
+            .iter()
+            .take(64)
+            .map(|p| wide_ptr_string(p.pPrinterName.0 as *const u16))
+            .collect())
+    }
+}
+
+fn bluetooth_list() -> Result<Vec<String>, String> {
+    use windows::Win32::Devices::Bluetooth::{
+        BluetoothFindDeviceClose, BluetoothFindFirstDevice, BluetoothFindNextDevice,
+        BLUETOOTH_DEVICE_INFO, BLUETOOTH_DEVICE_SEARCH_PARAMS,
+    };
+    use windows::Win32::Foundation::BOOL;
+    unsafe {
+        let mut params = BLUETOOTH_DEVICE_SEARCH_PARAMS::default();
+        params.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32;
+        params.fReturnAuthenticated = BOOL(1);
+        params.fReturnRemembered = BOOL(1);
+        params.fReturnUnknown = BOOL(1);
+        params.fReturnConnected = BOOL(1);
+        params.fIssueInquiry = BOOL(1);
+        params.cTimeoutMultiplier = 4;
+        let mut info = BLUETOOTH_DEVICE_INFO::default();
+        info.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+        let find = BluetoothFindFirstDevice(&params, &mut info).map_err(|e| e.to_string())?;
+        let mut out = vec![wide_slice_string(&info.szName)];
+        loop {
+            if out.len() >= 32 {
+                break;
+            }
+            let mut next = BLUETOOTH_DEVICE_INFO::default();
+            next.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+            if BluetoothFindNextDevice(find, &mut next).is_err() {
+                break;
+            }
+            out.push(wide_slice_string(&next.szName));
+        }
+        let _ = BluetoothFindDeviceClose(find);
+        Ok(out)
+    }
+}
+
+/// Poll a WinRT async operation to completion (5s cap), then GetResults.
+fn block_on_op<T>(op: windows_core::IAsyncOperation<T>) -> Result<T, String>
+where
+    T: windows_core::RuntimeType,
+{
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let status = op.Status().map_err(|e| e.to_string())?;
+        match status.0 {
+            1 => break, // Completed
+            2 => return Err("async operation cancelled".to_string()),
+            3 => return Err("async operation failed".to_string()),
+            _ => {
+                if std::time::Instant::now() > deadline {
+                    return Err("timed out waiting for Windows async operation".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+    op.GetResults().map_err(|e| e.to_string())
+}
+
+/// (available, playing, status name, title, artist) for the current
+/// system media session (SMTC). Any failure degrades to unavailable.
+fn smtc_state() -> (bool, bool, String, String, String) {
+    use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    let unavailable = (false, false, String::new(), String::new(), String::new());
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let op = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync() {
+        Ok(o) => o,
+        Err(_) => return unavailable,
+    };
+    let manager = match block_on_op(op) {
+        Ok(m) => m,
+        Err(_) => return unavailable,
+    };
+    let session = match manager.GetCurrentSession() {
+        Ok(s) => s,
+        Err(_) => return unavailable,
+    };
+    let status_name = match session.GetPlaybackInfo() {
+        Ok(info) => match info.PlaybackStatus() {
+            Ok(s) => match s.0 {
+                4 => "Playing",
+                5 => "Paused",
+                3 => "Stopped",
+                2 => "Changing",
+                1 => "Opened",
+                _ => "Closed",
+            }
+            .to_string(),
+            Err(_) => "Unknown".to_string(),
+        },
+        Err(_) => "Unknown".to_string(),
+    };
+    let (title, artist) = match session.TryGetMediaPropertiesAsync() {
+        Ok(pop) => match block_on_op(pop) {
+            Ok(props) => (
+                props.Title().map(|h| h.to_string_lossy()).unwrap_or_default(),
+                props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default(),
+            ),
+            Err(_) => (String::new(), String::new()),
+        },
+        Err(_) => (String::new(), String::new()),
+    };
+    let playing = status_name == "Playing";
+    (true, playing, status_name, title, artist)
+}
+
+/// Show a WinRT toast attributed to the "FluidOS" app id (registered in
+/// HKCU on first use). Best-effort: false means the toast did not show.
+fn toast_show(title: &str, body: &str) -> bool {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows_core::HSTRING;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let _ = registry_write_string(
+        "HKCU",
+        r"Software\Classes\AppUserModelId\FluidOS",
+        "DisplayName",
+        "FluidOS",
+    );
+    let _ = registry_write_dword(
+        "HKCU",
+        r"Software\Classes\AppUserModelId\FluidOS",
+        "ShowInSettings",
+        1,
+    );
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(title),
+        xml_escape(body)
+    );
+    let doc = match XmlDocument::new() {
+        Ok(d) => d,
+        Err(_) => return false,
+    };
+    if doc.LoadXml(&HSTRING::from(xml)).is_err() {
+        return false;
+    }
+    let toast = match ToastNotification::CreateToastNotification(&doc) {
+        Ok(t) => t,
+        Err(_) => return false,
+    };
+    let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("FluidOS")) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    notifier.Show(&toast).is_ok()
+}
+
+/// Watch a folder with ReadDirectoryChangesW; events queue into
+/// state.file_events as "added:name" / "removed:name" / "modified:name" /
+/// "renamed-from:name" / "renamed-to:name" and drain on the JS tick.
+fn spawn_file_watcher(state: Arc<ScriptState>, folder: PathBuf) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+    };
+    use windows_core::PCWSTR;
+    let folder_wide = wide(&folder.to_string_lossy());
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(folder_wide.as_ptr()),
+            1, // FILE_LIST_DIRECTORY
+            FILE_SHARE_MODE(0x0000_0002 | 0x0000_0004 | 0x0000_0008), // READ|WRITE|DELETE
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0x0200_0000), // FILE_FLAG_BACKUP_SEMANTICS
+            HANDLE(std::ptr::null_mut()),
+        )
+    };
+    let Ok(handle) = handle else {
+        tracing::warn!(target: "js", "watchFolder: cannot open folder {}", folder.display());
+        return;
+    };
+    let handle_usize = handle.0 as usize;
+    state
+        .watch_handles
+        .lock()
+        .unwrap()
+        .push(handle_usize);
+    let events = state.file_events.clone();
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::{BOOL, HANDLE};
+        use windows::Win32::Storage::FileSystem::{ReadDirectoryChangesW, FILE_NOTIFY_CHANGE};
+        let dir_handle = HANDLE(handle_usize as *mut core::ffi::c_void);
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let mut bytes: u32 = 0;
+            // FILE_NAME | DIR_NAME | LAST_WRITE = 0x01 | 0x02 | 0x10
+            let filter = FILE_NOTIFY_CHANGE(0x0000_0013);
+            let ok = unsafe {
+                ReadDirectoryChangesW(
+                    dir_handle,
+                    buffer.as_mut_ptr() as *mut core::ffi::c_void,
+                    buffer.len() as u32,
+                    BOOL(0),
+                    filter,
+                    Some(&mut bytes),
+                    None,
+                    None,
+                )
+            };
+            if ok.is_err() || bytes == 0 {
+                break;
+            }
+            let total = bytes as usize;
+            let mut offset = 0usize;
+            while offset + 12 <= total {
+                let next = u32::from_le_bytes(buffer[offset..offset + 4].try_into().unwrap());
+                let action = u32::from_le_bytes(buffer[offset + 4..offset + 8].try_into().unwrap());
+                let name_len =
+                    u32::from_le_bytes(buffer[offset + 8..offset + 12].try_into().unwrap()) as usize;
+                let name_end = (offset + 12 + name_len).min(total);
+                let units: Vec<u16> = buffer[offset + 12..name_end]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                let action_name = match action {
+                    1 => "added",
+                    2 => "removed",
+                    3 => "modified",
+                    4 => "renamed-from",
+                    5 => "renamed-to",
+                    _ => "changed",
+                };
+                events
+                    .lock()
+                    .unwrap()
+                    .push(format!("{action_name}:{}", String::from_utf16_lossy(&units)));
+                if next == 0 {
+                    break;
+                }
+                offset += next as usize;
+            }
+        }
+    });
+}
+
+/// Parse a hotkey spec ("Control+Shift+K", "F5") into (modifiers, vk).
+/// Modifier bits: MOD_ALT=1, MOD_CONTROL=2, MOD_SHIFT=4, MOD_WIN=8.
+fn parse_hotkey(mods: &str, key: &str) -> Result<(u32, u32), String> {
+    let mut modifiers: u32 = 0;
+    for part in mods.split('+') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => modifiers |= 2,
+            "alt" => modifiers |= 1,
+            "shift" => modifiers |= 4,
+            "win" | "windows" | "meta" => modifiers |= 8,
+            "" => {}
+            other => return Err(format!("unknown hotkey modifier '{other}'")),
+        }
+    }
+    let k = key.trim();
+    let vk: u32 = if k.len() == 1 {
+        let c = k.chars().next().unwrap();
+        if c.is_ascii_alphanumeric() {
+            c.to_ascii_uppercase() as u32
+        } else {
+            return Err(format!("unsupported hotkey key '{key}'"));
+        }
+    } else {
+        let lower = k.to_ascii_lowercase();
+        match lower.as_str() {
+            "space" => 0x20,
+            "enter" | "return" => 0x0D,
+            "escape" | "esc" => 0x1B,
+            "tab" => 0x09,
+            "backspace" => 0x08,
+            "delete" | "del" => 0x2E,
+            "insert" => 0x2D,
+            "home" => 0x24,
+            "end" => 0x23,
+            "pageup" => 0x21,
+            "pagedown" => 0x22,
+            "arrowup" => 0x26,
+            "arrowdown" => 0x28,
+            "arrowleft" => 0x25,
+            "arrowright" => 0x27,
+            _ => {
+                let vk = lower
+                    .strip_prefix('f')
+                    .and_then(|n| n.parse::<u32>().ok())
+                    .filter(|n| (1..=12).contains(n))
+                    .map(|n| 0x70 + n - 1);
+                match vk {
+                    Some(v) => v,
+                    None => return Err(format!("unsupported hotkey key '{key}'")),
+                }
+            }
+        }
+    };
+    Ok((modifiers, vk))
 }
 
 fn make_system_object<'js>(
@@ -1711,6 +2804,334 @@ fn make_system_object<'js>(
         })?,
     )?;
 
+    // --- Batch 2: files / audio / registry / wifi / brightness / control ---
+    let read_file_state = state.clone();
+    obj.set(
+        "readFile",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<String, Error> {
+                require_permission(&ctx, &read_file_state, "files")?;
+                let path = scoped_path(&read_file_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                std::fs::read_to_string(&path)
+                    .map_err(|e| js_err(&ctx, &format!("readFile failed: {e}")))
+            },
+        )?,
+    )?;
+
+    let write_file_state = state.clone();
+    obj.set(
+        "writeFile",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String, text: String| -> Result<bool, Error> {
+                require_permission(&ctx, &write_file_state, "files")?;
+                let path = scoped_path(&write_file_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| js_err(&ctx, &format!("writeFile failed: {e}")))?;
+                }
+                std::fs::write(&path, text)
+                    .map_err(|e| js_err(&ctx, &format!("writeFile failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let file_exists_state = state.clone();
+    obj.set(
+        "fileExists",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<bool, Error> {
+                require_permission(&ctx, &file_exists_state, "files")?;
+                let path = scoped_path(&file_exists_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                Ok(path.is_file())
+            },
+        )?,
+    )?;
+
+    let list_files_state = state.clone();
+    obj.set(
+        "listFiles",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<Vec<String>, Error> {
+                require_permission(&ctx, &list_files_state, "files")?;
+                let path = scoped_path(&list_files_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                let mut names: Vec<String> = Vec::new();
+                let entries = std::fs::read_dir(&path)
+                    .map_err(|e| js_err(&ctx, &format!("listFiles failed: {e}")))?;
+                for entry in entries.flatten() {
+                    let mut name = entry.file_name().to_string_lossy().into_owned();
+                    if entry.path().is_dir() {
+                        name.push('/');
+                    }
+                    names.push(name);
+                }
+                names.sort();
+                Ok(names)
+            },
+        )?,
+    )?;
+
+    let play_audio_state = state.clone();
+    obj.set(
+        "playAudio",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<bool, Error> {
+                require_permission(&ctx, &play_audio_state, "media")?;
+                let path = scoped_path(&play_audio_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                audio_play_file(&path)
+                    .map(|_| true)
+                    .map_err(|m| js_err(&ctx, &format!("playAudio failed: {m}")))
+            },
+        )?,
+    )?;
+
+    let stop_audio_state = state.clone();
+    obj.set(
+        "stopAudio",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<bool, Error> {
+            require_permission(&ctx, &stop_audio_state, "media")?;
+            Ok(audio_stop())
+        })?,
+    )?;
+
+    let registry_read_state = state.clone();
+    obj.set(
+        "registryRead",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, root: String, path: String, name: String| -> Result<String, Error> {
+                require_permission(&ctx, &registry_read_state, "registry")?;
+                registry_read_string(&root, &path, &name)
+                    .map_err(|m| js_err(&ctx, &format!("registryRead failed: {m}")))
+            },
+        )?,
+    )?;
+
+    let registry_write_state = state.clone();
+    obj.set(
+        "registryWriteString",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  root: String,
+                  path: String,
+                  name: String,
+                  value: String|
+                  -> Result<bool, Error> {
+                require_permission(&ctx, &registry_write_state, "registry")?;
+                registry_write_string(&root, &path, &name, &value)
+                    .map(|_| true)
+                    .map_err(|m| js_err(&ctx, &format!("registryWriteString failed: {m}")))
+            },
+        )?,
+    )?;
+
+    let wifi_state = state.clone();
+    obj.set(
+        "wifi",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &wifi_state, "wifi")?;
+            let info = wifi_info().map_err(|m| js_err(&ctx, &format!("wifi failed: {m}")))?;
+            let obj = Object::new(ctx.clone())?;
+            obj.set("ssid", info.ssid)?;
+            obj.set("profile", info.profile)?;
+            obj.set("signal", info.signal)?;
+            obj.set("connected", info.connected)?;
+            obj.into_js(&ctx)
+        })?,
+    )?;
+
+    let wifi_connect_state = state.clone();
+    obj.set(
+        "wifiConnect",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, ssid: String, password: Opt<String>| -> Result<bool, Error> {
+                require_permission(&ctx, &wifi_connect_state, "wifi")?;
+                wifi_connect(&ssid, password.0.as_deref())
+                    .map(|_| true)
+                    .map_err(|m| js_err(&ctx, &format!("wifiConnect failed: {m}")))
+            },
+        )?,
+    )?;
+
+    let brightness_state = state.clone();
+    obj.set(
+        "brightness",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<u32, Error> {
+            require_permission(&ctx, &brightness_state, "brightness")?;
+            brightness_get().map_err(|m| js_err(&ctx, &format!("brightness failed: {m}")))
+        })?,
+    )?;
+
+    let set_brightness_state = state.clone();
+    obj.set(
+        "setBrightness",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, level: u32| -> Result<bool, Error> {
+                require_permission(&ctx, &set_brightness_state, "brightness")?;
+                brightness_set(level)
+                    .map(|_| true)
+                    .map_err(|m| js_err(&ctx, &format!("setBrightness failed: {m}")))
+            },
+        )?,
+    )?;
+
+    let focus_state = state.clone();
+    obj.set(
+        "focusWindow",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, title: String| -> Result<bool, Error> {
+                require_permission(&ctx, &focus_state, "windows")?;
+                Ok(focus_window_title(&title))
+            },
+        )?,
+    )?;
+
+    let close_window_state = state.clone();
+    obj.set(
+        "closeAppWindow",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, title: String| -> Result<bool, Error> {
+                require_permission(&ctx, &close_window_state, "windows")?;
+                Ok(close_app_window_title(&title))
+            },
+        )?,
+    )?;
+
+    let kill_state = state.clone();
+    obj.set(
+        "killProcess",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, exe_name: String| -> Result<bool, Error> {
+                require_permission(&ctx, &kill_state, "processes")?;
+                Ok(kill_process_name(&exe_name))
+            },
+        )?,
+    )?;
+
+    let media_session_state = state.clone();
+    obj.set(
+        "mediaSession",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &media_session_state, "media")?;
+            let (available, playing, status, title, artist) = smtc_state();
+            let obj = Object::new(ctx.clone())?;
+            obj.set("available", available)?;
+            obj.set("playing", playing)?;
+            obj.set("status", status)?;
+            obj.set("title", title)?;
+            obj.set("artist", artist)?;
+            obj.into_js(&ctx)
+        })?,
+    )?;
+
+    let toast_state = state.clone();
+    obj.set(
+        "toast",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, title: String, body: String| -> Result<bool, Error> {
+                require_permission(&ctx, &toast_state, "notify")?;
+                Ok(toast_show(&title, &body))
+            },
+        )?,
+    )?;
+
+    let screenshot_region_state = state.clone();
+    obj.set(
+        "screenshotRegion",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  x: i32,
+                  y: i32,
+                  w: i32,
+                  h: i32,
+                  path: Opt<String>|
+                  -> Result<String, Error> {
+                require_permission(&ctx, &screenshot_region_state, "screenshot")?;
+                let target = match path.0 {
+                    Some(p) => resolve_asset(&screenshot_region_state, &p),
+                    None => screenshot_region_state.base_dir.join("screenshot.bmp"),
+                };
+                screenshot_bmp_region(&target, x, y, w, h)
+                    .map_err(|m| js_err(&ctx, &format!("screenshotRegion failed: {m}")))?;
+                Ok(target.to_string_lossy().into_owned())
+            },
+        )?,
+    )?;
+
+    let clip_formats_state = state.clone();
+    obj.set(
+        "clipboardFormats",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &clip_formats_state, "clipboard")?;
+            Ok(clipboard_formats())
+        })?,
+    )?;
+
+    let clip_files_state = state.clone();
+    obj.set(
+        "clipboardFiles",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &clip_files_state, "clipboard")?;
+            Ok(clipboard_files())
+        })?,
+    )?;
+
+    let printers_state = state.clone();
+    obj.set(
+        "printers",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &printers_state, "devices")?;
+            printers_list().map_err(|m| js_err(&ctx, &format!("printers failed: {m}")))
+        })?,
+    )?;
+
+    let bluetooth_state = state.clone();
+    obj.set(
+        "bluetoothDevices",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Vec<String>, Error> {
+            require_permission(&ctx, &bluetooth_state, "devices")?;
+            bluetooth_list().map_err(|m| js_err(&ctx, &format!("bluetoothDevices failed: {m}")))
+        })?,
+    )?;
+
+    let watch_folder_state = state.clone();
+    obj.set(
+        "watchFolder",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String, cb: Function<'js>| -> Result<bool, Error> {
+                require_permission(&ctx, &watch_folder_state, "files")?;
+                let folder =
+                    scoped_path(&watch_folder_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                if !folder.is_dir() {
+                    return Err(js_err(&ctx, &format!("watchFolder: '{rel}' is not a folder")));
+                }
+                let register: Function<'js> = ctx
+                    .globals()
+                    .get("__fluidosRegisterWatch")
+                    .map_err(|e| js_err(&ctx, &format!("watchFolder failed: {e}")))?;
+                let _ = register
+                    .call::<_, Value>((cb,))
+                    .map_err(|e| js_err(&ctx, &format!("watchFolder failed: {e}")))?;
+                spawn_file_watcher(watch_folder_state.clone(), folder);
+                Ok(true)
+            },
+        )?,
+    )?;
+
     Ok(obj)
 }
 
@@ -1771,6 +3192,23 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
             engine_win::close_window(id)
                 .map_err(|e| js_err(&ctx, &format!("closeWindow failed: {e}")))
         })?,
+    )?;
+    let fetch_state = state.clone();
+    engine.set(
+        "fetch",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, url: String| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &fetch_state, "network")?;
+                let (status, text) = http_fetch(&url)
+                    .map_err(|m| js_err(&ctx, &format!("fetch failed: {m}")))?;
+                let info = Object::new(ctx.clone())?;
+                info.set("status", status)?;
+                info.set("ok", (200..400).contains(&status))?;
+                info.set("text", text)?;
+                info.into_js(&ctx)
+            },
+        )?,
     )?;
     engine.set(
         "getWindowState",
@@ -1837,6 +3275,7 @@ fn with_current<R>(f: impl FnOnce(Ctx, &ScriptRuntime) -> R) -> Option<R> {
 }
 
 fn dispatch_event(ev: UiEvent) {
+    let started = std::time::Instant::now();
     arm_js_deadline();
     let _ = with_current(|ctx, _rt| {
         let Ok(func) = ctx.globals().get::<_, Function>("__fluidosDispatchEvent") else {
@@ -1869,10 +3308,12 @@ fn dispatch_event(ev: UiEvent) {
         }
         drain_jobs(&ctx);
     });
+    record_js_duration(started.elapsed());
     clear_js_deadline();
 }
 
 fn tick_js() {
+    let started = std::time::Instant::now();
     arm_js_deadline();
     let _ = with_current(|ctx, _rt| {
         if let Ok(func) = ctx.globals().get::<_, Function>("__fluidosTick") {
@@ -1881,7 +3322,26 @@ fn tick_js() {
             }
             drain_jobs(&ctx);
         }
+        // File-watch notifications queued by watcher threads.
+        let pending: Vec<String> = CURRENT.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|rt| {
+                    std::mem::take(&mut *rt.state.file_events.lock().unwrap())
+                })
+                .unwrap_or_default()
+        });
+        if !pending.is_empty() {
+            if let Ok(func) = ctx
+                .globals()
+                .get::<_, Function>("__fluidosNotifyFileChanged")
+            {
+                let _ = func.call::<_, Value>((pending,));
+                drain_jobs(&ctx);
+            }
+        }
     });
+    record_js_duration(started.elapsed());
     clear_js_deadline();
 }
 
@@ -1901,6 +3361,42 @@ fn arm_js_deadline() {
 
 fn clear_js_deadline() {
     JS_DEADLINE.with(|cell| cell.set(None));
+}
+
+// --- JS handler timing (profiling) ---
+// Last and max durations (ms) of event/tick JS dispatch, plus a count.
+// Process-wide atomics (not thread-local): the runtime heartbeat
+// thread reads them while the UI thread dispatches JS. The runtime
+// heartbeat reports these to the supervisor as
+// `STATS ... js_last=.. js_max=..` lines; the launcher panel and logs
+// are the only surfaces (never an overlay on experience windows).
+static JS_LAST_MS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JS_MAX_MS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static JS_DISPATCH_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn record_js_duration(elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    let ms = elapsed.as_secs_f64() * 1000.0;
+    JS_LAST_MS_BITS.store(ms.to_bits(), Ordering::SeqCst);
+    let prev_max = f64::from_bits(JS_MAX_MS_BITS.load(Ordering::SeqCst));
+    if ms > prev_max {
+        JS_MAX_MS_BITS.store(ms.to_bits(), Ordering::SeqCst);
+    }
+    JS_DISPATCH_COUNT.fetch_add(1, Ordering::SeqCst);
+    if ms > 100.0 {
+        tracing::warn!(js_ms = ms, "slow JS handler (>100ms)");
+    }
+}
+
+/// `(last_ms, max_ms, dispatch_count)` for JS event/tick handlers
+/// (0.0 before the first dispatch).
+pub fn js_stats() -> (f64, f64, u64) {
+    use std::sync::atomic::Ordering;
+    (
+        f64::from_bits(JS_LAST_MS_BITS.load(Ordering::SeqCst)),
+        f64::from_bits(JS_MAX_MS_BITS.load(Ordering::SeqCst)),
+        JS_DISPATCH_COUNT.load(Ordering::SeqCst),
+    )
 }
 
 fn sanitize_name(raw: &str) -> String {
@@ -1985,6 +3481,24 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         storage_path,
         grants_path,
         last_window: std::sync::Mutex::new(None),
+        file_events: Arc::new(std::sync::Mutex::new(Vec::new())),
+        watch_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+        hotkey_seq: std::sync::Mutex::new(0),
+    });
+
+    // Close watcher handles owned by the previous script (if any) before
+    // replacing CURRENT: their threads then fail reads and exit.
+    CURRENT.with(|cell| {
+        if let Some(old) = cell.borrow_mut().take() {
+            let handles = old.state.watch_handles.lock().unwrap().drain(..).collect::<Vec<_>>();
+            drop(old);
+            for handle in handles {
+                use windows::Win32::Foundation::{CloseHandle, HANDLE};
+                unsafe {
+                    let _ = CloseHandle(HANDLE(handle as *mut core::ffi::c_void));
+                }
+            }
+        }
     });
 
     let runtime = Runtime::new().map_err(|e| err(format!("Runtime::new failed: {e}")))?;
@@ -2040,5 +3554,102 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
             )))
         }
         None => Err(err("script runtime was not installed".to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fluidos-script-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn folder_defaults_to_main_js_and_folder_name() {
+        let root = temp_dir("folder-defaults");
+        let folder = root.join("my-widget");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("main.js"), "console.log('hi')").unwrap();
+        let (name, base, entry) = resolve_entry(&folder).unwrap();
+        assert_eq!(name, "my-widget");
+        assert_eq!(base, folder);
+        assert_eq!(entry, folder.join("main.js"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manifest_overrides_name_and_entry() {
+        let root = temp_dir("manifest");
+        let folder = root.join("whatever");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(
+            folder.join("experience.json"),
+            r#"{"name":"Pretty Name","main":"app.js"}"#,
+        )
+        .unwrap();
+        let (name, _base, entry) = resolve_entry(&folder).unwrap();
+        assert_eq!(name, "Pretty Name");
+        assert_eq!(entry, folder.join("app.js"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn single_file_uses_stem_and_own_folder() {
+        let root = temp_dir("single");
+        let file = root.join("quick-test.js");
+        std::fs::write(&file, "// hi").unwrap();
+        let (name, base, entry) = resolve_entry(&file).unwrap();
+        assert_eq!(name, "quick-test");
+        assert_eq!(base, root);
+        assert_eq!(entry, file);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_name_replaces_unsafe_chars() {
+        assert_eq!(sanitize_name("my exp!"), "my-exp-");
+        assert_eq!(sanitize_name("ok-name_1"), "ok-name_1");
+        assert_eq!(sanitize_name(""), "experience");
+    }
+
+    #[test]
+    fn parse_hotkey_parses_modifiers_and_keys() {
+        assert_eq!(parse_hotkey("Control+Alt", "Space").unwrap(), (3, 0x20));
+        assert_eq!(parse_hotkey("", "F5").unwrap(), (0, 0x7B));
+        assert_eq!(parse_hotkey("Shift", "k").unwrap(), (4, b'K' as u32));
+        assert!(parse_hotkey("Bogus", "A").is_err());
+        assert!(parse_hotkey("Ctrl", "NotAKey").is_err());
+    }
+
+    #[test]
+    fn scoped_path_rejects_escapes() {
+        let root = temp_dir("scoped");
+        let folder = root.join("exp");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let state = ScriptState {
+            name: "t".to_string(),
+            base_dir: folder.clone(),
+            storage_path: folder.join("storage.json"),
+            grants_path: folder.join("permissions.json"),
+            last_window: std::sync::Mutex::new(None),
+            file_events: Arc::new(std::sync::Mutex::new(Vec::new())),
+            watch_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+            hotkey_seq: std::sync::Mutex::new(0),
+        };
+        assert!(scoped_path(&state, "sub/file.txt").is_ok());
+        assert!(scoped_path(&state, "file.txt").is_ok());
+        assert!(scoped_path(&state, "../escape.txt").is_err());
+        assert!(scoped_path(&state, "sub/../../escape.txt").is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

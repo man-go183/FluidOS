@@ -1,0 +1,422 @@
+//! Restricted-token sandbox spawn for runtime processes.
+//!
+//! Layers (inner to outer):
+//! - **Token:** LUA restricted token (`CreateRestrictedToken` with
+//!   `DISABLE_MAX_PRIVILEGE | LUA_TOKEN`) — no admin privileges, even
+//!   when the supervisor itself runs elevated.
+//! - **Integrity:** Low integrity level on the token, with the
+//!   experience's private data folder labelled Low so storage writes
+//!   still work while medium-integrity objects stay read-only.
+//! - **Job Object:** assigned by the caller while the process is
+//!   still suspended (1 process / 1 GiB / kill-on-close), then the
+//!   caller resumes it — no window to spawn children unfenced.
+//!
+//! Full AppContainer tokens are *not* implemented: creating one needs
+//! `CreateAppContainerToken`, which is not a documented export and is
+//! absent from windows 0.58. This restricted-token + low-integrity
+//! combination is the verified-API sandbox.
+//!
+//! Any failure returns `Err` and the caller falls back to a normal
+//! spawn + Job limits (loudly logged), so a sandbox gap degrades to
+//! the previous behaviour instead of breaking experiences.
+
+use std::ffi::c_void;
+use std::path::Path;
+
+use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE};
+use windows::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, SetTokenInformation, CREATE_RESTRICTED_TOKEN_FLAGS,
+    DISABLE_MAX_PRIVILEGE, LUA_TOKEN, PSID, SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES,
+    TOKEN_ACCESS_MASK, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY,
+    TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel, WinLowLabelSid,
+};
+use windows::Win32::System::Pipes::CreatePipe;
+use windows::Win32::System::Threading::{
+    CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTUPINFOW, STARTUPINFOW_FLAGS, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+};
+use windows_core::{PCWSTR, PWSTR};
+
+/// Result of a suspended sandboxed spawn. The caller owns the handles:
+/// assign the Job Object to `process_handle`, resume via
+/// `resume_sandboxed`, then close `thread_handle`.
+pub struct SandboxSpawn {
+    pub process_handle: usize,
+    pub thread_handle: usize,
+    pub pid: u32,
+    pub stdout: usize,
+    pub stderr: usize,
+}
+
+fn close_handle(h: HANDLE) {
+    if !h.is_invalid() {
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn inheritable_attributes() -> SECURITY_ATTRIBUTES {
+    SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: std::ptr::null_mut(),
+        bInheritHandle: BOOL(1),
+    }
+}
+
+/// Quote one command-line argument per CommandLineToArgvW rules.
+fn quote_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| b == b' ' || b == b'\t' || b == b'"') {
+        return arg.to_string();
+    }
+    let mut out = String::from("\"");
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+        }
+        backslashes = 0;
+        out.push(ch);
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
+    let mut block: Vec<u16> = Vec::new();
+    let overridden: Vec<String> = overrides.iter().map(|(k, _)| k.to_uppercase()).collect();
+    for (key, value) in std::env::vars_os() {
+        let key = key.to_string_lossy().into_owned();
+        if overridden.iter().any(|o| o == &key.to_uppercase()) {
+            continue;
+        }
+        let line = format!("{key}={}", value.to_string_lossy());
+        block.extend(line.encode_utf16());
+        block.push(0);
+    }
+    for (key, value) in overrides {
+        let line = format!("{key}={value}");
+        block.extend(line.encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Label a folder Low integrity so a low-integrity process can write
+/// there (experience storage). Raw advapi32 FFI: the windows 0.58
+/// crate does not surface `SetNamedSecurityInfoW`/`ConvertString...`.
+pub fn label_low_integrity(path: &Path) -> Result<(), String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: PCWSTR,
+            revision: u32,
+            out: *mut *mut c_void,
+            ret_len: *mut u32,
+        ) -> BOOL;
+        fn SetNamedSecurityInfoW(
+            object_name: PCWSTR,
+            object_type: u32,
+            info: u32,
+            owner: *const c_void,
+            group: *const c_void,
+            dacl: *const c_void,
+            sacl: *const c_void,
+        ) -> u32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    let path_wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let sddl: Vec<u16> = "S:(ML;;NW;;;LW)"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            1, // SDDL_REVISION_1
+            &mut descriptor,
+            std::ptr::null_mut(),
+        );
+        if ok.as_bool() == false || descriptor.is_null() {
+            return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
+        }
+        // SE_FILE_OBJECT = 1, LABEL_SECURITY_INFORMATION = 0x10.
+        let result = SetNamedSecurityInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            1,
+            0x10,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            descriptor,
+        );
+        let _ = LocalFree(descriptor);
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(format!("SetNamedSecurityInfoW failed ({result})"))
+        }
+    }
+}
+
+/// Create the supervisor end of a named pipe with a DACL granting
+/// Everyone full control, so a low-integrity restricted runtime can
+/// connect. Returns the raw handle as usize.
+pub fn create_pipe_server_sandboxed(pipe_name: &str) -> Option<usize> {
+    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, PIPE_ACCESS_DUPLEX};
+    use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: PCWSTR,
+            revision: u32,
+            out: *mut *mut c_void,
+            ret_len: *mut u32,
+        ) -> BOOL;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    let full = format!(r"\\.\pipe\{pipe_name}");
+    let wide_name = super::wide(&full);
+    unsafe {
+        let sddl: Vec<u16> = "D:(A;;GA;;;WD)"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let converted = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        );
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: BOOL(0),
+        };
+        let security = if converted.as_bool() && !descriptor.is_null() {
+            Some(&attributes)
+        } else {
+            None
+        };
+        let handle = CreateNamedPipeW(
+            PCWSTR(wide_name.as_ptr()),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE,
+            1,
+            65536,
+            65536,
+            0,
+            security,
+        );
+        if !descriptor.is_null() {
+            let _ = LocalFree(descriptor);
+        }
+        if handle.is_invalid() {
+            None
+        } else {
+            Some(handle.0 as usize)
+        }
+    }
+}
+
+/// Spawn `exe args` suspended under a restricted, low-integrity token
+/// with piped stdout/stderr. On success the process has not run yet.
+pub fn spawn_restricted(
+    exe: &Path,
+    args: &[String],
+    env_overrides: &[(String, String)],
+    cwd: &Path,
+) -> Result<SandboxSpawn, String> {
+    unsafe {
+        // 1. Current token -> restricted LUA token.
+        let mut current_token = HANDLE(std::ptr::null_mut());
+        let desired = TOKEN_ACCESS_MASK(
+            TOKEN_ASSIGN_PRIMARY.0
+                | TOKEN_DUPLICATE.0
+                | TOKEN_QUERY.0
+                | TOKEN_ADJUST_DEFAULT.0
+                | TOKEN_ADJUST_SESSIONID.0,
+        );
+        OpenProcessToken(GetCurrentProcess(), desired, &mut current_token)
+            .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
+        let mut restricted_token = HANDLE(std::ptr::null_mut());
+        let flags = CREATE_RESTRICTED_TOKEN_FLAGS(LUA_TOKEN.0 | DISABLE_MAX_PRIVILEGE.0);
+        let restricted_result = CreateRestrictedToken(
+            current_token,
+            flags,
+            None,
+            None,
+            None,
+            &mut restricted_token,
+        );
+        close_handle(current_token);
+        restricted_result.map_err(|e| format!("CreateRestrictedToken failed: {e}"))?;
+
+        // 2. Low integrity label on the restricted token.
+        let integrity_result = (|| -> Result<(), String> {
+            let mut sid_size: u32 = 0;
+            let _ = CreateWellKnownSid(WinLowLabelSid, PSID(std::ptr::null_mut()), PSID(std::ptr::null_mut()), &mut sid_size);
+            if sid_size == 0 {
+                sid_size = 64;
+            }
+            let mut sid_buffer = vec![0u8; sid_size as usize];
+            CreateWellKnownSid(
+                WinLowLabelSid,
+                PSID(std::ptr::null_mut()),
+                PSID(sid_buffer.as_mut_ptr() as *mut c_void),
+                &mut sid_size,
+            )
+            .map_err(|e| format!("CreateWellKnownSid(Low) failed: {e}"))?;
+            let label = TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES {
+                    Sid: PSID(sid_buffer.as_mut_ptr() as *mut c_void),
+                    Attributes: 0x20, // SE_GROUP_INTEGRITY
+                },
+            };
+            SetTokenInformation(
+                restricted_token,
+                TokenIntegrityLevel,
+                &label as *const TOKEN_MANDATORY_LABEL as *const c_void,
+                std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32,
+            )
+            .map_err(|e| format!("SetTokenInformation(TokenIntegrityLevel) failed: {e}"))
+        })();
+        if let Err(e) = integrity_result {
+            close_handle(restricted_token);
+            return Err(e);
+        }
+
+        // 3. Anonymous pipes for stdin/stdout/stderr (child inherits
+        //    the stdin read end and the stdout/stderr write ends).
+        let attributes = inheritable_attributes();
+        let mut stdin_read = HANDLE(std::ptr::null_mut());
+        let mut stdin_write = HANDLE(std::ptr::null_mut());
+        let mut stdout_read = HANDLE(std::ptr::null_mut());
+        let mut stdout_write = HANDLE(std::ptr::null_mut());
+        let mut stderr_read = HANDLE(std::ptr::null_mut());
+        let mut stderr_write = HANDLE(std::ptr::null_mut());
+        let pipe_result = CreatePipe(&mut stdin_read, &mut stdin_write, Some(&attributes), 0)
+            .and_then(|()| CreatePipe(&mut stdout_read, &mut stdout_write, Some(&attributes), 0))
+            .and_then(|()| CreatePipe(&mut stderr_read, &mut stderr_write, Some(&attributes), 0));
+        if let Err(e) = pipe_result {
+            for handle in [
+                stdin_read,
+                stdin_write,
+                stdout_read,
+                stdout_write,
+                stderr_read,
+                stderr_write,
+            ] {
+                close_handle(handle);
+            }
+            close_handle(restricted_token);
+            return Err(format!("CreatePipe failed: {e}"));
+        }
+
+        // 4. Command line + environment block + startup info.
+        let mut full_command = quote_arg(&exe.to_string_lossy());
+        for arg in args {
+            full_command.push(' ');
+            full_command.push_str(&quote_arg(arg));
+        }
+        let mut command_line: Vec<u16> =
+            full_command.encode_utf16().chain(std::iter::once(0)).collect();
+        let environment = build_environment_block(env_overrides);
+        let cwd_wide: Vec<u16> = cwd
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let startup = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            dwFlags: STARTUPINFOW_FLAGS(0x100), // STARTF_USESTDHANDLES
+            hStdInput: stdin_read,
+            hStdOutput: stdout_write,
+            hStdError: stderr_write,
+            ..Default::default()
+        };
+        let mut process_info = PROCESS_INFORMATION::default();
+        let creation_flags = PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0 | CREATE_NO_WINDOW.0);
+        let create_result = CreateProcessAsUserW(
+            restricted_token,
+            PCWSTR::null(),
+            PWSTR(command_line.as_mut_ptr()),
+            None,
+            None,
+            BOOL(1),
+            creation_flags,
+            Some(environment.as_ptr() as *const c_void),
+            PCWSTR(cwd_wide.as_ptr()),
+            &startup,
+            &mut process_info,
+        );
+        // Parent closes its copies of the child ends.
+        close_handle(stdin_read);
+        close_handle(stdin_write);
+        close_handle(stdout_write);
+        close_handle(stderr_write);
+        close_handle(restricted_token);
+        create_result.map_err(|e| {
+            close_handle(stdout_read);
+            close_handle(stderr_read);
+            format!("CreateProcessAsUserW failed: {e}")
+        })?;
+
+        Ok(SandboxSpawn {
+            process_handle: process_info.hProcess.0 as usize,
+            thread_handle: process_info.hThread.0 as usize,
+            pid: process_info.dwProcessId,
+            stdout: stdout_read.0 as usize,
+            stderr: stderr_read.0 as usize,
+        })
+    }
+}
+
+/// Resume a suspended sandboxed process (call after Job assignment)
+/// and close the thread handle.
+pub fn resume_sandboxed(spawn: &SandboxSpawn) -> Result<(), String> {
+    use windows::Win32::System::Threading::ResumeThread;
+    unsafe {
+        let previous = ResumeThread(HANDLE(spawn.thread_handle as *mut c_void));
+        close_handle(HANDLE(spawn.thread_handle as *mut c_void));
+        if previous == u32::MAX {
+            Err("ResumeThread failed".to_string())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Terminate and close a spawned process that never got resumed
+/// (fallback cleanup path).
+pub fn abandon_sandboxed(spawn: &SandboxSpawn) {
+    use windows::Win32::System::Threading::TerminateProcess;
+    unsafe {
+        let process = HANDLE(spawn.process_handle as *mut c_void);
+        let _ = TerminateProcess(process, 1);
+        close_handle(process);
+        close_handle(HANDLE(spawn.stdout as *mut c_void));
+        close_handle(HANDLE(spawn.stderr as *mut c_void));
+        close_handle(HANDLE(spawn.thread_handle as *mut c_void));
+    }
+}

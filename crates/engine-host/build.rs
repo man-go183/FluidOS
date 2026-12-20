@@ -1,0 +1,77 @@
+//! Embed `assets/fluidos.ico` into the engine-host binary via `rc.exe`.
+//!
+//! Deliberately best-effort: if the icon or `rc.exe` cannot be found (or the
+//! resource compiler fails), the build still succeeds — the exe simply
+//! ships without a custom icon. This script must never fail the build.
+
+use std::path::{Path, PathBuf};
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    if let Err(message) = run() {
+        eprintln!("warning: FluidOS icon not embedded ({message})");
+    }
+}
+
+fn run() -> Result<(), String> {
+    let manifest_dir = PathBuf::from(
+        std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR unset".to_string())?,
+    );
+    let icon = manifest_dir.join("../../assets/fluidos.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    if !icon.exists() {
+        return Err(format!("icon not found at {}", icon.display()));
+    }
+    let rc_exe = find_rc_exe().ok_or_else(|| "rc.exe not found".to_string())?;
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR unset".to_string())?);
+    let rc_path = out_dir.join("fluidos.rc");
+    let res_path = out_dir.join("fluidos.res");
+    // Resource statement: id 1 becomes the application icon.
+    let rc_text = format!("1 ICON \"{}\"\r\n", icon.display());
+    std::fs::write(&rc_path, rc_text).map_err(|e| format!("cannot write .rc file: {e}"))?;
+    let status = std::process::Command::new(&rc_exe)
+        .arg("/nologo")
+        .arg("/fo")
+        .arg(&res_path)
+        .arg(&rc_path)
+        .status()
+        .map_err(|e| format!("cannot run rc.exe: {e}"))?;
+    if !status.success() {
+        return Err(format!("rc.exe exited with {status}"));
+    }
+    if !res_path.exists() {
+        return Err("rc.exe produced no .res file".to_string());
+    }
+    println!("cargo:rustc-link-arg={}", res_path.display());
+    Ok(())
+}
+
+fn find_rc_exe() -> Option<PathBuf> {
+    // PATH lookup first.
+    if let Ok(paths) = std::env::var("PATH") {
+        for dir in paths.split(';') {
+            let candidate = Path::new(dir).join("rc.exe");
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+    }
+    // Windows SDK installs: ...\Windows Kits\10\bin\<version>\x64\rc.exe
+    for base in [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ] {
+        let Ok(entries) = std::fs::read_dir(base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            for sub in ["x64/rc.exe", "rc.exe"] {
+                let candidate = entry.path().join(sub);
+                if candidate.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}

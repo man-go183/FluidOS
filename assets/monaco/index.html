@@ -1,0 +1,58 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>FluidOS Editor</title>
+<style>
+  html, body, #container { margin: 0; height: 100%; width: 100%; background: #1e1e29; }
+</style>
+</head>
+<body>
+<div id="container"></div>
+<script src="https://fluidos.local/vs/loader.js"></script>
+<script>
+  // Dummy worker: Monaco works without real web workers for editing.
+  var workerCode = 'self.onmessage = function() {};';
+  var workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
+  window.MonacoEnvironment = {
+    getWorker: function () { return new Worker(workerUrl); }
+  };
+  require.config({ paths: { vs: 'https://fluidos.local/vs' } });
+  require(['vs/editor/editor.main', 'vs/basic-languages/typescript/typescript'], function () {
+    var editor = monaco.editor.create(document.getElementById('container'), {
+      value: '',
+      language: 'javascript',
+      theme: 'vs-dark',
+      automaticLayout: true,
+      fontFamily: 'Consolas, "Segoe UI Mono", monospace',
+      fontSize: 14,
+      minimap: { enabled: false },
+      scrollBeyondLastLine: false
+    });
+    var loading = false;
+    window.fluidosSetContent = function (text, language) {
+      loading = true;
+      monaco.editor.setModelLanguage(editor.getModel(), language || 'plaintext');
+      editor.setValue(text || '');
+      loading = false;
+    };
+    editor.onDidChangeModelContent(function () {
+      if (loading) return;
+      window.chrome.webview.postMessage(JSON.stringify({ type: 'content', text: editor.getValue() }));
+    });
+    window.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        window.chrome.webview.postMessage(JSON.stringify({ type: 'content', text: editor.getValue() }));
+      }
+    });
+    window.__fluidosReady = true;
+    if (window.__fluidosPending) {
+      var p = window.__fluidosPending;
+      window.__fluidosPending = null;
+      window.fluidosSetContent(p[0], p[1]);
+    }
+  });
+</script>
+</body>
+</html>

@@ -134,10 +134,9 @@ setTimeout(fn, ms); setInterval(fn, ms); clearTimeout(id); clearInterval(id);
 ```
 
 Notes/limitations of Build 2: single-process (a script error is logged, the
-host stays alive); Esc still closes the focused window (the key event is
-dispatched to JS first); F2 still opens the legacy `.txt` picker. System
-capabilities (battery, volume, media control, …) are planned as `Engine.system.*`
-selected integrations after the core API.
+host stays alive); Esc/F2 handling changed in Build 3 (below). System
+capabilities (battery, volume, media control, …) ship as `Engine.system.*`
+in Build 3.
 
 ## Build 3 — product shell (supervisor, launcher, editor, permissions, system APIs)
 
@@ -166,10 +165,20 @@ pipe and exit (no orphans).
   console window in normal use (GUI subsystem exe): the supervisor’s own
   log lines go to `data/supervisor.log`, each runtime’s output to
   `data/<experience>/supervisor.log`.
+- **Launcher extras:** header buttons Refresh / New / Delete (delete is
+  two-click to confirm and refuses while running), a search box filtering
+  the list, scrolling for long lists, icon tiles, recently-used experiences
+  first, paste-JS quick-run (paste code at the bottom: Run in place, or
+  Save-as under the search-box name), and a tray icon: closing the launcher
+  hides it to the tray instead of exiting (tray left-click toggles it,
+  right-click → Exit; `Ctrl+Alt+Space` also toggles it). Experiences keep
+  running while the launcher is hidden.
 - **Editor:** *Edit* on a folder experience opens the built-in editor
-  (file list + code text area). **Save writes the file; Restart stops the
-  running experience and starts it again from the saved files** — saving
-  never reloads anything by itself.
+  (file list + code text area with syntax highlighting and a console pane
+  showing the tail of the experience log). **Save writes the file; Restart
+  stops the running experience and starts it again from the saved files** —
+  saving never reloads anything by itself. The editor can also create,
+  rename, and delete the experience’s root-level files.
 - **Permissions:** one toggle per capability **per experience**, flipped in
   the launcher (select the experience, click its toggle chips under the
   list; persisted per experience in `data/<experience>/permissions.json`).
@@ -211,15 +220,50 @@ Engine.system.notify("Title", "Body");
 Engine.system.screenshot();     // saves BMP next to the script, returns its path
 Engine.system.openUrl("https://example.com");
 Engine.system.openPath("C:\\some\\path");
+// Batch 2 additions (all permission-gated):
+const r = await Engine.fetch("https://example.com/data.txt"); // {status, ok, text} — toggle: network
+Engine.system.readFile("notes/hello.txt");        // toggle: files (paths stay inside the experience folder)
+Engine.system.writeFile("notes/hello.txt", "text");
+Engine.system.fileExists("notes/hello.txt");      // true | false
+Engine.system.listFiles("notes");                 // ["a.txt", "sub/"]
+Engine.system.watchFolder("notes", (events) => {}); // ["added:name", "modified:name", ...]
+Engine.system.playAudio("click.mp3");             // toggle: media (MCI playback)
+Engine.system.stopAudio();
+Engine.system.mediaSession();                     // {available, playing, status, title, artist}
+Engine.system.toast("Title", "Body");             // WinRT toast — toggle: notify
+Engine.system.registryRead("HKCU", "Software\\MyApp", "Name"); // toggle: registry (REG_SZ/REG_DWORD)
+Engine.system.registryWriteString("HKCU", "Software\\MyApp", "Name", "value");
+Engine.system.wifi();                             // {ssid, profile, signal, connected} — toggle: wifi
+Engine.system.wifiConnect("MyWiFi", "password");  // password optional
+Engine.system.brightness();                       // 0..100 — toggle: brightness
+Engine.system.setBrightness(60);
+Engine.system.focusWindow("Notepad");             // exact top-level window title — toggle: windows
+Engine.system.closeAppWindow("Notepad");
+Engine.system.killProcess("notepad.exe");         // exact exe name — toggle: processes
+Engine.system.screenshotRegion(0, 0, 800, 600);   // toggle: screenshot
+Engine.system.clipboardFormats();                 // ["CF_UNICODETEXT", ...] — toggle: clipboard
+Engine.system.clipboardFiles();                   // copied file paths
+Engine.system.printers();                         // installed printer names — toggle: devices
+Engine.system.bluetoothDevices();                 // remembered/known Bluetooth device names
+const hotkeyId = w.registerHotKey("Control+Alt+Shift", "K", (ev) => {}); // toggle: hotkeys; keyCode = id
+w.unregisterHotKey(hotkeyId);
 ```
 
-Capabilities (12 toggles): `battery`, `volume`, `media`, `clipboard`,
+Capabilities (18 toggles): `battery`, `volume`, `media`, `clipboard`,
 `stats`, `notify`, `screenshot`, `shell`, `network`, `display`, `windows`,
-`processes`. Harder families (brightness control, media-session state,
-Wi-Fi SSID/signal, default-device switching, controlling other apps'
-windows/processes, registry, global hotkeys, file watching) are Build 4
-scope — each needs its own design and test, not just a wrapper.
+`processes`, `files`, `registry`, `hotkeys`, `brightness`, `wifi`, `devices`.
+The harder families listed earlier as Build 4 scope (brightness, media
+sessions, Wi-Fi, controlling other apps, registry, hotkeys, file watching,
+toasts, screenshot regions, clipboard formats, printer/Bluetooth
+enumeration) are implemented in this build behind those toggles; only
+default audio-output device switching has no API yet (it needs an
+undocumented COM interface). `Engine.fetch` shares the `network` toggle;
+`playAudio`/`stopAudio`/`mediaSession` share `media`; the editor/launcher
+shell has no `Engine.system` counterpart.
 
+- **Docs:** [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) (full JS API +
+  capability/toggle table) and [`docs/SCRIPTING_GUIDE.md`](docs/SCRIPTING_GUIDE.md)
+  (writing, running, and debugging experiences).
 - **Legacy direct mode still works:** `fluidos.exe <path-to.js-or-folder>`
   runs the experience in-process (Build 2 behaviour, old host window).
 
@@ -230,9 +274,52 @@ scope — each needs its own design and test, not just a wrapper.
    storage (single-process). The JS input port replaces the text test-file
    parser; native APIs underneath stay.
 3. **Product shell (this build)** — supervisor/process-per-experience + named-pipe IPC,
-   launcher, built-in editor (explicit Save; Restart applies saved files),
-   permissions, `Engine.system.*`, releases.
-4. **Complicated system families (next build)** — brightness control,
-   media-session state, Wi-Fi details, default audio device switching,
-   controlling other apps' windows/processes, registry, global hotkeys,
-   file watching. Each gets its own toggle + design + runtime test.
+   launcher (search, recents, tray, paste-JS quick-run, create/delete),
+   built-in editor (explicit Save; Restart applies saved files; highlighting
+   + console pane), permissions (18 toggles), `Engine.system.*`, DPI-aware
+   rendering, log rotation, resource-limited runtimes (job objects, JS
+   deadline, heartbeat watchdog kill), authenticated IPC, exe icon,
+   releases.
+4. **Core architecture & settings (coded in this build; awaiting the
+   Actions compile + Windows runtime test that proves them):**
+   - **Settings panel** (launcher header → Settings): data-folder override
+     field (applies on next start), autostart-at-login toggle (HKCU Run,
+     launches hidden in the tray via `--autostart`), language Auto
+     (follows Windows) / English (English-only today; strings live in
+     `engine-core::settings::ui_string`), render backend, sandbox mode,
+     editor backend — each classified app-wide vs per-experience.
+     Per-experience **Launch at startup** mark (default OFF, explicit
+     only — recents never auto-launch) sits beside the permission chips.
+   - **Profiling** in the launcher panel + logs only (never on
+     experience windows): per-experience CPU % (of one core), working /
+     private memory, frame ms + fps, JS handler last/max ms, slow-JS
+     (>100 ms) warnings in the experience log.
+   - **Diagnostics:** auto-captured on hang (30 s no heartbeat) and
+     nonzero exit to `data/diagnostics/`; manual bundle export contains
+     versions, settings snapshot, permissions, process/heartbeat state
+     and system/display info — no log tails, no user file contents.
+     Log tails export as a separate file/button.
+   - **Sandbox:** runtimes spawn suspended under a restricted LUA token
+     with Low integrity (private data folder labelled Low), are put in
+     their Job Object (1 process / 1 GiB / kill-on-close) *before*
+     resuming; any failure falls back loudly to a Job-only spawn.
+     Full AppContainer tokens are **not** done: Token creation would
+     need `CreateAppContainerToken`, which is not a documented export
+     and is absent from windows 0.58.
+   - **Rendering backend:** DirectComposition + DXGI swap chain behind
+     `FLUIDOS_RENDER_BACKEND=dcomp` / Settings (D3D11 device → swap chain
+     → DComp visual → D2D DXGI-surface target), with automatic HWND
+     fallback per window on any failure. Default remains HWND.
+   - **Accessibility:** retained element model (window root + Text/Image
+     elements from draw commands) exposed through a manual-COM UIA
+     provider (`IRawElementProviderSimple/Fragment/FragmentRoot`:
+     Name, ControlType, bounds, runtime ids, point hit-testing).
+     Disable with `FLUIDOS_UIA=0`.
+   - **Editor:** WebView2 + vendored Monaco (`assets/monaco/`, mapped to
+     `https://fluidos.local/`) with live content sync; RichEdit remains
+     the automatic fallback when WebView2 or the assets are missing.
+     Force with `FLUIDOS_EDITOR=richedit`.
+   - Build 4 remains for optional extras such as default audio-output
+     device switching (needs an undocumented COM interface). Still not
+     done: AppContainer tokens (above), device switching, and the
+     distribution work (untouched by design).

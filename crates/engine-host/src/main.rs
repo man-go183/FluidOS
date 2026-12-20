@@ -14,7 +14,14 @@
 //! Experiences draw their own windows and decide their own behaviour
 //! (including what Esc means — the engine never force-closes on Esc).
 
-use engine_core::{CoreError, CoreResult, EngineConfig};
+mod diagnostics;
+mod sandbox;
+mod webedit;
+
+use engine_core::settings::{
+    load_startup_names, resolve_language, save_startup_names, toggle_startup_name, ui_string,
+};
+use engine_core::{AppSettings, CoreError, CoreResult, EngineConfig};
 use engine_win::{
     Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, APP_MESSAGE,
 };
@@ -110,9 +117,10 @@ fn read_edit_text(hwnd_usize: usize) -> String {
 /// Assign a spawned runtime process to a Windows Job Object with hard
 /// resource limits (1 active process, 1 GiB process memory, kill-on-job-
 /// close). The job handle is intentionally leaked: closing it would kill
-/// the child, and the OS reclaims it when the supervisor exits. Failures
-/// are silent — the child still runs supervised, just unlimited.
-fn assign_job_limits(process_raw: *mut std::ffi::c_void) {
+/// the child, and the OS reclaims it when the supervisor exits.
+/// Returns false when any step failed (callers log it — a child running
+/// without kernel limits must never be silent).
+fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::HANDLE;
@@ -125,7 +133,7 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) {
         use windows_core::PCWSTR;
         let job = CreateJobObjectW(None, PCWSTR::null());
         if job.is_invalid() {
-            return;
+            return false;
         }
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
@@ -140,11 +148,16 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) {
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
         if ok.as_bool() {
-            let _ = AssignProcessToJobObject(job, HANDLE(process_raw));
+            AssignProcessToJobObject(job, HANDLE(process_raw)).is_ok()
+        } else {
+            false
         }
     }
     #[cfg(not(windows))]
-    let _ = process_raw;
+    {
+        let _ = process_raw;
+        false
+    }
 }
 
 /// Add the supervisor's tray icon (created once). Callback messages arrive
@@ -191,6 +204,59 @@ fn remove_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
     }
     #[cfg(not(windows))]
     let _ = hwnd;
+}
+
+const TRAY_MENU_OPEN: u32 = 1001;
+const TRAY_MENU_EXIT: u32 = 1002;
+
+/// Show the tray context menu (Open FluidOS / Exit) at the cursor and
+/// return the chosen command id (0 = dismissed/Esc). Standard Win32
+/// sequence: foreground the owner window first so the menu dismisses
+/// correctly, then post WM_NULL afterwards to release the foreground.
+fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND) -> u32 {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
+            SetForegroundWindow, TrackPopupMenuEx, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, WM_NULL,
+        };
+        use windows_core::PCWSTR;
+        let Ok(menu) = CreatePopupMenu() else {
+            return 0;
+        };
+        let open_title = wide("Open FluidOS");
+        let exit_title = wide("Exit FluidOS");
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_MENU_OPEN as usize,
+            PCWSTR(open_title.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TRAY_MENU_EXIT as usize,
+            PCWSTR(exit_title.as_ptr()),
+        );
+        let mut point = POINT::default();
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(hwnd);
+        // The windows 0.58 wrapper takes raw u32 flags and returns BOOL;
+        // with TPM_RETURNCMD the chosen command id comes back in .0.
+        let flags = TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0;
+        let choice = TrackPopupMenuEx(menu, flags, point.x, point.y, hwnd, None).0 as u32;
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        choice
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        0
+    }
 }
 
 fn sanitize_name(raw: &str) -> String {
@@ -292,6 +358,159 @@ fn close_handle_usize(handle: usize) {
     }
 }
 
+/// Stream lines from a raw pipe HANDLE (sandboxed child output) into
+/// the supervisor log channel. The reader thread owns the handle.
+fn spawn_line_reader(handle: usize, name: &str, tx: Sender<ChildEvent>) {
+    let line_name = name.to_string();
+    std::thread::spawn(move || {
+        use windows::Win32::Foundation::HANDLE;
+        let handle = HANDLE(handle as *mut core::ffi::c_void);
+        let mut buffer = [0u8; 4096];
+        let mut leftover = String::new();
+        loop {
+            let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
+                break;
+            };
+            leftover.push_str(&String::from_utf8_lossy(&buffer[..read]));
+            while let Some(pos) = leftover.find('\n') {
+                let line: String = leftover.drain(..=pos).collect();
+                let _ = tx.send(ChildEvent::Log(
+                    line_name.clone(),
+                    line.trim_end_matches(['\n', '\r']).to_string(),
+                ));
+            }
+        }
+        close_handle_usize(handle.0 as usize);
+    });
+}
+
+/// Sample one running process: CPU percent (of one core, smoothed over
+/// the sample interval) + working-set/private-commit bytes.
+fn sample_process_profile(running: &mut Running) {
+    use windows::Win32::Foundation::{HANDLE, FILETIME};
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_ACCESS_RIGHTS,
+    };
+    unsafe {
+        let Ok(process) = OpenProcess(
+            PROCESS_ACCESS_RIGHTS(0x0400 | 0x0010), // QUERY_INFORMATION | VM_READ
+            windows::Win32::Foundation::BOOL(0),
+            running.proc.pid,
+        ) else {
+            return;
+        };
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        if GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user).is_ok() {
+            let to_100ns = |t: &FILETIME| -> u128 {
+                ((t.dwHighDateTime as u128) << 32) | t.dwLowDateTime as u128
+            };
+            let cpu_100ns = to_100ns(&kernel) + to_100ns(&user);
+            let now = Instant::now();
+            if let Some((prev_cpu, prev_at)) = running.cpu_prev {
+                let wall_ns = now.duration_since(prev_at).as_nanos();
+                if wall_ns > 0 {
+                    let delta = cpu_100ns.saturating_sub(prev_cpu) as f64;
+                    running.cpu_percent = delta * 100.0 / wall_ns as f64;
+                }
+            }
+            running.cpu_prev = Some((cpu_100ns, now));
+        }
+        let mut counters = PROCESS_MEMORY_COUNTERS::default();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(
+            process,
+            &mut counters,
+            counters.cb,
+        )
+        .is_ok()
+        {
+            running.mem_working_bytes = counters.WorkingSetSize as u64;
+            running.mem_private_bytes = counters.PagefileUsage as u64;
+        }
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+    }
+    running.last_profile = Instant::now();
+}
+
+const AUTOSTART_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Register `<exe> --autostart` under HKCU Run (visible Settings
+/// toggle only — never invisible).
+fn set_autostart(exe: &Path) -> std::result::Result<(), String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPEN_CREATE_OPTIONS, REG_VALUE_TYPE,
+    };
+    let sub_wide = wide(AUTOSTART_SUBKEY);
+    let value = format!("\"{}\" --autostart", exe.to_string_lossy());
+    let value_wide = wide(&value);
+    let mut bytes = Vec::with_capacity(value_wide.len() * 2);
+    for unit in &value_wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let ret = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            windows_core::PCWSTR(sub_wide.as_ptr()),
+            0,
+            windows_core::PCWSTR::null(),
+            REG_OPEN_CREATE_OPTIONS(0),
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        );
+        if ret.0 != 0 {
+            return Err(format!("cannot open Run key (error {})", ret.0));
+        }
+        let ret = RegSetValueExW(
+            key,
+            windows_core::PCWSTR(wide("FluidOS").as_ptr()),
+            0,
+            REG_VALUE_TYPE(1), // REG_SZ
+            Some(&bytes),
+        );
+        let _ = RegCloseKey(key);
+        if ret.0 != 0 {
+            return Err(format!("cannot write autostart value (error {})", ret.0));
+        }
+        Ok(())
+    }
+}
+
+/// Remove the FluidOS autostart value (missing value is fine).
+fn clear_autostart() -> std::result::Result<(), String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+    };
+    let sub_wide = wide(AUTOSTART_SUBKEY);
+    let name_wide = wide("FluidOS");
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let ret = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            windows_core::PCWSTR(sub_wide.as_ptr()),
+            0,
+            KEY_WRITE,
+            &mut key,
+        );
+        if ret.0 != 0 {
+            return Ok(()); // key missing: autostart already off
+        }
+        let ret = RegDeleteValueW(key, windows_core::PCWSTR(name_wide.as_ptr()));
+        let _ = RegCloseKey(key);
+        if ret.0 != 0 && ret.0 != 2 {
+            return Err(format!("cannot remove autostart value (error {})", ret.0));
+        }
+        Ok(())
+    }
+}
+
 /// Connect as the runtime end of the pipe, retrying briefly while the
 /// supervisor sets the server up.
 fn connect_pipe_client(pipe_name: &str) -> Option<usize> {
@@ -333,18 +552,101 @@ struct ExpEntry {
     path: PathBuf,
 }
 
+/// A spawned runtime process, in either spawn flavour: a normal
+/// `std::process::Child`, or a sandboxed raw process handle (created
+/// suspended via CreateProcessAsUser, owned here).
+struct ProcHandle {
+    child: Option<Child>,
+    /// Owned process HANDLE for the raw (sandboxed) flavour; 0 for Child.
+    raw_handle: usize,
+    pid: u32,
+}
+
+impl ProcHandle {
+    fn from_child(child: Child) -> Self {
+        let pid = child.id();
+        Self { child: Some(child), raw_handle: 0, pid }
+    }
+
+    fn from_raw(handle: usize, pid: u32) -> Self {
+        Self { child: None, raw_handle: handle, pid }
+    }
+
+    /// Some(exit_code) once exited (code -1 when unknown), None while running.
+    fn try_wait(&mut self) -> Option<i32> {
+        if let Some(child) = self.child.as_mut() {
+            return match child.try_wait() {
+                Ok(Some(status)) => Some(status.code().unwrap_or(-1)),
+                _ => None,
+            };
+        }
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        const STILL_ACTIVE: u32 = 259;
+        let mut code: u32 = 0;
+        let result = unsafe {
+            GetExitCodeProcess(HANDLE(self.raw_handle as *mut core::ffi::c_void), &mut code)
+        };
+        match result {
+            Ok(()) if code != STILL_ACTIVE => Some(code as i32),
+            _ => None,
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::TerminateProcess;
+        unsafe {
+            let _ = TerminateProcess(HANDLE(self.raw_handle as *mut core::ffi::c_void), 1);
+        }
+        // Brief bounded wait so the process is really gone before the
+        // supervisor forgets it (pipe EOF reaches the runtime reader).
+        for _ in 0..40 {
+            if self.try_wait().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    /// Close the owned raw handle (Child flavour closes via Drop).
+    fn close(&self) {
+        if self.raw_handle != 0 {
+            close_handle_usize(self.raw_handle);
+        }
+    }
+}
+
 struct Running {
     name: String,
     path: PathBuf,
-    child: Child,
+    proc: ProcHandle,
     pipe_handle: usize,
     last_pong: Instant,
     warned_stale: bool,
+    /// Profiling (launcher panel + logs only, never on windows).
+    sandboxed: bool,
+    cpu_percent: f64,
+    mem_working_bytes: u64,
+    mem_private_bytes: u64,
+    cpu_prev: Option<(u128, Instant)>,
+    frame_ms: f64,
+    fps: f64,
+    js_last_ms: f64,
+    js_max_ms: f64,
+    last_profile: Instant,
 }
 
 enum ChildEvent {
     Pong(String),
     Log(String, String),
+    /// name, frame_ms, fps, js_last_ms, js_max_ms (from runtime STATS).
+    Stats(String, f64, f64, f64, f64),
 }
 
 #[derive(Debug, Clone)]
@@ -370,6 +672,24 @@ enum HitAction {
     ScrollDown,
     PasteRun,
     SaveAsPaste,
+    /// Per-experience "Launch at startup" mark toggle.
+    ToggleStartup,
+    OpenSettings,
+    CloseSettings,
+    ToggleAutostart,
+    CycleLanguage,
+    CycleRender,
+    CycleSandbox,
+    CycleEditor,
+    SaveSettings,
+    ExportDiagnostics,
+    ExportLogTail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ViewMode {
+    Launcher,
+    Settings,
 }
 
 struct Supervisor {
@@ -394,6 +714,15 @@ struct Supervisor {
     dirty: bool,
     counter: u64,
     open_editors: Vec<PathBuf>,
+    settings: AppSettings,
+    settings_path: PathBuf,
+    view: ViewMode,
+    /// Native EDIT in the Settings view (data-folder field).
+    settings_edit_hwnd: usize,
+    settings_edit_shown: bool,
+    paste_edit_shown: bool,
+    /// Experiences marked "Launch at startup" (explicit; default none).
+    startup_names: Vec<String>,
 }
 
 thread_local! {
@@ -416,7 +745,7 @@ const ROW_H: f32 = 58.0;
 /// engine-script's require_permission capability strings. The toggles
 /// (data/<experience>/permissions.json) are the single permission store:
 /// a capability runs only while its toggle is on for that experience.
-const CAPABILITIES: [(&str, &str); 12] = [
+const CAPABILITIES: [(&str, &str); 18] = [
     ("battery", "Battery"),
     ("volume", "Volume"),
     ("media", "Media keys"),
@@ -429,6 +758,12 @@ const CAPABILITIES: [(&str, &str); 12] = [
     ("display", "Display"),
     ("windows", "Windows"),
     ("processes", "Processes"),
+    ("files", "Files"),
+    ("registry", "Registry"),
+    ("hotkeys", "Hotkeys"),
+    ("brightness", "Brightness"),
+    ("wifi", "Wi-Fi"),
+    ("devices", "Devices"),
 ];
 
 /// Recursively copy a dropped experience folder into Experiences/<name>/.
@@ -659,59 +994,132 @@ impl Supervisor {
         self.counter += 1;
         let pipe_name = format!("FluidOS-{}-{}", std::process::id(), self.counter);
         let token = make_ipc_token(self.counter);
-        let Some(server_handle) = create_pipe_server(&pipe_name) else {
+        let want_sandbox = self.settings.wants_restricted_sandbox()
+            && !matches!(std::env::var("FLUIDOS_SANDBOX").as_deref(), Ok("job"));
+        let server_handle_opt = if want_sandbox {
+            sandbox::create_pipe_server_sandboxed(&pipe_name)
+        } else {
+            create_pipe_server(&pipe_name)
+        };
+        let Some(server_handle) = server_handle_opt else {
             self.status = format!("could not start {name}: pipe creation failed");
             self.dirty = true;
             return;
         };
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluidos.exe"));
-        let mut command = Command::new(exe);
-        command
-            .arg("--runtime")
-            .arg(&path)
-            .arg("--pipe")
-            .arg(&pipe_name)
-            .arg("--token")
-            .arg(&token)
-            .env("FLUIDOS_DATA_DIR", &self.data_root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                self.status = format!("could not start {name}: {e}");
-                self.dirty = true;
-                close_handle_usize(server_handle);
-                return;
+        let runtime_args: Vec<String> = vec![
+            "--runtime".to_string(),
+            path.to_string_lossy().into_owned(),
+            "--pipe".to_string(),
+            pipe_name.clone(),
+            "--token".to_string(),
+            token.clone(),
+        ];
+        let render_backend = if self.settings.wants_dcomp() { "dcomp" } else { "hwnd" };
+        let mut proc_handle: Option<ProcHandle> = None;
+        let mut sandboxed = false;
+        if want_sandbox {
+            let exp_dir = self.data_root.join(sanitize_name(&name));
+            let _ = std::fs::create_dir_all(&exp_dir);
+            if let Err(e) = sandbox::label_low_integrity(&exp_dir) {
+                tracing::warn!(error = %e, experience = %name, "sandbox label failed");
+                self.append_log(
+                    &name,
+                    &format!("sandbox: could not label data folder low-integrity ({e}); storage writes may fail inside the sandbox"),
+                );
             }
-        };
-        // Resource limits (job object) before any output handling.
-        {
-            use std::os::windows::io::AsRawHandle;
-            assign_job_limits(child.as_raw_handle() as *mut core::ffi::c_void);
+            let env_overrides = vec![
+                (
+                    "FLUIDOS_DATA_DIR".to_string(),
+                    self.data_root.to_string_lossy().into_owned(),
+                ),
+                (
+                    "FLUIDOS_RENDER_BACKEND".to_string(),
+                    render_backend.to_string(),
+                ),
+            ];
+            match sandbox::spawn_restricted(&exe, &runtime_args, &env_overrides, &exp_dir) {
+                Ok(spawn) => {
+                    // Job first, resume second: no unfenced window.
+                    if !assign_job_limits(spawn.process_handle as *mut core::ffi::c_void) {
+                        self.append_log(&name, "sandbox: Job assignment failed; aborting sandboxed start");
+                        sandbox::abandon_sandboxed(&spawn);
+                    } else {
+                        match sandbox::resume_sandboxed(&spawn) {
+                            Ok(()) => {
+                                spawn_line_reader(spawn.stdout, &name, self.tx.clone());
+                                spawn_line_reader(spawn.stderr, &name, self.tx.clone());
+                                proc_handle =
+                                    Some(ProcHandle::from_raw(spawn.process_handle, spawn.pid));
+                                sandboxed = true;
+                            }
+                            Err(e) => {
+                                self.append_log(&name, &format!("sandbox: resume failed ({e}); aborting sandboxed start"));
+                                sandbox::abandon_sandboxed(&spawn);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.append_log(
+                        &name,
+                        &format!("sandbox spawn failed ({e}); falling back to Job-only spawn"),
+                    );
+                }
+            }
         }
+        if proc_handle.is_none() {
+            let mut command = Command::new(&exe);
+            command
+                .args(&runtime_args)
+                .env("FLUIDOS_DATA_DIR", &self.data_root)
+                .env("FLUIDOS_RENDER_BACKEND", render_backend)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut child = match command.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    self.status = format!("could not start {name}: {e}");
+                    self.dirty = true;
+                    close_handle_usize(server_handle);
+                    return;
+                }
+            };
+            // Resource limits (job object) before any output handling.
+            {
+                use std::os::windows::io::AsRawHandle;
+                if !assign_job_limits(child.as_raw_handle() as *mut core::ffi::c_void) {
+                    self.append_log(
+                        &name,
+                        "warning: Job assignment failed — process runs without kernel resource limits",
+                    );
+                }
+            }
+            // Stream stdout/stderr lines into the supervisor log channel.
+            if let Some(stdout) = child.stdout.take() {
+                let tx = self.tx.clone();
+                let line_name = name.clone();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stdout);
+                    for line in reader.lines().flatten() {
+                        let _ = tx.send(ChildEvent::Log(line_name.clone(), line));
+                    }
+                });
+            }
+            if let Some(stderr) = child.stderr.take() {
+                let tx = self.tx.clone();
+                let line_name = name.clone();
+                std::thread::spawn(move || {
+                    let reader = BufReader::new(stderr);
+                    for line in reader.lines().flatten() {
+                        let _ = tx.send(ChildEvent::Log(line_name.clone(), line));
+                    }
+                });
+            }
+            proc_handle = Some(ProcHandle::from_child(child));
+        }
+        let proc_handle = proc_handle.expect("spawn produced a process handle");
         self.record_recent(&name);
-        // Stream stdout/stderr lines into the supervisor log channel.
-        if let Some(stdout) = child.stdout.take() {
-            let tx = self.tx.clone();
-            let line_name = name.clone();
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                for line in reader.lines().flatten() {
-                    let _ = tx.send(ChildEvent::Log(line_name.clone(), line));
-                }
-            });
-        }
-        if let Some(stderr) = child.stderr.take() {
-            let tx = self.tx.clone();
-            let line_name = name.clone();
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().flatten() {
-                    let _ = tx.send(ChildEvent::Log(line_name.clone(), line));
-                }
-            });
-        }
         // Pipe reader: heartbeat PONGs from the runtime.
         if server_handle != 0 {
             let tx = self.tx.clone();
@@ -737,6 +1145,21 @@ impl Supervisor {
                         let trimmed = line.trim();
                         if let Some(rest) = trimmed.strip_prefix("HELLO") {
                             authed = rest.split_whitespace().last() == Some(expected_token.as_str());
+                        } else if let Some(rest) = trimmed.strip_prefix("STATS") {
+                            // frame_ms fps js_last_ms js_max_ms
+                            let nums: Vec<f64> = rest
+                                .split_whitespace()
+                                .filter_map(|t| t.parse::<f64>().ok())
+                                .collect();
+                            if nums.len() >= 4 {
+                                let _ = tx.send(ChildEvent::Stats(
+                                    line_name.clone(),
+                                    nums[0],
+                                    nums[1],
+                                    nums[2],
+                                    nums[3],
+                                ));
+                            }
                         } else if authed && trimmed.contains("PONG") {
                             let _ = tx.send(ChildEvent::Pong(line_name.clone()));
                         }
@@ -747,20 +1170,36 @@ impl Supervisor {
         self.running.push(Running {
             name: name.clone(),
             path,
-            child,
+            proc: proc_handle,
             pipe_handle: server_handle,
             last_pong: Instant::now(),
             warned_stale: false,
+            sandboxed,
+            cpu_percent: 0.0,
+            mem_working_bytes: 0,
+            mem_private_bytes: 0,
+            cpu_prev: None,
+            frame_ms: 0.0,
+            fps: 0.0,
+            js_last_ms: 0.0,
+            js_max_ms: 0.0,
+            last_profile: Instant::now()
+                .checked_sub(Duration::from_millis(600))
+                .unwrap_or_else(Instant::now),
         });
-        self.status = format!("{name} starting...");
+        self.status = if sandboxed {
+            format!("{name} starting (sandboxed)")
+        } else {
+            format!("{name} starting...")
+        };
         self.dirty = true;
     }
 
     fn stop(&mut self, name: &str) {
         if let Some(index) = self.running_by_name(name) {
             let mut running = self.running.remove(index);
-            let _ = running.child.kill();
-            let _ = running.child.wait();
+            running.proc.kill();
+            running.proc.close();
             close_handle_usize(running.pipe_handle);
             self.status = format!("{name} stopped");
             self.dirty = true;
@@ -790,7 +1229,8 @@ impl Supervisor {
             .unwrap_or(0);
         self.open_editors.push(path.clone());
         let data_root = self.data_root.clone();
-        std::thread::spawn(move || editor_thread(path, launcher_hwnd, data_root));
+        let prefer_web = self.settings.wants_webview2_editor();
+        std::thread::spawn(move || editor_thread(path, launcher_hwnd, data_root, prefer_web));
         self.status = "editor opening...".to_string();
         self.dirty = true;
     }
@@ -953,45 +1393,62 @@ impl Supervisor {
                     self.status = format!("{name}: {line}");
                     changed = true;
                 }
+                ChildEvent::Stats(name, frame_ms, fps, js_last, js_max) => {
+                    if let Some(index) = self.running_by_name(&name) {
+                        let r = &mut self.running[index];
+                        r.frame_ms = frame_ms;
+                        r.fps = fps;
+                        r.js_last_ms = js_last;
+                        if js_max > r.js_max_ms {
+                            r.js_max_ms = js_max;
+                        }
+                    }
+                }
             }
         }
         let mut i = 0;
         let mut stale_kills: Vec<String> = Vec::new();
         while i < self.running.len() {
-            match self.running[i].child.try_wait() {
-                Ok(Some(status)) => {
-                    let running = self.running.remove(i);
-                    close_handle_usize(running.pipe_handle);
-                    let code = status
-                        .code()
-                        .map(|c| c.to_string())
-                        .unwrap_or_else(|| "terminated".to_string());
-                    self.status = format!("{} exited ({})", running.name, code);
+            if let Some(code) = self.running[i].proc.try_wait() {
+                let name = self.running[i].name.clone();
+                if code != 0 {
+                    // Auto-capture before removal (state still attached).
+                    self.capture_diagnostics("exit-nonzero", Some(&name));
+                }
+                let running = self.running.remove(i);
+                running.proc.close();
+                close_handle_usize(running.pipe_handle);
+                let code_text = if code >= 0 {
+                    code.to_string()
+                } else {
+                    "terminated".to_string()
+                };
+                self.status = format!("{name} exited ({code_text})");
+                changed = true;
+            } else {
+                let stale_for = self.running[i].last_pong.elapsed();
+                if stale_for > Duration::from_secs(30) {
+                    stale_kills.push(self.running[i].name.clone());
+                } else if !self.running[i].warned_stale && stale_for > Duration::from_secs(12) {
+                    self.running[i].warned_stale = true;
+                    self.status = format!(
+                        "{} is not responding — will be killed if it stays stuck",
+                        self.running[i].name
+                    );
                     changed = true;
                 }
-                Ok(None) => {
-                    let stale_for = self.running[i].last_pong.elapsed();
-                    if stale_for > Duration::from_secs(30) {
-                        stale_kills.push(self.running[i].name.clone());
-                    } else if !self.running[i].warned_stale && stale_for > Duration::from_secs(12) {
-                        self.running[i].warned_stale = true;
-                        self.status = format!(
-                            "{} is not responding — will be killed if it stays stuck",
-                            self.running[i].name
-                        );
-                        changed = true;
-                    }
-                    i += 1;
-                }
-                Err(_) => {
-                    i += 1;
-                }
+                i += 1;
             }
         }
         for name in stale_kills {
+            // Auto-capture the hang snapshot before killing.
+            self.capture_diagnostics("hang-no-heartbeat-30s", Some(&name));
             self.append_log(&name, "supervisor: killed (no heartbeat for 30s)");
             self.stop(&name);
             self.status = format!("killed {name} (not responding)");
+            changed = true;
+        }
+        if self.sample_profiles() {
             changed = true;
         }
         if changed || self.dirty {
@@ -1060,6 +1517,84 @@ impl Supervisor {
                         }
                         HitAction::PasteRun => self.run_pasted(false),
                         HitAction::SaveAsPaste => self.run_pasted(true),
+                        HitAction::ToggleStartup => self.toggle_startup(entry),
+                        HitAction::OpenSettings => self.set_view(ViewMode::Settings),
+                        HitAction::CloseSettings => self.set_view(ViewMode::Launcher),
+                        HitAction::ToggleAutostart => self.set_autostart_toggle(),
+                        HitAction::CycleLanguage => {
+                            self.settings.language = if self.settings.language == "auto" {
+                                "en".to_string()
+                            } else {
+                                "auto".to_string()
+                            };
+                            let effective = resolve_language(
+                                &self.settings.language,
+                                unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() },
+                            );
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "language: {} (effective: {effective}; English only today)",
+                                    self.settings.language
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleRender => {
+                            self.settings.render_backend = if self.settings.wants_dcomp() {
+                                "hwnd".to_string()
+                            } else {
+                                "dcomp".to_string()
+                            };
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "render backend: {} (applies to experiences launched afterwards)",
+                                    self.settings.render_backend
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleSandbox => {
+                            self.settings.sandbox = if self.settings.wants_restricted_sandbox() {
+                                "job".to_string()
+                            } else {
+                                "restricted".to_string()
+                            };
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "sandbox: {} (applies to experiences launched afterwards)",
+                                    self.settings.sandbox
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleEditor => {
+                            self.settings.editor = if self.settings.wants_webview2_editor() {
+                                "richedit".to_string()
+                            } else {
+                                "webview2".to_string()
+                            };
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "editor: {} (applies to editors opened afterwards)",
+                                    self.settings.editor
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::SaveSettings => {
+                            let text = read_edit_text(self.settings_edit_hwnd).trim().to_string();
+                            self.settings.data_dir_override =
+                                if text.is_empty() { None } else { Some(text) };
+                            if self.persist_settings() {
+                                self.status =
+                                    "settings saved — restart FluidOS to apply a changed data folder".to_string();
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::ExportDiagnostics => {
+                            self.capture_diagnostics("manual-export", None)
+                        }
+                        HitAction::ExportLogTail => self.export_log_tail(),
                     }
                 } else if let Some(entry) = self.row_at(y) {
                     self.selected = Some(entry);
@@ -1096,16 +1631,30 @@ impl Supervisor {
                 match ev.key_code {
                     0x0202 => self.toggle_launcher_visible(), // WM_LBUTTONUP
                     0x0205 => {
-                        // WM_RBUTTONUP: real exit (bypasses the close veto
-                        // because DestroyWindow is called directly).
+                        // WM_RBUTTONUP: popup menu (Open / Exit). Exit is
+                        // the real quit (bypasses the close veto because
+                        // DestroyWindow is called directly).
                         if let Some(launcher) = self.launcher {
-                            if self.tray_added {
-                                if let Some(hwnd) = engine_win::hwnd_of(launcher) {
-                                    remove_tray_icon(hwnd);
+                            let hwnd = engine_win::hwnd_of(launcher).map(|ptr| {
+                                windows::Win32::Foundation::HWND(ptr as *mut core::ffi::c_void)
+                            });
+                            if let Some(hwnd) = hwnd {
+                                match show_tray_menu(hwnd) {
+                                    TRAY_MENU_OPEN => {
+                                        if !self.launcher_visible {
+                                            self.toggle_launcher_visible();
+                                        }
+                                    }
+                                    TRAY_MENU_EXIT => {
+                                        if self.tray_added {
+                                            remove_tray_icon(hwnd);
+                                            self.tray_added = false;
+                                        }
+                                        let _ = engine_win::close_window(launcher);
+                                    }
+                                    _ => {}
                                 }
-                                self.tray_added = false;
                             }
-                            let _ = engine_win::close_window(launcher);
                         }
                     }
                     _ => {}
@@ -1133,6 +1682,7 @@ impl Supervisor {
     fn draw(&mut self) {
         let Some(launcher) = self.launcher else { return };
         self.ensure_selected_visible();
+        self.sync_edit_visibility();
         let mut commands: Vec<DrawCommand> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
         commands.push(DrawCommand::Clear(COL_BG));
@@ -1149,6 +1699,7 @@ impl Supervisor {
         // non-row hits; on_event only selects real entries).
         let slate = Color::new(51, 65, 85, 255);
         let header_buttons = [
+            ("Settings", 372.0, 82.0, HitAction::OpenSettings, slate),
             ("Refresh", 468.0, 92.0, HitAction::Refresh, slate),
             ("New", 568.0, 92.0, HitAction::NewExp, slate),
             (
@@ -1250,6 +1801,9 @@ impl Supervisor {
             color: COL_ORANGE,
         });
 
+        if self.view == ViewMode::Settings {
+            self.draw_settings(&mut commands, &mut hits);
+        } else {
         if self.entries.is_empty() {
             commands.push(DrawCommand::Text {
                 content: "No experiences yet".to_string(),
@@ -1357,10 +1911,20 @@ impl Supervisor {
             let running_index = self.running_by_name(&entry.name);
             let (status_text, status_color) = match running_index {
                 Some(ri) => {
+                    let r = &self.running[ri];
+                    let sandbox_tag = if r.sandboxed { " · sandbox" } else { "" };
                     if self.running[ri].last_pong.elapsed() > Duration::from_secs(12) {
                         ("Running — not responding".to_string(), COL_ORANGE)
                     } else {
-                        ("Running".to_string(), COL_TEAL)
+                        (
+                            format!(
+                                "Running · CPU {:.0}% · {} MB{}",
+                                r.cpu_percent,
+                                r.mem_working_bytes / (1024 * 1024),
+                                sandbox_tag
+                            ),
+                            COL_TEAL,
+                        )
                     }
                 }
                 None => ("Stopped".to_string(), COL_MUTED),
@@ -1433,6 +1997,74 @@ impl Supervisor {
             }
         }
 
+        // Launch-at-startup mark + profiling line for the selected
+        // experience. Profiling lives in the launcher + logs only —
+        // never as an overlay on experience windows.
+        if let Some(selected_index) = self.selected {
+            if let Some(entry) = self.entries.get(selected_index).cloned() {
+                let marked = self.startup_names.iter().any(|n| n == &entry.name);
+                commands.push(DrawCommand::FillRoundedRectangle {
+                    x: 24.0,
+                    y: 356.0,
+                    width: 230.0,
+                    height: 28.0,
+                    radius: 8.0,
+                    color: if marked {
+                        COL_TEAL
+                    } else {
+                        Color::new(51, 65, 85, 255)
+                    },
+                });
+                commands.push(DrawCommand::Text {
+                    content: format!(
+                        "{}: {}",
+                        ui_string("startup.toggle", "en"),
+                        if marked { "ON" } else { "OFF" }
+                    ),
+                    x: 36.0,
+                    y: 361.0,
+                    width: 210.0,
+                    height: 20.0,
+                    size: 13.0,
+                    color: if marked { COL_DARK_TEXT } else { COL_TEXT },
+                });
+                hits.push(Hit {
+                    entry: selected_index,
+                    action: HitAction::ToggleStartup,
+                    x: 24.0,
+                    y: 356.0,
+                    w: 230.0,
+                    h: 28.0,
+                });
+
+                let profile_text = match self.running_by_name(&entry.name) {
+                    Some(ri) => {
+                        let r = &self.running[ri];
+                        format!(
+                            "CPU {:.0}% (1 core=100%) · MEM {} MB work / {} MB priv · frame {:.1} ms · {:.0} fps · JS {:.1}/{:.1} ms",
+                            r.cpu_percent,
+                            r.mem_working_bytes / (1024 * 1024),
+                            r.mem_private_bytes / (1024 * 1024),
+                            r.frame_ms,
+                            r.fps,
+                            r.js_last_ms,
+                            r.js_max_ms
+                        )
+                    }
+                    None => "not running — no profile".to_string(),
+                };
+                commands.push(DrawCommand::Text {
+                    content: profile_text,
+                    x: 266.0,
+                    y: 361.0,
+                    width: 466.0,
+                    height: 20.0,
+                    size: 12.0,
+                    color: COL_MUTED,
+                });
+            }
+        }
+
         // Permission toggles for the selected experience: one chip per
         // capability, teal = on. Clicking a chip flips that experience's
         // toggle and persists it immediately.
@@ -1448,16 +2080,19 @@ impl Supervisor {
                     size: 14.0,
                     color: COL_MUTED,
                 });
+                let cols = if CAPABILITIES.len() > 12 { 6 } else { 4 };
+                let chip_pitch = if cols == 6 { 120.0 } else { 180.0 };
+                let chip_w = if cols == 6 { 110.0 } else { 170.0 };
                 for (cap_index, (capability, label)) in CAPABILITIES.iter().enumerate() {
-                    let col = (cap_index % 4) as f32;
-                    let row = (cap_index / 4) as f32;
-                    let x = 24.0 + col * 180.0;
+                    let col = (cap_index % cols) as f32;
+                    let row = (cap_index / cols) as f32;
+                    let x = 24.0 + col * chip_pitch;
                     let y = 424.0 + row * 34.0;
                     let on = toggles.iter().any(|g| g == capability);
                     commands.push(DrawCommand::FillRoundedRectangle {
                         x,
                         y,
-                        width: 170.0,
+                        width: chip_w,
                         height: 28.0,
                         radius: 8.0,
                         color: if on {
@@ -1470,7 +2105,7 @@ impl Supervisor {
                         content: format!("{} {}", label, if on { "ON" } else { "OFF" }),
                         x: x + 12.0,
                         y: y + 5.0,
-                        width: 150.0,
+                        width: chip_w - 16.0,
                         height: 20.0,
                         size: 13.0,
                         color: if on { COL_DARK_TEXT } else { COL_TEXT },
@@ -1480,7 +2115,7 @@ impl Supervisor {
                         action: HitAction::Permission(cap_index),
                         x,
                         y,
-                        w: 170.0,
+                        w: chip_w,
                         h: 28.0,
                     });
                 }
@@ -1529,6 +2164,7 @@ impl Supervisor {
                 h: 24.0,
             });
         }
+        } // end launcher view
 
         commands.push(DrawCommand::Text {
             content: self.status.clone(),
@@ -1557,7 +2193,396 @@ impl Supervisor {
     }
 }
 
-fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
+impl Supervisor {
+    fn startup_path(&self) -> PathBuf {
+        self.data_root.join("startup.json")
+    }
+
+    /// Persist settings; returns false (and sets status) on failure.
+    fn persist_settings(&mut self) -> bool {
+        match self.settings.save(&self.settings_path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.status = format!("settings save failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn set_view(&mut self, view: ViewMode) {
+        self.view = view;
+        if view == ViewMode::Settings && self.settings_edit_hwnd != 0 {
+            // Prefill with the stored override or the effective root.
+            use windows::Win32::Foundation::HWND;
+            use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
+            let text = self
+                .settings
+                .data_dir_override
+                .clone()
+                .unwrap_or_else(|| self.data_root.to_string_lossy().into_owned());
+            let wide_text = wide(&text);
+            unsafe {
+                let _ = SetWindowTextW(
+                    HWND(self.settings_edit_hwnd as *mut core::ffi::c_void),
+                    windows_core::PCWSTR(wide_text.as_ptr()),
+                );
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Show/hide the native EDIT children to match the current view
+    /// (settings data-folder field vs launcher paste box). Called
+    /// from draw() on the UI thread.
+    fn sync_edit_visibility(&mut self) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
+        let want_settings = self.view == ViewMode::Settings;
+        if self.settings_edit_hwnd != 0 && self.settings_edit_shown != want_settings {
+            unsafe {
+                let _ = ShowWindow(
+                    HWND(self.settings_edit_hwnd as *mut core::ffi::c_void),
+                    if want_settings { SW_SHOW } else { SW_HIDE },
+                );
+            }
+            self.settings_edit_shown = want_settings;
+        }
+        let want_paste = !want_settings;
+        if self.paste_hwnd != 0 && self.paste_edit_shown != want_paste {
+            unsafe {
+                let _ = ShowWindow(
+                    HWND(self.paste_hwnd as *mut core::ffi::c_void),
+                    if want_paste { SW_SHOW } else { SW_HIDE },
+                );
+            }
+            self.paste_edit_shown = want_paste;
+        }
+    }
+
+    fn toggle_startup(&mut self, entry: usize) {
+        let Some(entry_data) = self.entries.get(entry).cloned() else {
+            return;
+        };
+        let now_on = toggle_startup_name(&mut self.startup_names, &entry_data.name);
+        if let Err(e) = save_startup_names(&self.startup_path(), &self.startup_names) {
+            self.status = format!("could not save startup mark: {e}");
+        } else {
+            self.status = format!(
+                "{} launch at startup {}",
+                entry_data.name,
+                if now_on { "on" } else { "off" }
+            );
+        }
+        self.dirty = true;
+    }
+
+    fn set_autostart_toggle(&mut self) {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluidos.exe"));
+        if self.settings.autostart {
+            match clear_autostart() {
+                Ok(()) => {
+                    self.settings.autostart = false;
+                    if self.persist_settings() {
+                        self.status = "autostart off".to_string();
+                    }
+                }
+                Err(e) => self.status = format!("autostart off failed: {e}"),
+            }
+        } else {
+            match set_autostart(&exe) {
+                Ok(()) => {
+                    self.settings.autostart = true;
+                    if self.persist_settings() {
+                        self.status = "autostart on — FluidOS will start hidden in the tray at login".to_string();
+                    }
+                }
+                Err(e) => self.status = format!("autostart on failed: {e}"),
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Sample every running process whose sample is due (~2/s).
+    fn sample_profiles(&mut self) -> bool {
+        let mut changed = false;
+        for running in &mut self.running {
+            if running.last_profile.elapsed() >= Duration::from_millis(500) {
+                sample_process_profile(running);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Build and write a diagnostics bundle (no log tails, no user
+    /// file contents). `only_name` restricts the running list.
+    fn capture_diagnostics(&mut self, reason: &str, only_name: Option<&str>) {
+        let (screen_w, screen_h) = unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SYSTEM_METRICS_INDEX,
+            };
+            (
+                GetSystemMetrics(SYSTEM_METRICS_INDEX(0)),
+                GetSystemMetrics(SYSTEM_METRICS_INDEX(1)),
+            )
+        };
+        let experiences: Vec<serde_json::Value> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "name": entry.name,
+                    "permissions": self.load_toggles(&entry.name),
+                    "launch_at_startup": self.startup_names.iter().any(|n| n == &entry.name),
+                })
+            })
+            .collect();
+        let running: Vec<serde_json::Value> = self
+            .running
+            .iter()
+            .filter(|r| only_name.map(|n| n == r.name).unwrap_or(true))
+            .map(|r| {
+                serde_json::json!({
+                    "name": r.name,
+                    "pid": r.proc.pid,
+                    "sandboxed": r.sandboxed,
+                    "heartbeat_age_ms": r.last_pong.elapsed().as_millis(),
+                    "cpu_percent_of_one_core": r.cpu_percent,
+                    "memory_working_bytes": r.mem_working_bytes,
+                    "memory_private_bytes": r.mem_private_bytes,
+                    "frame_ms": r.frame_ms,
+                    "fps": r.fps,
+                    "js_last_ms": r.js_last_ms,
+                    "js_max_ms": r.js_max_ms,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "reason": reason,
+            "timestamp": diagnostics::timestamp_string(),
+            "app": {
+                "version": env!("CARGO_PKG_VERSION"),
+                "script_api": engine_script::SCRIPT_API_VERSION,
+            },
+            "settings": {
+                "autostart": self.settings.autostart,
+                "language": self.settings.language,
+                "render_backend": self.settings.render_backend,
+                "sandbox": self.settings.sandbox,
+                "editor": self.settings.editor,
+                "data_dir_override_set": self.settings.data_dir_override.is_some(),
+                "data_root": self.data_root.to_string_lossy(),
+            },
+            "system": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "cores": std::thread::available_parallelism().map(|n| n.get()).unwrap_or(0),
+                "screen": [screen_w, screen_h],
+            },
+            "experiences": experiences,
+            "running": running,
+        });
+        match diagnostics::write_diagnostics_bundle(&self.data_root, &payload) {
+            Ok(path) => {
+                tracing::info!(path = %path.display(), reason, "diagnostics captured");
+                self.status = format!("diagnostics saved: {}", path.display());
+            }
+            Err(e) => {
+                self.status = format!("diagnostics capture failed: {e}");
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Separate log-tail export (supervisor + running/selected logs).
+    fn export_log_tail(&mut self) {
+        let mut sections: Vec<(String, String)> = Vec::new();
+        let sup_log = std::fs::read_to_string(self.data_root.join("supervisor.log"))
+            .unwrap_or_default();
+        sections.push((
+            "supervisor.log".to_string(),
+            diagnostics::tail_lines(&sup_log, 300),
+        ));
+        let mut names: Vec<String> = self.running.iter().map(|r| r.name.clone()).collect();
+        if let Some(selected) = self.selected {
+            if let Some(entry) = self.entries.get(selected) {
+                if !names.contains(&entry.name) {
+                    names.push(entry.name.clone());
+                }
+            }
+        }
+        for name in names {
+            let path = self
+                .data_root
+                .join(sanitize_name(&name))
+                .join("supervisor.log");
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            sections.push((
+                format!("{name}/supervisor.log"),
+                diagnostics::tail_lines(&content, 200),
+            ));
+        }
+        match diagnostics::write_log_tail(&self.data_root, &sections) {
+            Ok(path) => self.status = format!("log tail saved: {}", path.display()),
+            Err(e) => self.status = format!("log tail export failed: {e}"),
+        }
+        self.dirty = true;
+    }
+
+    fn chip(
+        commands: &mut Vec<DrawCommand>,
+        hits: &mut Vec<Hit>,
+        x: f32,
+        y: f32,
+        w: f32,
+        label: &str,
+        value: &str,
+        on: bool,
+        action: HitAction,
+    ) {
+        let slate = Color::new(51, 65, 85, 255);
+        commands.push(DrawCommand::Text {
+            content: label.to_string(),
+            x,
+            y: y + 5.0,
+            width: 380.0,
+            height: 20.0,
+            size: 13.0,
+            color: COL_TEXT,
+        });
+        let chip_x = x + 392.0;
+        let chip_w = w - 392.0;
+        commands.push(DrawCommand::FillRoundedRectangle {
+            x: chip_x,
+            y,
+            width: chip_w,
+            height: 28.0,
+            radius: 8.0,
+            color: if on { COL_TEAL } else { slate },
+        });
+        commands.push(DrawCommand::Text {
+            content: value.to_string(),
+            x: chip_x + 12.0,
+            y: y + 5.0,
+            width: chip_w - 16.0,
+            height: 20.0,
+            size: 13.0,
+            color: if on { COL_DARK_TEXT } else { COL_TEXT },
+        });
+        hits.push(Hit {
+            entry: usize::MAX,
+            action,
+            x: chip_x,
+            y,
+            w: chip_w,
+            h: 28.0,
+        });
+    }
+
+    fn push_text(
+        commands: &mut Vec<DrawCommand>,
+        content: String,
+        x: f32,
+        y: f32,
+        w: f32,
+        size: f32,
+        color: Color,
+    ) {
+        commands.push(DrawCommand::Text {
+            content,
+            x,
+            y,
+            width: w,
+            height: 22.0,
+            size,
+            color,
+        });
+    }
+
+    /// Settings view body (drawn in place of rows/permissions/paste).
+    fn draw_settings(&mut self, commands: &mut Vec<DrawCommand>, hits: &mut Vec<Hit>) {
+        let slate = Color::new(51, 65, 85, 255);
+        Self::push_text(commands, ui_string("settings.title", "en").to_string(), 24.0, 108.0, 400.0, 18.0, COL_TEXT);
+        // Back button.
+        commands.push(DrawCommand::FillRoundedRectangle {
+            x: 640.0, y: 104.0, width: 92.0, height: 30.0, radius: 8.0, color: slate,
+        });
+        Self::push_text(commands, ui_string("settings.back", "en").to_string(), 678.0, 110.0, 60.0, 13.0, COL_TEXT);
+        hits.push(Hit { entry: usize::MAX, action: HitAction::CloseSettings, x: 640.0, y: 104.0, w: 92.0, h: 30.0 });
+
+        Self::push_text(commands, 
+            format!("{} — current: {}", ui_string("settings.data_dir", "en"), self.data_root.display()),
+            24.0, 146.0, 712.0, 13.0, COL_MUTED,
+        );
+        // Native EDIT (data folder) sits at (24,172,600x24); Save beside it.
+        commands.push(DrawCommand::FillRoundedRectangle {
+            x: 632.0, y: 172.0, width: 100.0, height: 24.0, radius: 8.0, color: COL_ORANGE,
+        });
+        Self::push_text(commands, ui_string("settings.save", "en").to_string(), 642.0, 176.0, 90.0, 13.0, COL_DARK_TEXT);
+        hits.push(Hit { entry: usize::MAX, action: HitAction::SaveSettings, x: 632.0, y: 172.0, w: 100.0, h: 24.0 });
+
+        Self::chip(commands, hits, 24.0, 246.0, 712.0,
+            ui_string("settings.autostart", "en"),
+            if self.settings.autostart { "ON" } else { "OFF" },
+            self.settings.autostart, HitAction::ToggleAutostart);
+
+        let lang_value = if self.settings.language == "auto" {
+            ui_string("settings.language.auto", "en")
+        } else {
+            ui_string("settings.language.en", "en")
+        };
+        Self::chip(commands, hits, 24.0, 282.0, 712.0,
+            ui_string("settings.language", "en"),
+            lang_value,
+            self.settings.language != "auto", HitAction::CycleLanguage);
+
+        Self::chip(commands, hits, 24.0, 318.0, 712.0,
+            ui_string("settings.render", "en"),
+            if self.settings.wants_dcomp() {
+                ui_string("settings.render.dcomp", "en")
+            } else {
+                ui_string("settings.render.hwnd", "en")
+            },
+            self.settings.wants_dcomp(), HitAction::CycleRender);
+
+        Self::chip(commands, hits, 24.0, 354.0, 712.0,
+            ui_string("settings.sandbox", "en"),
+            if self.settings.wants_restricted_sandbox() {
+                ui_string("settings.sandbox.restricted", "en")
+            } else {
+                ui_string("settings.sandbox.job", "en")
+            },
+            self.settings.wants_restricted_sandbox(), HitAction::CycleSandbox);
+
+        Self::chip(commands, hits, 24.0, 390.0, 712.0,
+            ui_string("settings.editor", "en"),
+            if self.settings.wants_webview2_editor() {
+                ui_string("settings.editor.webview2", "en")
+            } else {
+                ui_string("settings.editor.richedit", "en")
+            },
+            self.settings.wants_webview2_editor(), HitAction::CycleEditor);
+
+        for (label, x, action) in [
+            (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
+            (ui_string("settings.log_tail", "en"), 256.0, HitAction::ExportLogTail),
+        ] {
+            commands.push(DrawCommand::FillRoundedRectangle {
+                x, y: 434.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
+            });
+            Self::push_text(commands, label.to_string(), x + 12.0, 439.0, 200.0, 13.0, COL_TEXT);
+            hits.push(Hit { entry: usize::MAX, action, x, y: 434.0, w: 220.0, h: 28.0 });
+        }
+
+        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 478.0, 712.0, 11.0, COL_MUTED);
+        Self::push_text(commands, 
+            format!("Settings file: {}", self.settings_path.display()),
+            24.0, 500.0, 712.0, 11.0, COL_MUTED,
+        );
+    }
+}
+
+fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: bool) -> CoreResult<()> {
     let base_dir = exe_dir();
     let experiences_dir = if config.experiences_dir.is_absolute() {
         config.experiences_dir.clone()
@@ -1574,6 +2599,9 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
 
     let (tx, rx) = channel::<ChildEvent>();
     let entries = scan_entries(&experiences_dir);
+    let settings_path = AppSettings::path_next_to_exe();
+    let settings = AppSettings::load_or_default(&settings_path);
+    let startup_names = load_startup_names(&data_root.join("startup.json"));
     SUPERVISOR.with(|cell| {
         *cell.borrow_mut() = Some(Supervisor {
             experiences_dir: experiences_dir.clone(),
@@ -1585,7 +2613,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
             rx,
             selected: None,
             launcher: None,
-            launcher_visible: true,
+            launcher_visible: !autostart_hidden,
             tray_added: false,
             search_hwnd: 0,
             paste_hwnd: 0,
@@ -1597,6 +2625,13 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
             dirty: true,
             counter: 0,
             open_editors: Vec::new(),
+            settings,
+            settings_path,
+            view: ViewMode::Launcher,
+            settings_edit_hwnd: 0,
+            settings_edit_shown: false,
+            paste_edit_shown: true,
+            startup_names,
         });
     });
 
@@ -1632,6 +2667,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
         y: 80,
         width: 760,
         height: 660,
+        visible: !autostart_hidden,
         ..WindowOptions::default()
     };
     let launcher = engine_win::create_window(&options, Vec::new())?;
@@ -1653,7 +2689,8 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
             use windows::Win32::Graphics::Gdi::CreateFontW;
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
             use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, SendMessageW, WINDOW_EX_STYLE, WINDOW_STYLE, WS_BORDER,
+                CreateWindowExW, SendMessageW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+                SW_HIDE, WS_BORDER,
                 WS_CHILD, WS_TABSTOP, WS_VSCROLL, WS_VISIBLE,
             };
             use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -1706,10 +2743,19 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
             let search_hwnd = make_edit(84, 52, 300, 24, 0);
             let paste_hwnd = make_edit(24, 552, 520, 24, ES_MULTILINE);
             let _ = paste_hwnd; // WS_VSCROLL unused: single-row paste box
+            // Settings-view data-folder field (hidden until Settings opens).
+            let settings_hwnd = make_edit(24, 172, 600, 24, ES_AUTOHSCROLL);
+            if settings_hwnd != 0 {
+                let _ = ShowWindow(
+                    windows::Win32::Foundation::HWND(settings_hwnd as *mut core::ffi::c_void),
+                    SW_HIDE,
+                );
+            }
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.search_hwnd = search_hwnd;
                     sup.paste_hwnd = paste_hwnd;
+                    sup.settings_edit_hwnd = settings_hwnd;
                 }
             });
             // Tray icon + global hotkey (Ctrl+Alt+Space) + close-to-tray veto.
@@ -1721,7 +2767,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
             });
         }
     }
-    let _ = engine_win::register_hotkey(launcher, 0x0003, 0x20); // MOD_CONTROL|MOD_ALT, VK_SPACE
+    let _ = engine_win::register_hotkey(launcher, 100, 0x0003, 0x20); // MOD_CONTROL|MOD_ALT, VK_SPACE
     engine_win::set_close_veto_handler(Some(Box::new(|id| {
         SUPERVISOR.with(|cell| {
             cell.borrow_mut()
@@ -1730,6 +2776,28 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path) -> CoreResult<()> {
                 .unwrap_or(false)
         })
     })));
+
+    // Launch exactly the experiences explicitly marked "Launch at
+    // startup" (recents never auto-launch). With --autostart the
+    // launcher stays hidden in the tray.
+    SUPERVISOR.with(|cell| {
+        if let Some(sup) = cell.borrow_mut().as_mut() {
+            let to_launch: Vec<PathBuf> = sup
+                .entries
+                .iter()
+                .filter(|e| sup.startup_names.iter().any(|n| n == &e.name))
+                .map(|e| e.path.clone())
+                .collect();
+            for path in to_launch {
+                sup.launch(path);
+            }
+            if autostart_hidden {
+                sup.status =
+                    "started hidden (autostart) — tray icon or Ctrl+Alt+Space to open".to_string();
+                sup.dirty = true;
+            }
+        }
+    });
 
     tracing::info!("fluidos supervisor running (launcher open)");
     engine_win::run_message_loop()?;
@@ -1781,7 +2849,17 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_secs(3));
             let heartbeat_handle = HANDLE(heartbeat_handle_usize as *mut core::ffi::c_void);
-            if !pipe_write(heartbeat_handle, b"PONG\n") {
+            // Profiling: frame + JS dispatch timings ride along with
+            // the heartbeat (supervisor parses STATS lines before PONG).
+            let (js_last, js_max, _) = engine_script::js_stats();
+            let frame = engine_win::frame_stats();
+            let stats = format!(
+                "STATS {:.3} {:.2} {:.3} {:.3}\n",
+                frame.frame_ms, frame.fps, js_last, js_max
+            );
+            if !pipe_write(heartbeat_handle, stats.as_bytes())
+                || !pipe_write(heartbeat_handle, b"PONG\n")
+            {
                 std::process::exit(0);
             }
         });
@@ -1843,6 +2921,8 @@ struct EditorState {
     launcher_hwnd: usize,
     data_root: PathBuf,
     rich: bool,
+    /// WebView2/Monaco surface when the web editor is active.
+    web: Option<webedit::WebEditor>,
 }
 
 fn collect_files(root: &Path) -> Vec<PathBuf> {
@@ -1879,17 +2959,25 @@ fn is_binary_file(path: &Path) -> bool {
     )
 }
 
-fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf) {
+fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer_web: bool) {
     unsafe {
         use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::Graphics::Gdi::{CreateFontW, CreateSolidBrush, SetBkColor, SetTextColor};
+        if prefer_web {
+            // WebView2 needs an STA apartment on this thread.
+            let _ = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREATED,
+            );
+        }
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
             GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
             GetWindowLongPtrW as GetLong, PostQuitMessage, RegisterClassW, SendMessageW,
             SetTimer, SetWindowLongPtrW, SetWindowTextW,
-            TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HMENU, MSG, WINDOW_EX_STYLE,
+            TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HMENU, MSG, ShowWindow,
+            SW_HIDE, WINDOW_EX_STYLE,
             WINDOW_STYLE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
             WS_VSCROLL, WS_VISIBLE,
         };
@@ -1944,6 +3032,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf) {
             launcher_hwnd,
             data_root,
             rich: false,
+            web: None,
         });
 
         let list_hwnd = CreateWindowExW(
@@ -2089,6 +3178,27 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf) {
             hinstance,
             None,
         );
+
+        // WebView2/Monaco surface over the (hidden) native edit area.
+        // Any failure leaves the RichEdit path fully intact.
+        let monaco_dir = exe_dir().join("assets").join("monaco");
+        let want_web = prefer_web
+            && !matches!(std::env::var("FLUIDOS_EDITOR").as_deref(), Ok("richedit"))
+            && monaco_dir.join("index.html").exists();
+        if want_web {
+            match webedit::try_create(hwnd.0 as usize, 252, 16, 640, 520, &monaco_dir) {
+                Ok(editor) => {
+                    if let Ok(edit_h) = &edit_hwnd {
+                        let _ = ShowWindow(*edit_h, SW_HIDE);
+                    }
+                    state.web = Some(editor);
+                    tracing::info!(experience = %root.display(), "editor: WebView2 surface created");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "editor: WebView2 unavailable, using RichEdit");
+                }
+            }
+        }
 
         if let (Ok(list), Ok(edit), Ok(status)) = (list_hwnd, edit_hwnd, status_hwnd) {
             let _ = SendMessageW(
@@ -2452,6 +3562,21 @@ fn editor_highlight(edit: windows::Win32::Foundation::HWND, content: &str) {
     }
 }
 
+fn monaco_language(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("js") | Some("mjs") => "javascript",
+        Some("json") => "json",
+        Some("md") => "markdown",
+        Some("html") | Some("htm") => "html",
+        Some("css") => "css",
+        _ => "plaintext",
+    }
+}
+
 fn editor_load_file(
     hwnd: windows::Win32::Foundation::HWND,
     state: &mut EditorState,
@@ -2464,6 +3589,27 @@ fn editor_load_file(
         let full = state.root.join(relative);
         state.current = Some(relative.to_path_buf());
         state.loading = true;
+        if state.web.is_some() {
+            let web_raw = state.web.as_ref().map(|w| w.webview_raw).unwrap_or(0);
+            if is_binary_file(relative) {
+                let info = editor_image_info(&full);
+                let shown = format!(
+                    "[Binary file — editing disabled]\n\n{}\n\n{}",
+                    relative.display(),
+                    info
+                );
+                let _ = webedit::set_content(web_raw, &shown, "plaintext");
+            } else {
+                let content = std::fs::read_to_string(&full)
+                    .unwrap_or_else(|_| "/* could not read file */".to_string());
+                let _ = webedit::set_content(web_raw, &content, monaco_language(relative));
+            }
+            state.loading = false;
+            state.dirty = false;
+            editor_set_status(hwnd, &format!("{} — saved", relative.display()));
+            editor_refresh_console(hwnd, state);
+            return;
+        }
         if is_binary_file(relative) {
             let info = editor_image_info(&full);
             let shown = format!(
@@ -2630,6 +3776,9 @@ unsafe extern "system" fn editor_proc(
                                     edit,
                                     windows_core::PCWSTR(empty.as_ptr()),
                                 );
+                                if let Some(web) = state.web.as_ref() {
+                                    let _ = webedit::set_content(web.webview_raw, "", "plaintext");
+                                }
                                 editor_set_status(
                                     hwnd,
                                     &format!("Deleted {}", current.display()),
@@ -2644,13 +3793,20 @@ unsafe extern "system" fn editor_proc(
                         let Some(relative) = state.current.clone() else {
                             return LRESULT(0);
                         };
-                        let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
-                        let len = GetWindowTextLengthW(edit).max(0) as usize;
-                        let mut buffer = vec![0u16; len + 1];
-                        let copied = GetWindowTextW(edit, &mut buffer);
-                        let text = String::from_utf16_lossy(
-                            &buffer[..(copied.max(0) as usize).min(buffer.len())],
-                        );
+                        let text = if let Some(web) = state.web.as_ref() {
+                            web.content
+                                .lock()
+                                .map(|s| s.clone())
+                                .unwrap_or_default()
+                        } else {
+                            let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
+                            let len = GetWindowTextLengthW(edit).max(0) as usize;
+                            let mut buffer = vec![0u16; len + 1];
+                            let copied = GetWindowTextW(edit, &mut buffer);
+                            String::from_utf16_lossy(
+                                &buffer[..(copied.max(0) as usize).min(buffer.len())],
+                            )
+                        };
                         let full = state.root.join(&relative);
                         match std::fs::write(&full, text) {
                             Ok(()) => {
@@ -2700,6 +3856,20 @@ unsafe extern "system" fn editor_proc(
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
+            0x0005 => {
+                // WM_SIZE: resize the WebView2 surface to the code area.
+                if let Some(state) = editor_state(hwnd) {
+                    if let Some(web) = state.web.as_ref() {
+                        use windows::Win32::Foundation::RECT;
+                        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+                        let mut rect = RECT::default();
+                        let _ = GetClientRect(hwnd, &mut rect);
+                        let w = (rect.right - rect.left - 268).max(10);
+                        webedit::set_bounds(web.controller_raw, 252, 16, w, 520);
+                    }
+                }
+                LRESULT(0)
+            }
             0x0113 => {
                 // WM_TIMER (500ms): refresh the console pane tail.
                 if wparam.0 == 1 {
@@ -2730,6 +3900,9 @@ unsafe extern "system" fn editor_proc(
                             WPARAM(APP_CODE_EDITOR_CLOSED as usize),
                             LPARAM(0),
                         );
+                    }
+                    if let Some(web) = state.web.as_ref() {
+                        webedit::shutdown(web.controller_raw, web.webview_raw);
                     }
                     let ptr = state as *mut EditorState;
                     drop(Box::from_raw(ptr));
@@ -2762,9 +3935,14 @@ fn run() -> CoreResult<()> {
     let mut runtime_path: Option<PathBuf> = None;
     let mut pipe_name: Option<String> = None;
     let mut ipc_token: Option<String> = None;
+    let mut autostart_hidden = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--autostart" => {
+                autostart_hidden = true;
+                i += 1;
+            }
             "--config" if i + 1 < args.len() => {
                 config_path = PathBuf::from(&args[i + 1]);
                 i += 2;
@@ -2802,7 +3980,11 @@ fn run() -> CoreResult<()> {
     }
 
     let config = EngineConfig::load_or_default(&config_path)?;
-    let data_root = resolve_data_root(&config);
+    // App settings (next to the exe) may redirect the data root;
+    // applies from this start on (the Settings field says restart).
+    let settings = AppSettings::load_or_default(&AppSettings::path_next_to_exe());
+    let config_root = resolve_data_root(&config);
+    let data_root = settings.effective_data_root(&config_root, &exe_dir());
     if runtime_path.is_none() {
         // Direct mode shares the supervisor's storage root in-process.
         // Runtime children receive it via their spawn environment instead.
@@ -2876,5 +4058,64 @@ fn run() -> CoreResult<()> {
         return Ok(());
     }
 
-    run_supervisor(&config, &data_root)
+    run_supervisor(&config, &data_root, autostart_hidden)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "fluidos-host-test-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn copy_dir_all_skips_top_level_data() {
+        let root = temp_dir("copy");
+        let src = root.join("exp");
+        std::fs::create_dir_all(src.join("data")).unwrap();
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("main.js"), "// main").unwrap();
+        std::fs::write(src.join("data").join("storage.json"), "{}").unwrap();
+        std::fs::write(src.join("sub").join("asset.txt"), "asset").unwrap();
+        let dst = root.join("installed");
+        copy_dir_all(&src, &dst).unwrap();
+        assert!(dst.join("main.js").exists());
+        assert!(dst.join("sub").join("asset.txt").exists());
+        assert!(!dst.join("data").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn experience_name_defaults_and_manifest_override() {
+        let root = temp_dir("names");
+        let folder = root.join("plain-folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert_eq!(experience_name(&folder), "plain-folder");
+        std::fs::write(
+            folder.join("experience.json"),
+            r#"{"name":"Fancy Name"}"#,
+        )
+        .unwrap();
+        assert_eq!(experience_name(&folder), "Fancy Name");
+        let file = root.join("loose-script.js");
+        std::fs::write(&file, "// hi").unwrap();
+        assert_eq!(experience_name(&file), "loose-script");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sanitize_name_maps_unsafe_chars() {
+        assert_eq!(sanitize_name("my exp!"), "my-exp-");
+        assert_eq!(sanitize_name(""), "experience");
+    }
 }
