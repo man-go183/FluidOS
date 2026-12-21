@@ -261,6 +261,16 @@ pub fn create_pipe_server_sandboxed(pipe_name: &str) -> Option<usize> {
 
 /// Spawn `exe args` suspended under a restricted, low-integrity token
 /// with piped stdout/stderr. On success the process has not run yet.
+#[derive(Clone, Copy)]
+struct SpawnVariant {
+    name: &'static str,
+    token_flags_mode: u8, // 0=LUA|DISABLE_MAX_PRIVILEGE, 1=LUA only, 2=DISABLE only, 3=none
+    use_label: bool,
+    use_env: bool,
+    inherit_handles: bool,
+    use_app_name: bool,
+}
+
 pub fn spawn_restricted(
     exe: &Path,
     args: &[String],
@@ -268,26 +278,33 @@ pub fn spawn_restricted(
     cwd: &Path,
 ) -> Result<SandboxSpawn, String> {
     // Bisect ladder (one build): desktop, env sorting (both ways) and
-    // label contiguity are already ruled out as the 0x80070057 cause,
-    // so try progressively simpler parameter sets and log which
-    // variant CreateProcessAsUserW accepts. First success wins; if
-    // all fail, the combined error names every variant's result.
-    let variants: [(bool, bool, &str); 4] = [
-        (true, true, "full"),
-        (true, false, "full-no-env"),
-        (false, true, "no-label"),
-        (false, false, "no-label-no-env"),
+    // label contiguity are already ruled out as the 0x80070057 cause.
+    // Try every remaining suspected parameter dimension, strongest
+    // sandbox first; first success wins and is logged by variant
+    // name. If all fail, the combined error names every result.
+    let variants: [SpawnVariant; 11] = [
+        SpawnVariant { name: "full", token_flags_mode: 0, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "full-no-env", token_flags_mode: 0, use_label: true, use_env: false, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "no-label", token_flags_mode: 0, use_label: false, use_env: true, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "no-label-no-env", token_flags_mode: 0, use_label: false, use_env: false, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "lua-only", token_flags_mode: 1, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "disable-only", token_flags_mode: 2, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "no-token-flags", token_flags_mode: 3, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "full-no-inherit", token_flags_mode: 0, use_label: true, use_env: true, inherit_handles: false, use_app_name: false },
+        SpawnVariant { name: "app-name", token_flags_mode: 0, use_label: true, use_env: true, inherit_handles: true, use_app_name: true },
+        SpawnVariant { name: "lua-only-minimal", token_flags_mode: 1, use_label: false, use_env: false, inherit_handles: false, use_app_name: false },
+        SpawnVariant { name: "minimal", token_flags_mode: 3, use_label: false, use_env: false, inherit_handles: false, use_app_name: false },
     ];
     let mut errors: Vec<String> = Vec::new();
-    for &(use_label, use_env, label) in &variants {
-        match spawn_restricted_inner(exe, args, env_overrides, cwd, use_env, use_label) {
+    for &variant in &variants {
+        match spawn_restricted_inner(exe, args, env_overrides, cwd, variant) {
             Ok(spawn) => {
-                tracing::info!(variant = label, "sandbox spawn succeeded");
+                tracing::info!(variant = variant.name, "sandbox spawn succeeded");
                 return Ok(spawn);
             }
             Err(e) => {
-                tracing::warn!(variant = label, error = %e, "sandbox spawn attempt failed");
-                errors.push(format!("{label}: {e}"));
+                tracing::warn!(variant = variant.name, error = %e, "sandbox spawn attempt failed");
+                errors.push(format!("{}: {}", variant.name, e));
             }
         }
     }
@@ -299,8 +316,7 @@ fn spawn_restricted_inner(
     args: &[String],
     env_overrides: &[(String, String)],
     cwd: &Path,
-    use_env: bool,
-    use_label: bool,
+    variant: SpawnVariant,
 ) -> Result<SandboxSpawn, String> {
     unsafe {
         // 1. Current token -> restricted LUA token.
@@ -315,7 +331,13 @@ fn spawn_restricted_inner(
         OpenProcessToken(GetCurrentProcess(), desired, &mut current_token)
             .map_err(|e| format!("OpenProcessToken failed: {e}"))?;
         let mut restricted_token = HANDLE(std::ptr::null_mut());
-        let flags = CREATE_RESTRICTED_TOKEN_FLAGS(LUA_TOKEN.0 | DISABLE_MAX_PRIVILEGE.0);
+        let flags_bits = match variant.token_flags_mode {
+            1 => LUA_TOKEN.0,
+            2 => DISABLE_MAX_PRIVILEGE.0,
+            3 => 0,
+            _ => LUA_TOKEN.0 | DISABLE_MAX_PRIVILEGE.0,
+        };
+        let flags = CREATE_RESTRICTED_TOKEN_FLAGS(flags_bits);
         let restricted_result = CreateRestrictedToken(
             current_token,
             flags,
@@ -328,7 +350,7 @@ fn spawn_restricted_inner(
         restricted_result.map_err(|e| format!("CreateRestrictedToken failed: {e}"))?;
 
         // 2. Low integrity label on the restricted token.
-        let integrity_result = if use_label {
+        let integrity_result = if variant.use_label {
             (|| -> Result<(), String> {
             let mut sid_size: u32 = 0;
             let _ = CreateWellKnownSid(WinLowLabelSid, PSID(std::ptr::null_mut()), PSID(std::ptr::null_mut()), &mut sid_size);
@@ -458,15 +480,28 @@ fn spawn_restricted_inner(
         };
         let mut process_info = PROCESS_INFORMATION::default();
         let creation_flags = PROCESS_CREATION_FLAGS(CREATE_SUSPENDED.0 | CREATE_NO_WINDOW.0);
+        let exe_wide: Vec<u16> = exe
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let (app_name, cmd_line) = if variant.use_app_name {
+            (
+                PCWSTR(exe_wide.as_ptr()),
+                PWSTR(std::ptr::null_mut()),
+            )
+        } else {
+            (PCWSTR::null(), PWSTR(command_line.as_mut_ptr()))
+        };
         let create_result = CreateProcessAsUserW(
             restricted_token,
-            PCWSTR::null(),
-            PWSTR(command_line.as_mut_ptr()),
+            app_name,
+            cmd_line,
             None,
             None,
-            BOOL(1),
+            BOOL(variant.inherit_handles as u8),
             creation_flags,
-            if use_env {
+            if variant.use_env {
                 Some(environment.as_ptr() as *const c_void)
             } else {
                 None
