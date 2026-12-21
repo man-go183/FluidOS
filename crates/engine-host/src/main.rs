@@ -1061,6 +1061,11 @@ impl Supervisor {
                     &format!("sandbox: could not label data folder low-integrity ({e}); storage writes may fail inside the sandbox"),
                 );
             }
+            // Also set them on our own environment: the working
+            // sandbox variant passes no explicit env block, so the
+            // child inherits ours and must still see the overrides.
+            std::env::set_var("FLUIDOS_DATA_DIR", &self.data_root);
+            std::env::set_var("FLUIDOS_RENDER_BACKEND", &render_backend);
             let env_overrides = vec![
                 (
                     "FLUIDOS_DATA_DIR".to_string(),

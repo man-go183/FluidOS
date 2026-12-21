@@ -101,6 +101,7 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
     // fails with ERROR_INVALID_PARAMETER. Collect, filter junk entries
     // (empty name / leading '=' pseudo-variables), sort, then serialize.
     let overridden: Vec<String> = overrides.iter().map(|(k, _)| k.to_uppercase()).collect();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut lines: Vec<String> = Vec::new();
     for (key, value) in std::env::vars_os() {
         let key = key.to_string_lossy().into_owned();
@@ -108,6 +109,13 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
             continue;
         }
         if overridden.iter().any(|o| o == &key.to_uppercase()) {
+            continue;
+        }
+        // The merged system+user environment can contain the same
+        // name twice with different casing (e.g. "Path" and "PATH").
+        // Inheritance tolerates that, an explicit block does not —
+        // keep only the first occurrence per name.
+        if !seen.insert(key.to_uppercase()) {
             continue;
         }
         lines.push(format!("{key}={}", value.to_string_lossy()));
@@ -139,7 +147,7 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
 /// Label a folder Low integrity so a low-integrity process can write
 /// there (experience storage). Raw advapi32 FFI: the windows 0.58
 /// crate does not surface `SetNamedSecurityInfoW`/`ConvertString...`.
-pub fn label_low_integrity(path: &Path) -> Result<(), String> {
+fn label_one_integrity(path: &Path) -> Result<(), String> {
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -198,6 +206,30 @@ pub fn label_low_integrity(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Label a folder Low and recursively relabel everything already
+/// inside it. Files created by earlier unsandboxed runs keep their
+/// Medium label, which would deny a Low-integrity runtime write
+/// access to its own storage (observed: storage.json Access Denied).
+pub fn label_low_integrity(path: &Path) -> Result<(), String> {
+    label_one_integrity(path)?;
+    fn walk(dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let _ = label_one_integrity(&entry_path);
+            if entry_path.is_dir() {
+                walk(&entry_path);
+            }
+        }
+    }
+    if path.is_dir() {
+        walk(path);
+    }
+    Ok(())
+}
+
 /// Create the supervisor end of a named pipe with a DACL granting
 /// Everyone full control, so a low-integrity restricted runtime can
 /// connect. Returns the raw handle as usize.
@@ -217,7 +249,7 @@ pub fn create_pipe_server_sandboxed(pipe_name: &str) -> Option<usize> {
     let full = format!(r"\\.\pipe\{pipe_name}");
     let wide_name = super::wide(&full);
     unsafe {
-        let sddl: Vec<u16> = "D:(A;;GA;;;WD)"
+        let sddl: Vec<u16> = "D:(A;;GA;;;WD)S:(ML;;NW;;;LW)"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
