@@ -366,8 +366,18 @@ pub fn spawn_restricted(
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
+        // Trial fix for the recurring 0x80070057: explicitly name the
+        // interactive "Default" desktop instead of leaving lpDesktop
+        // null for the restricted token to resolve. (A truly private
+        // desktop would move experience windows off the visible
+        // desktop, so this targets the same suspected cause safely.)
+        let desktop_wide: Vec<u16> = "Default"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let startup = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_wide.as_ptr()),
             dwFlags: STARTUPINFOW_FLAGS(0x100), // STARTF_USESTDHANDLES
             hStdInput: stdin_read,
             hStdOutput: stdout_write,
@@ -398,7 +408,16 @@ pub fn spawn_restricted(
         create_result.map_err(|e| {
             close_handle(stdout_read);
             close_handle(stderr_read);
-            format!("CreateProcessAsUserW failed: {e}")
+            // Diagnostic context for the next build's log: if the
+            // explicit-desktop trial still fails, these parameters
+            // pinpoint the next suspect without another blind guess.
+            format!(
+                "CreateProcessAsUserW failed: {e} [desktop=Default, cwd={}, cwd_exists={}, env_units={}, cmd_units={}, flags=CREATE_SUSPENDED|CREATE_NO_WINDOW, inherit_handles=true]",
+                cwd.display(),
+                cwd.exists(),
+                environment.len(),
+                command_line.len()
+            )
         })?;
 
         Ok(SandboxSpawn {
