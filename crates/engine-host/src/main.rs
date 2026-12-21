@@ -1130,18 +1130,23 @@ impl Supervisor {
                 use windows::Win32::Foundation::HANDLE;
                 use windows::Win32::System::Pipes::ConnectNamedPipe;
                 let handle = HANDLE(server_handle as *mut core::ffi::c_void);
-                unsafe {
-                    let _ = ConnectNamedPipe(handle, None);
-                }
+                tracing::info!(experience = %line_name, "pipe reader thread started");
+                let connect_result = unsafe { ConnectNamedPipe(handle, None) };
+                tracing::info!(experience = %line_name, connect_ok = connect_result.is_ok(), "pipe ConnectNamedPipe returned");
                 let mut buffer = [0u8; 4096];
                 let mut leftover = String::new();
                 let mut authed = false;
                 let mut logged_pong = false;
+                let mut logged_read = false;
                 loop {
                     let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
                         tracing::warn!(experience = %line_name, "runtime pipe reader ended (read failed/EOF)");
                         break;
                     };
+                    if !logged_read {
+                        tracing::info!(experience = %line_name, read, "pipe first read");
+                        logged_read = true;
+                    }
                     leftover.push_str(&String::from_utf8_lossy(&buffer[..read]));
                     while let Some(pos) = leftover.find('\n') {
                         let line: String = leftover.drain(..=pos).collect();
@@ -2862,6 +2867,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         });
         let heartbeat_handle_usize = handle_usize;
         std::thread::spawn(move || {
+            tracing::info!("heartbeat thread started");
             let mut first = true;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
@@ -2874,10 +2880,16 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     "STATS {:.3} {:.2} {:.3} {:.3}\n",
                     frame.frame_ms, frame.fps, js_last, js_max
                 );
+                if first {
+                    tracing::info!("heartbeat about to write STATS+PONG");
+                }
                 let stats_ok = pipe_write(heartbeat_handle, stats.as_bytes());
+                if first {
+                    tracing::info!(stats_ok, "heartbeat STATS write returned");
+                }
                 let pong_ok = pipe_write(heartbeat_handle, b"PONG\n");
                 if first {
-                    tracing::info!(stats_ok, pong_ok, "runtime first heartbeat writes");
+                    tracing::info!(pong_ok, "heartbeat PONG write returned");
                     first = false;
                 }
                 if !stats_ok || !pong_ok {
