@@ -1061,6 +1061,25 @@ impl Supervisor {
                     &format!("sandbox: could not label data folder low-integrity ({e}); storage writes may fail inside the sandbox"),
                 );
             }
+            // Also label the experience SOURCE folder Low (option A,
+            // decided from rest-test results): the files API and
+            // screenshots write next to main.js, and a Low child
+            // cannot write to a Medium folder even though it can
+            // read it. Same treatment/grants as the data folder.
+            let src_dir = if path.is_dir() {
+                path.to_path_buf()
+            } else {
+                path.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+            };
+            if !src_dir.as_os_str().is_empty() {
+                if let Err(e) = sandbox::label_low_integrity(&src_dir) {
+                    tracing::warn!(error = %e, experience = %name, "sandbox label failed (source folder)");
+                    self.append_log(
+                        &name,
+                        &format!("sandbox: could not label experience folder low-integrity ({e}); file writes may fail inside the sandbox"),
+                    );
+                }
+            }
             // Also set them on our own environment: the working
             // sandbox variant passes no explicit env block, so the
             // child inherits ours and must still see the overrides.
