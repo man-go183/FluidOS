@@ -11,7 +11,13 @@ pub type CoreResult<T> = Result<T, CoreError>;
 pub fn init_logging(level: &str) {
     let filter = tracing_subscriber::EnvFilter::try_new(level)
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
+    // No ANSI escapes: in this architecture stdout is a pipe the
+    // supervisor drains into a log file (never a terminal), so color
+    // codes only garble the file and the editor console pane.
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .init();
 }
 
 /// Like `init_logging`, but appends to a file instead of stdout. Used by the

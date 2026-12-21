@@ -538,8 +538,8 @@ mod platform {
         FrameStats, TestReport, TickHandler, UiElement, UiElementKind, UiEvent, UiEventHandler,
         UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo, WindowStyle,
     };
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+    use std::cell::{Cell, RefCell};
+    use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
@@ -719,6 +719,17 @@ mod platform {
         static TICK_HANDLER: RefCell<Option<TickHandler>> = const { RefCell::new(None) };
         static DROP_SCRIPT_HANDLER: RefCell<Option<DropScriptHandler>> = const { RefCell::new(None) };
         static CLOSE_VETO_HANDLER: RefCell<Option<super::CloseVetoHandler>> = const { RefCell::new(None) };
+        // Re-entrancy queue for UI events: handlers run with the
+        // EVENT_HANDLER borrow held, and modal loops entered from a
+        // handler (TrackPopupMenuEx, GetOpenFileNameW) pump further
+        // window messages back into window_proc on the same thread.
+        // Dispatching those re-entrantly would panic on the borrow
+        // (tray-menu hang). Events arriving mid-dispatch are queued
+        // and drained by the outermost dispatch call instead.
+        static EVENT_QUEUE: RefCell<VecDeque<super::UiEvent>> = RefCell::new(VecDeque::new());
+        static EVENT_DISPATCHING: Cell<bool> = const { Cell::new(false) };
+        static TICK_DISPATCHING: Cell<bool> = const { Cell::new(false) };
+        static TICK_PENDING: Cell<bool> = const { Cell::new(false) };
     }
 
     fn err(message: String) -> CoreError {
@@ -879,19 +890,47 @@ mod platform {
                 .map(|(id, _)| *id)
         });
         let Some(id) = id else { return };
-        EVENT_HANDLER.with(|cell| {
-            if let Some(handler) = cell.borrow_mut().as_mut() {
-                handler(UiEvent { window_id: id, kind, x, y, button, key_code, ch });
-            }
+        EVENT_QUEUE.with(|queue| {
+            queue.borrow_mut().push_back(UiEvent { window_id: id, kind, x, y, button, key_code, ch });
         });
+        if EVENT_DISPATCHING.get() {
+            // Re-entrant arrival (modal loop): the outermost dispatch
+            // drains the queue when its handler returns.
+            return;
+        }
+        EVENT_DISPATCHING.set(true);
+        loop {
+            let next = EVENT_QUEUE.with(|queue| queue.borrow_mut().pop_front());
+            let Some(ev) = next else { break };
+            EVENT_HANDLER.with(|cell| {
+                if let Some(handler) = cell.borrow_mut().as_mut() {
+                    handler(ev);
+                }
+            });
+        }
+        EVENT_DISPATCHING.set(false);
     }
 
     fn invoke_tick() {
-        TICK_HANDLER.with(|cell| {
-            if let Some(handler) = cell.borrow_mut().as_mut() {
-                handler();
+        if TICK_DISPATCHING.get() {
+            // WM_TIMER arrived from a modal loop pumped inside the tick
+            // handler: run one more pass after it returns.
+            TICK_PENDING.set(true);
+            return;
+        }
+        TICK_DISPATCHING.set(true);
+        loop {
+            TICK_PENDING.set(false);
+            TICK_HANDLER.with(|cell| {
+                if let Some(handler) = cell.borrow_mut().as_mut() {
+                    handler();
+                }
+            });
+            if !TICK_PENDING.get() {
+                break;
             }
-        });
+        }
+        TICK_DISPATCHING.set(false);
     }
 
     pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {

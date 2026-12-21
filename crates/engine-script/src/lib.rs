@@ -1306,7 +1306,12 @@ fn notify_balloon(hwnd_usize: usize, title: &str, body: &str) -> bool {
     use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
     use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
     unsafe {
+        if hwnd_usize == 0 {
+            tracing::warn!("notify: no owner window (experience has created none yet)");
+            return false;
+        }
         let Ok(icon) = LoadIconW(None, IDI_APPLICATION) else {
+            tracing::warn!("notify: LoadIconW failed");
             return false;
         };
         let mut data: NOTIFYICONDATAW = core::mem::zeroed();
@@ -1334,6 +1339,8 @@ fn notify_balloon(hwnd_usize: usize, title: &str, body: &str) -> bool {
             });
             true
         } else {
+            let error = std::io::Error::last_os_error();
+            tracing::warn!(error = %error, "notify: Shell_NotifyIconW(NIM_ADD) failed");
             false
         }
     }
@@ -1929,20 +1936,210 @@ fn run_powershell(script: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-fn brightness_get() -> Result<u32, String> {
-    let text = run_powershell(
-        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness",
+/// In-process WMI connection to root\WMI. Brightness used to shell out
+/// to PowerShell, which the sandbox job (1 process) rejects with
+/// ERROR_NOT_ENOUGH_QUOTA; COM stays inside the child process.
+fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::System::Wmi::{IWbemContext, IWbemLocator, WbemLocator};
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)
+            .map_err(|e| format!("CoCreateInstance(WbemLocator): {e}"))?;
+        locator
+            .ConnectServer(
+                windows_core::BSTR::from("root\\WMI"),
+                windows_core::BSTR::new(),
+                windows_core::BSTR::new(),
+                windows_core::BSTR::new(),
+                0,
+                windows_core::BSTR::new(),
+                Option::<&IWbemContext>::None,
+            )
+            .map_err(|e| format!("WMI ConnectServer(root\\WMI): {e}"))
+    }
+}
+
+fn wmi_first_instance(
+    services: &windows::Win32::System::Wmi::IWbemServices,
+    query: &str,
+) -> Result<windows::Win32::System::Wmi::IWbemClassObject, String> {
+    use windows::Win32::System::Wmi::{
+        IWbemContext, WBEM_FLAG_FORWARD_ONLY, WBEM_GENERIC_FLAG_TYPE, WBEM_FLAG_RETURN_IMMEDIATELY,
+    };
+    unsafe {
+        let flags = WBEM_GENERIC_FLAG_TYPE(
+            WBEM_FLAG_FORWARD_ONLY.0 | WBEM_FLAG_RETURN_IMMEDIATELY.0,
+        );
+        let enumerator = services
+            .ExecQuery(
+                windows_core::BSTR::from("WQL"),
+                windows_core::BSTR::from(query),
+                flags,
+                Option::<&IWbemContext>::None,
+            )
+            .map_err(|e| format!("WMI ExecQuery({query}): {e}"))?;
+        let mut objects: [Option<windows::Win32::System::Wmi::IWbemClassObject>; 1] = [None];
+        let mut returned: u32 = 0;
+        let _ = enumerator.Next(-1, &mut objects, &mut returned);
+        objects
+            .into_iter()
+            .next()
+            .flatten()
+            .ok_or_else(|| format!("WMI query returned no instance: {query}"))
+    }
+}
+
+fn wmi_instance_string(
+    instance: &windows::Win32::System::Wmi::IWbemClassObject,
+    property: &str,
+) -> Result<String, String> {
+    let wide_name = wide(property);
+    let mut variant: windows_core::VARIANT = unsafe { std::mem::zeroed() };
+    unsafe {
+        instance
+            .Get(
+                windows_core::PCWSTR(wide_name.as_ptr()),
+                0,
+                &mut variant,
+                None,
+                None,
+            )
+            .map_err(|e| format!("WMI Get({property}): {e}"))?;
+    }
+    let text = windows_core::BSTR::try_from(&variant)
+        .map_err(|e| format!("WMI property {property} is not a string: {e}"))?;
+    let units = unsafe { std::slice::from_raw_parts(text.as_ptr(), text.len()) };
+    Ok(String::from_utf16_lossy(units))
+}
+
+fn brightness_get_wmi() -> Result<u32, String> {
+    let services = wmi_services()?;
+    let instance = wmi_first_instance(&services, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
+    let wide_name = wide("CurrentBrightness");
+    let mut variant: windows_core::VARIANT = unsafe { std::mem::zeroed() };
+    unsafe {
+        instance
+            .Get(
+                windows_core::PCWSTR(wide_name.as_ptr()),
+                0,
+                &mut variant,
+                None,
+                None,
+            )
+            .map_err(|e| format!("WMI Get(CurrentBrightness): {e}"))?;
+    }
+    // VariantToUInt32 coerces VT_UI1 (CIM_UINT8) cleanly.
+    u32::try_from(&variant).map_err(|e| format!("brightness value not readable: {e}"))
+}
+
+fn brightness_set_wmi(level: u32) -> Result<(), String> {
+    use windows::Win32::System::Wmi::{
+        IWbemContext, WBEM_GENERIC_FLAG_TYPE, CIM_UINT8, CIM_UINT32,
+    };
+    let level = level.min(100) as u8;
+    let services = wmi_services()?;
+    // Instance name of the (single) monitor-methods object.
+    let methods_instance = wmi_first_instance(
+        &services,
+        "SELECT InstanceName FROM WmiMonitorBrightnessMethods",
     )?;
-    text.parse::<u32>()
-        .map_err(|_| format!("could not read brightness (got '{text}')"))
+    let instance_name = wmi_instance_string(&methods_instance, "InstanceName")?;
+    // In-parameter instance from the class method signature.
+    let mut class_obj: Option<windows::Win32::System::Wmi::IWbemClassObject> = None;
+    unsafe {
+        services
+            .GetObject(
+                windows_core::BSTR::from("WmiMonitorBrightnessMethods"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                Option::<&IWbemContext>::None,
+                Some(&mut class_obj),
+                None,
+            )
+            .map_err(|e| format!("WMI GetObject(WmiMonitorBrightnessMethods): {e}"))?;
+    }
+    let class_obj = class_obj.ok_or_else(|| "WMI GetObject returned no class".to_string())?;
+    let mut in_sig: Option<windows::Win32::System::Wmi::IWbemClassObject> = None;
+    let mut out_sig: Option<windows::Win32::System::Wmi::IWbemClassObject> = None;
+    unsafe {
+        class_obj
+            .GetMethod(
+                windows_core::w!("WmiSetBrightness"),
+                0,
+                &mut in_sig,
+                &mut out_sig,
+            )
+            .map_err(|e| format!("WMI GetMethod(WmiSetBrightness): {e}"))?;
+    }
+    let in_sig = in_sig.ok_or_else(|| "WMI method has no in-signature".to_string())?;
+    let params = unsafe { in_sig.SpawnInstance(0) }
+        .map_err(|e| format!("WMI SpawnInstance(WmiSetBrightness): {e}"))?;
+    let timeout = windows_core::VARIANT::from(1u32);
+    let brightness = windows_core::VARIANT::from(level);
+    unsafe {
+        params
+            .Put(
+                windows_core::w!("Timeout"),
+                0,
+                &timeout as *const windows_core::VARIANT,
+                CIM_UINT32.0,
+            )
+            .map_err(|e| format!("WMI Put(Timeout): {e}"))?;
+        params
+            .Put(
+                windows_core::w!("Brightness"),
+                0,
+                &brightness as *const windows_core::VARIANT,
+                CIM_UINT8.0,
+            )
+            .map_err(|e| format!("WMI Put(Brightness): {e}"))?;
+    }
+    let escaped = instance_name.replace('\\', "\\\\").replace('\'', "\\'");
+    let path = format!("WmiMonitorBrightnessMethods.InstanceName='{escaped}'");
+    unsafe {
+        services
+            .ExecMethod(
+                windows_core::BSTR::from(&path),
+                windows_core::BSTR::from("WmiSetBrightness"),
+                WBEM_GENERIC_FLAG_TYPE(0),
+                Option::<&IWbemContext>::None,
+                &params,
+                None,
+                None,
+            )
+            .map_err(|e| format!("WMI ExecMethod(WmiSetBrightness): {e}"))
+    }
+}
+
+fn brightness_get() -> Result<u32, String> {
+    match brightness_get_wmi() {
+        Ok(v) => Ok(v),
+        Err(wmi_err) => {
+            // Fallback for non-sandbox or odd WMI setups; in the sandbox
+            // this spawn is rejected by the 1-process job limit.
+            match run_powershell(
+                "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness).CurrentBrightness",
+            ) {
+                Ok(text) => text
+                    .parse::<u32>()
+                    .map_err(|_| format!("wmi: {wmi_err}; powershell value '{text}' unparsable")),
+                Err(ps_err) => Err(format!("wmi: {wmi_err}; powershell: {ps_err}")),
+            }
+        }
+    }
 }
 
 fn brightness_set(level: u32) -> Result<(), String> {
     let level = level.min(100);
-    run_powershell(&format!(
-        "Invoke-CimMethod -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={level}}}"
-    ))?;
-    Ok(())
+    match brightness_set_wmi(level) {
+        Ok(()) => Ok(()),
+        Err(wmi_err) => match run_powershell(&format!(
+            "Invoke-CimMethod -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={level}}}"
+        )) {
+            Ok(_) => Ok(()),
+            Err(ps_err) => Err(format!("wmi: {wmi_err}; powershell: {ps_err}")),
+        },
+    }
 }
 
 unsafe extern "system" fn enum_window_entry_proc(
@@ -1990,12 +2187,31 @@ fn list_window_entries() -> Vec<(usize, String)> {
 
 fn focus_window_title(title: &str) -> bool {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-    match list_window_entries().iter().find(|(_, t)| t == title) {
-        Some((ptr, _)) => {
-            unsafe { SetForegroundWindow(HWND(*ptr as *mut core::ffi::c_void)).as_bool() }
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    let Some((ptr, _)) = list_window_entries().iter().find(|(_, t)| t == title) else {
+        return false;
+    };
+    let hwnd = HWND(*ptr as *mut core::ffi::c_void);
+    unsafe {
+        // Foreground-steal rules reject a bare SetForegroundWindow from a
+        // background process. The classic workaround: temporarily attach
+        // to the foreground thread's input queue, which lends this call
+        // foreground privileges for the duration of the attach.
+        let current = GetCurrentThreadId();
+        let foreground = GetForegroundWindow();
+        let target_thread = GetWindowThreadProcessId(hwnd, None);
+        let attached = !foreground.0.is_null()
+            && target_thread != 0
+            && target_thread != current
+            && AttachThreadInput(current, target_thread, true).as_bool();
+        let ok = SetForegroundWindow(hwnd).as_bool();
+        if attached {
+            let _ = AttachThreadInput(current, target_thread, false);
         }
-        None => false,
+        ok
     }
 }
 
@@ -2278,20 +2494,36 @@ fn toast_show(title: &str, body: &str) -> bool {
     );
     let doc = match XmlDocument::new() {
         Ok(d) => d,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "toast: XmlDocument::new failed");
+            return false;
+        }
     };
-    if doc.LoadXml(&HSTRING::from(xml)).is_err() {
+    if let Err(e) = doc.LoadXml(&HSTRING::from(xml)) {
+        tracing::warn!(error = %e, "toast: LoadXml failed");
         return false;
     }
     let toast = match ToastNotification::CreateToastNotification(&doc) {
         Ok(t) => t,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "toast: CreateToastNotification failed");
+            return false;
+        }
     };
     let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("FluidOS")) {
         Ok(n) => n,
-        Err(_) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, "toast: CreateToastNotifierWithId failed (AUMID registered by supervisor?)");
+            return false;
+        }
     };
-    notifier.Show(&toast).is_ok()
+    match notifier.Show(&toast) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "toast: Show failed");
+            false
+        }
+    }
 }
 
 /// Watch a folder with ReadDirectoryChangesW; events queue into

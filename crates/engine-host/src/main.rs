@@ -3408,6 +3408,21 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             }
             let initial = wide("Pick a file on the left. Save writes it; Restart applies saved files.");
             let _ = SetWindowTextW(status, PCWSTR(initial.as_ptr()));
+            // Open main.js (else the first file) immediately so the code
+            // area is populated on a fresh editor instead of staying
+            // blank until a list click lands.
+            let initial_file = state
+                .files
+                .iter()
+                .find(|f| f.file_name().map(|n| n == "main.js").unwrap_or(false))
+                .or_else(|| state.files.first())
+                .cloned();
+            if let Some(relative) = initial_file {
+                if let Some(index) = state.files.iter().position(|f| f == &relative) {
+                    let _ = SendMessageW(list, 0x0186, WPARAM(index), LPARAM(0)); // LB_SETCURSEL
+                }
+                editor_load_file(hwnd, &mut *state, &relative);
+            }
             // Stash state for the window procedure (reclaimed on WM_DESTROY).
             let ptr = Box::into_raw(state) as isize;
             SetWindowLongPtrW(hwnd, GWL_USERDATA, ptr);
@@ -3487,11 +3502,12 @@ fn editor_refresh_console(
     let content = std::fs::read_to_string(&log_path).unwrap_or_default();
     let mut lines: Vec<&str> = content.lines().rev().take(8).collect();
     lines.reverse();
-    let tail = if lines.is_empty() {
+    let raw_tail = if lines.is_empty() {
         "(no experience output yet)".to_string()
     } else {
         lines.join("\n")
     };
+    let tail = strip_ansi(&raw_tail);
     unsafe {
         let console = GetDlgItem(hwnd, IDC_CONSOLE).unwrap_or_default();
         if console.0.is_null() {
@@ -3502,6 +3518,28 @@ fn editor_refresh_console(
             let _ = SetWindowTextW(console, PCWSTR(text.as_ptr()));
         }
     }
+}
+
+/// Remove ANSI escape sequences (ESC [ ... final-byte) left in log
+/// files written before child logging switched to plain text.
+fn strip_ansi(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('@'..='~').contains(&next) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Header-based info for binary assets selected in the editor
@@ -3792,7 +3830,18 @@ fn editor_load_file(
             let content = std::fs::read_to_string(&full)
                 .unwrap_or_else(|_| "/* could not read file */".to_string());
             let content_wide = wide(&content);
-            let _ = SetWindowTextW(edit, PCWSTR(content_wide.as_ptr()));
+            match SetWindowTextW(edit, PCWSTR(content_wide.as_ptr())) {
+                Ok(()) => tracing::info!(
+                    file = %relative.display(),
+                    bytes = content.len(),
+                    "editor: file loaded into edit control"
+                ),
+                Err(e) => tracing::warn!(
+                    file = %relative.display(),
+                    error = %e,
+                    "editor: SetWindowTextW failed"
+                ),
+            }
             let is_js = relative
                 .extension()
                 .map(|e| {
@@ -3840,6 +3889,7 @@ unsafe extern "system" fn editor_proc(
                     IDC_FILELIST if code == 1 => {
                         let list = GetDlgItem(hwnd, IDC_FILELIST).unwrap_or_default();
                         let index = SendMessageW(list, 0x0188, WPARAM(0), LPARAM(0)).0 as i32;
+                        tracing::info!(code, index, "editor: list selection changed");
                         if index >= 0 {
                             if let Some(relative) = state.files.get(index as usize).cloned() {
                                 editor_load_file(hwnd, state, &relative);
@@ -4090,6 +4140,59 @@ unsafe extern "system" fn editor_proc(
 // Entry
 // ---------------------------------------------------------------------------
 
+/// Register the "FluidOS" AppUserModelId in HKCU so WinRT toasts from
+/// experience children attribute correctly. This runs in the supervisor
+/// (Medium integrity): sandbox children are Low and cannot write HKCU,
+/// which is why toast_show alone could never register the id.
+fn register_toast_aumid() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::Foundation::HKEY;
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
+        };
+        use windows_core::{w, PCWSTR};
+        let mut key = HKEY(std::ptr::null_mut());
+        let rc = RegCreateKeyW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Classes\AppUserModelId\FluidOS"),
+            &mut key,
+        );
+        if rc.is_err() {
+            tracing::warn!(code = rc.0, "toast AUMID registration: create key failed");
+            return;
+        }
+        let set_string = |name: &str, value: &str| {
+            let name_wide = wide(name);
+            let value_wide = wide(value);
+            let bytes = std::slice::from_raw_parts(
+                value_wide.as_ptr() as *const u8,
+                value_wide.len() * 2,
+            );
+            RegSetValueExW(
+                key,
+                PCWSTR(name_wide.as_ptr()),
+                0,
+                REG_SZ,
+                Some(bytes),
+            )
+        };
+        let rc = set_string("DisplayName", "FluidOS");
+        if rc.is_err() {
+            tracing::warn!(code = rc.0, "toast AUMID registration: DisplayName failed");
+        }
+        let one = 1u32.to_le_bytes();
+        let rc = RegSetValueExW(key, w!("ShowInSettings"), 0, REG_DWORD, Some(&one));
+        if rc.is_err() {
+            tracing::warn!(code = rc.0, "toast AUMID registration: ShowInSettings failed");
+        }
+        let _ = RegCloseKey(key);
+        tracing::info!("toast AUMID registered (HKCU Software\\Classes\\AppUserModelId\\FluidOS)");
+    }
+    #[cfg(not(windows))]
+    {}
+}
+
 fn run() -> CoreResult<()> {
     // Per-monitor-v2 DPI awareness before any window exists, so the
     // launcher/editor render sharply instead of being bitmap-stretched.
@@ -4173,6 +4276,7 @@ fn run() -> CoreResult<()> {
             &config.log_level,
             &data_root.join("supervisor.log"),
         );
+        register_toast_aumid();
     }
 
     if let Some(path) = runtime_path {
