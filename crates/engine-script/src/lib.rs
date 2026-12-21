@@ -624,7 +624,7 @@ fn storage_readback_sddl(path: &Path) -> String {
         let result = GetNamedSecurityInfoW(
             path_wide.as_ptr(),
             1,
-            0x4,
+            0x1 | 0x2 | 0x4 | 0x8,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -635,7 +635,7 @@ fn storage_readback_sddl(path: &Path) -> String {
             return format!("GetNamedSecurityInfoW failed ({result})");
         }
         let mut out: *mut u16 = std::ptr::null_mut();
-        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 0x1, &mut out);
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 0x1 | 0x2, &mut out);
         if ok == 0 || out.is_null() {
             let _ = LocalFree(descriptor);
             return "Convert... failed".to_string();

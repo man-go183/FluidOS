@@ -156,11 +156,6 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             out: *mut *mut c_void,
             ret_len: *mut u32,
         ) -> BOOL;
-        fn GetSecurityDescriptorDacl(
-            descriptor: *const c_void,
-            present: *mut BOOL,
-            dacl: *mut *const c_void,
-        ) -> BOOL;
         fn SetNamedSecurityInfoW(
             object_name: PCWSTR,
             object_type: u32,
@@ -203,25 +198,11 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
         }
-        // STEP LOG (temporary diagnostic): build 611f566 crashed the
-        // supervisor during labelling with no completion line; these
-        // step lines identify the exact call that dies.
+        // STEP LOGS (temporary): confirm the proven-safe calls around
+        // the set calls. The crashing build's new calls (DACL
+        // extraction, DACL-only readback) were reverted; they return
+        // one at a time, each behind its own step log, on this base.
         tracing::info!(step = "convert-ok", path = %path.display(), "label step");
-        // The DACL argument must point at the DACL itself, extracted
-        // from the descriptor — passing the whole descriptor pointer
-        // as the PACL was wrong (diagnosed from build 8480a53 logs:
-        // every labelling call returned success yet no write grant
-        // ever landed on the folder). The label call below takes the
-        // descriptor pointer as its SACL argument, which IS the
-        // documented usage for LABEL_SECURITY_INFORMATION.
-        let mut dacl_present = BOOL(0);
-        let mut dacl_ptr: *const c_void = std::ptr::null();
-        let extracted = GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl_ptr);
-        if extracted.as_bool() == false || dacl_present.as_bool() == false || dacl_ptr.is_null() {
-            let _ = LocalFree(descriptor);
-            return Err("GetSecurityDescriptorDacl failed".to_string());
-        }
-        tracing::info!(step = "dacl-extract-ok", null = dacl_ptr.is_null(), "label step");
         // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) and
         // LABEL_SECURITY_INFORMATION (0x10) are applied in SEPARATE
         // calls so each result is observable: the combined 0x14 call
@@ -233,7 +214,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             0x04,
             std::ptr::null(),
             std::ptr::null(),
-            dacl_ptr,
+            descriptor,
             std::ptr::null(),
         );
         let label_result = SetNamedSecurityInfoW(
@@ -323,15 +304,16 @@ fn readback_sddl(path: &Path) -> String {
         .collect();
     unsafe {
         let mut descriptor: *mut c_void = std::ptr::null_mut();
-        // DACL only (0x4): requesting the SACL needs
-        // SeSecurityPrivilege, which a standard user token does not
-        // have (build 8480a53: privilege enable reported
-        // ERROR_NOT_ALL_ASSIGNED, readback failed 1314). The DACL
-        // readback is the evidence that matters for the write grant.
+        // OWNER(1)|GROUP(2)|DACL(4)|SACL(8). On a standard user token
+        // the SACL part fails 1314 (no SeSecurityPrivilege) and this
+        // returns the failure string — graceful, as in build 8480a53.
+        // (The DACL-only variant arrived with the crashing build and
+        // is reintroduced separately, with step logs, once the crash
+        // call is identified.)
         let result = GetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
-            0x4,
+            0x1 | 0x2 | 0x4 | 0x8,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -342,11 +324,11 @@ fn readback_sddl(path: &Path) -> String {
             return format!("GetNamedSecurityInfoW failed ({result})");
         }
         let mut out: *mut u16 = std::ptr::null_mut();
-        // Convert API flags: DACL_SECURITY_INFORMATION=1.
+        // Convert API flags: DACL_SECURITY_INFORMATION=1, SACL=2.
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor,
             1,
-            0x1,
+            0x1 | 0x2,
             &mut out,
         );
         if ok.as_bool() == false || out.is_null() {
