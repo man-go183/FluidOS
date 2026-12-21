@@ -96,19 +96,28 @@ fn quote_arg(arg: &str) -> String {
 }
 
 fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
-    let mut block: Vec<u16> = Vec::new();
+    // CreateProcessAsUserW is picky about the environment block: entries
+    // must be sorted (case-insensitive) and well-formed, otherwise it
+    // fails with ERROR_INVALID_PARAMETER. Collect, filter junk entries
+    // (empty name / leading '=' pseudo-variables), sort, then serialize.
     let overridden: Vec<String> = overrides.iter().map(|(k, _)| k.to_uppercase()).collect();
+    let mut lines: Vec<String> = Vec::new();
     for (key, value) in std::env::vars_os() {
         let key = key.to_string_lossy().into_owned();
+        if key.is_empty() || key.starts_with('=') {
+            continue;
+        }
         if overridden.iter().any(|o| o == &key.to_uppercase()) {
             continue;
         }
-        let line = format!("{key}={}", value.to_string_lossy());
-        block.extend(line.encode_utf16());
-        block.push(0);
+        lines.push(format!("{key}={}", value.to_string_lossy()));
     }
     for (key, value) in overrides {
-        let line = format!("{key}={value}");
+        lines.push(format!("{key}={value}"));
+    }
+    lines.sort_by(|a, b| a.to_uppercase().cmp(&b.to_uppercase()));
+    let mut block: Vec<u16> = Vec::new();
+    for line in &lines {
         block.extend(line.encode_utf16());
         block.push(0);
     }

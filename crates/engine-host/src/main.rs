@@ -1136,8 +1136,10 @@ impl Supervisor {
                 let mut buffer = [0u8; 4096];
                 let mut leftover = String::new();
                 let mut authed = false;
+                let mut logged_pong = false;
                 loop {
                     let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
+                        tracing::warn!(experience = %line_name, "runtime pipe reader ended (read failed/EOF)");
                         break;
                     };
                     leftover.push_str(&String::from_utf8_lossy(&buffer[..read]));
@@ -1146,6 +1148,7 @@ impl Supervisor {
                         let trimmed = line.trim();
                         if let Some(rest) = trimmed.strip_prefix("HELLO") {
                             authed = rest.split_whitespace().last() == Some(expected_token.as_str());
+                            tracing::info!(experience = %line_name, authed, "runtime HELLO received");
                         } else if let Some(rest) = trimmed.strip_prefix("STATS") {
                             // frame_ms fps js_last_ms js_max_ms
                             let nums: Vec<f64> = rest
@@ -1162,6 +1165,10 @@ impl Supervisor {
                                 ));
                             }
                         } else if authed && trimmed.contains("PONG") {
+                            if !logged_pong {
+                                tracing::info!(experience = %line_name, "runtime heartbeat received");
+                                logged_pong = true;
+                            }
                             let _ = tx.send(ChildEvent::Pong(line_name.clone()));
                         }
                     }
@@ -2825,8 +2832,15 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
     let name = experience_name(&path);
     let handle = connect_pipe_client(&pipe_name)
         .map(|usize_handle| HANDLE(usize_handle as *mut core::ffi::c_void));
+    match &handle {
+        Some(_) => tracing::info!(experience = %name, "runtime pipe connected"),
+        None => {
+            tracing::warn!(experience = %name, pipe = %pipe_name, "runtime pipe CONNECT FAILED")
+        }
+    }
     if let Some(handle) = handle {
-        let _ = pipe_write(handle, format!("HELLO {name} {ipc_token}\n").as_bytes());
+        let hello_ok = pipe_write(handle, format!("HELLO {name} {ipc_token}\n").as_bytes());
+        tracing::info!(experience = %name, hello_ok, "runtime HELLO sent");
         // HANDLE (*mut c_void) is not Send, so both threads capture the raw
         // handle as usize and rebuild HANDLE inside (same pattern as the
         // supervisor's pipe reader).
@@ -2847,21 +2861,28 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
             }
         });
         let heartbeat_handle_usize = handle_usize;
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(3));
-            let heartbeat_handle = HANDLE(heartbeat_handle_usize as *mut core::ffi::c_void);
-            // Profiling: frame + JS dispatch timings ride along with
-            // the heartbeat (supervisor parses STATS lines before PONG).
-            let (js_last, js_max, _) = engine_script::js_stats();
-            let frame = engine_win::frame_stats();
-            let stats = format!(
-                "STATS {:.3} {:.2} {:.3} {:.3}\n",
-                frame.frame_ms, frame.fps, js_last, js_max
-            );
-            if !pipe_write(heartbeat_handle, stats.as_bytes())
-                || !pipe_write(heartbeat_handle, b"PONG\n")
-            {
-                std::process::exit(0);
+        std::thread::spawn(move || {
+            let mut first = true;
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let heartbeat_handle = HANDLE(heartbeat_handle_usize as *mut core::ffi::c_void);
+                // Profiling: frame + JS dispatch timings ride along with
+                // the heartbeat (supervisor parses STATS lines before PONG).
+                let (js_last, js_max, _) = engine_script::js_stats();
+                let frame = engine_win::frame_stats();
+                let stats = format!(
+                    "STATS {:.3} {:.2} {:.3} {:.3}\n",
+                    frame.frame_ms, frame.fps, js_last, js_max
+                );
+                let stats_ok = pipe_write(heartbeat_handle, stats.as_bytes());
+                let pong_ok = pipe_write(heartbeat_handle, b"PONG\n");
+                if first {
+                    tracing::info!(stats_ok, pong_ok, "runtime first heartbeat writes");
+                    first = false;
+                }
+                if !stats_ok || !pong_ok {
+                    std::process::exit(0);
+                }
             }
         });
     }
