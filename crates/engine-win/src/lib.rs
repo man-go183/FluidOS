@@ -543,7 +543,7 @@ mod platform {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM, HWND};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, RECT, WPARAM, HWND};
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE,
         D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -571,8 +571,8 @@ mod platform {
     };
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, InvalidateRect, PAINTSTRUCT,
-        SetWindowRgn, UpdateWindow,
+        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, GetClientRect, InvalidateRect,
+        PAINTSTRUCT, SetWindowRgn, UpdateWindow,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -1467,6 +1467,28 @@ mod platform {
     fn ensure_target(state: &mut NativeWindow) -> CoreResult<ID2D1RenderTarget> {
         if let Some(target) = &state.target {
             return Ok(target.clone());
+        }
+        // Sync state size to the ACTUAL client area. Creation used the
+        // requested OUTER size (frame/title bar included) and the
+        // creation-time WM_SIZE fires before state registration, so the
+        // render target was sized larger than the client area and D2D
+        // stretched it on present -- mouse coords (client pixels) then
+        // hit-tested against unstretched logical rects, shifting clicks
+        // (worst at the bottom: the permission toggles). Any later
+        // WM_SIZE (resize/maximize) resized the target to the true
+        // client size, which is why maximizing appeared to fix clicks.
+        {
+            let mut rect = RECT::default();
+            if unsafe { GetClientRect(state.hwnd, &mut rect) }.is_ok() {
+                let (cw, ch) = (rect.right.max(0) as u32, rect.bottom.max(0) as u32);
+                if cw > 0 && ch > 0 && (cw != state.width || ch != state.height) {
+                    tracing::info!(old_w = state.width, old_h = state.height, client_w = cw, client_h = ch, "client size synced from GetClientRect");
+                    state.width = cw;
+                    state.height = ch;
+                    state.options.width = cw as i32;
+                    state.options.height = ch as i32;
+                }
+            }
         }
         // DirectComposition backend when selected (env set by the host
         // from Settings for runtime children). Any failure falls back
