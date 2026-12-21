@@ -1469,6 +1469,7 @@ impl Supervisor {
         while i < self.running.len() {
             if let Some(code) = self.running[i].proc.try_wait() {
                 let name = self.running[i].name.clone();
+                tracing::info!(experience = %name, code, "runtime exited");
                 if code != 0 {
                     // Auto-capture before removal (state still attached).
                     self.capture_diagnostics("exit-nonzero", Some(&name));
@@ -2877,6 +2878,17 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
 // Runtime mode (one experience per process)
 // ---------------------------------------------------------------------------
 
+/// Terminate this process immediately with code 0, bypassing atexit /
+/// DLL-detach cleanup. Runtime threads call this on shutdown paths:
+/// plain `process::exit` was observed to stall while the main thread
+/// was also exiting after window close (heartbeat silence -> the
+/// supervisor's 30s hang-kill), whereas TerminateProcess cannot hang.
+fn exit_process_zero() -> ! {
+    use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    std::process::exit(0);
+}
+
 fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResult<()> {
     use windows::Win32::Foundation::HANDLE;
     let name = experience_name(&path);
@@ -2913,11 +2925,11 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
             let mut buffer = [0u8; 4096];
             loop {
                 let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
-                    std::process::exit(0);
+                    exit_process_zero();
                 };
                 let text = String::from_utf8_lossy(&buffer[..read]);
                 if text.contains("STOP") {
-                    std::process::exit(0);
+                    exit_process_zero();
                 }
             }
                 });
@@ -2934,7 +2946,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 // WM_QUIT never reached the message loop (observed
                 // lingering windowless processes after window close).
                 if engine_win::quit_requested() {
-                    std::process::exit(0);
+                    exit_process_zero();
                 }
                 let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);
                 // Profiling: frame + JS dispatch timings ride along with
@@ -2952,7 +2964,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     first = false;
                 }
                 if !stats_ok || !pong_ok {
-                    std::process::exit(0);
+                    exit_process_zero();
                 }
             }
         });

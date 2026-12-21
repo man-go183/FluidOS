@@ -115,7 +115,18 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
     for (key, value) in overrides {
         lines.push(format!("{key}={value}"));
     }
-    lines.sort_by(|a, b| a.to_uppercase().cmp(&b.to_uppercase()));
+    lines.sort_by(|a, b| {
+        // Sort by variable NAME (the part before '='), case-insensitive.
+        // Sorting whole "NAME=value" lines misorders prefix keys such
+        // as CommonProgramFiles(x86) vs CommonProgramFiles ('(' < '='),
+        // which CreateProcess rejects with ERROR_INVALID_PARAMETER.
+        let a_name = a.split('=').next().unwrap_or("");
+        let b_name = b.split('=').next().unwrap_or("");
+        a_name
+            .to_uppercase()
+            .cmp(&b_name.to_uppercase())
+            .then_with(|| a.to_uppercase().cmp(&b.to_uppercase()))
+    });
     let mut block: Vec<u16> = Vec::new();
     for line in &lines {
         block.extend(line.encode_utf16());
@@ -361,6 +372,18 @@ pub fn spawn_restricted(
         let mut command_line: Vec<u16> =
             full_command.encode_utf16().chain(std::iter::once(0)).collect();
         let environment = build_environment_block(env_overrides);
+        let (env_first, env_last) = {
+            let text = String::from_utf16_lossy(&environment);
+            let names: Vec<String> = text
+                .split('\0')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.split('=').next().map(|n| n.to_string()))
+                .collect();
+            (
+                names.first().cloned().unwrap_or_default(),
+                names.last().cloned().unwrap_or_default(),
+            )
+        };
         let cwd_wide: Vec<u16> = cwd
             .to_string_lossy()
             .encode_utf16()
@@ -412,10 +435,12 @@ pub fn spawn_restricted(
             // explicit-desktop trial still fails, these parameters
             // pinpoint the next suspect without another blind guess.
             format!(
-                "CreateProcessAsUserW failed: {e} [desktop=Default, cwd={}, cwd_exists={}, env_units={}, cmd_units={}, flags=CREATE_SUSPENDED|CREATE_NO_WINDOW, inherit_handles=true]",
+                "CreateProcessAsUserW failed: {e} [desktop=Default, cwd={}, cwd_exists={}, env_units={}, env_first={}, env_last={}, cmd_units={}, flags=CREATE_SUSPENDED|CREATE_NO_WINDOW, inherit_handles=true]",
                 cwd.display(),
                 cwd.exists(),
                 environment.len(),
+                env_first,
+                env_last,
                 command_line.len()
             )
         })?;
