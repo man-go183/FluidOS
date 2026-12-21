@@ -359,6 +359,36 @@ fn close_handle_usize(handle: usize) {
     }
 }
 
+/// Duplicate a raw handle (same access) for use by another thread.
+/// Named-pipe reader/writer threads need separate handle objects:
+/// concurrent synchronous operations on one handle serialize.
+fn duplicate_handle_usize(handle: usize) -> Option<usize> {
+    use windows::Win32::Foundation::{DuplicateHandle, BOOL, DUPLICATE_SAME_ACCESS, HANDLE};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    if handle == 0 {
+        return None;
+    }
+    unsafe {
+        let mut dup = HANDLE::default();
+        let process = GetCurrentProcess();
+        DuplicateHandle(
+            process,
+            HANDLE(handle as *mut core::ffi::c_void),
+            process,
+            &mut dup,
+            0,
+            BOOL(0),
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+        if dup.is_invalid() {
+            None
+        } else {
+            Some(dup.0 as usize)
+        }
+    }
+}
+
 /// Stream lines from a raw pipe HANDLE (sandboxed child output) into
 /// the supervisor log channel. The reader thread owns the handle.
 fn spawn_line_reader(handle: usize, name: &str, tx: Sender<ChildEvent>) {
@@ -1121,7 +1151,11 @@ impl Supervisor {
         }
         let proc_handle = proc_handle.expect("spawn produced a process handle");
         self.record_recent(&name);
-        // Pipe reader: heartbeat PONGs from the runtime.
+        // Pipe reader: heartbeat PONGs from the runtime. The reader
+        // thread owns the server handle for blocking reads; STOP writes
+        // use a duplicated handle (concurrent sync read+write on one
+        // pipe handle serializes and deadlocks).
+        let write_handle = duplicate_handle_usize(server_handle).unwrap_or(server_handle);
         if server_handle != 0 {
             let tx = self.tx.clone();
             let line_name = name.clone();
@@ -1130,23 +1164,18 @@ impl Supervisor {
                 use windows::Win32::Foundation::HANDLE;
                 use windows::Win32::System::Pipes::ConnectNamedPipe;
                 let handle = HANDLE(server_handle as *mut core::ffi::c_void);
-                tracing::info!(experience = %line_name, "pipe reader thread started");
-                let connect_result = unsafe { ConnectNamedPipe(handle, None) };
-                tracing::info!(experience = %line_name, connect_ok = connect_result.is_ok(), "pipe ConnectNamedPipe returned");
+                unsafe {
+                    let _ = ConnectNamedPipe(handle, None);
+                }
                 let mut buffer = [0u8; 4096];
                 let mut leftover = String::new();
                 let mut authed = false;
                 let mut logged_pong = false;
-                let mut logged_read = false;
                 loop {
                     let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
                         tracing::warn!(experience = %line_name, "runtime pipe reader ended (read failed/EOF)");
                         break;
                     };
-                    if !logged_read {
-                        tracing::info!(experience = %line_name, read, "pipe first read");
-                        logged_read = true;
-                    }
                     leftover.push_str(&String::from_utf8_lossy(&buffer[..read]));
                     while let Some(pos) = leftover.find('\n') {
                         let line: String = leftover.drain(..=pos).collect();
@@ -1178,13 +1207,15 @@ impl Supervisor {
                         }
                     }
                 }
+                // Reader thread owned this handle; close it (writer uses a dup).
+                let _ = windows::Win32::Foundation::CloseHandle(handle);
             });
         }
         self.running.push(Running {
             name: name.clone(),
             path,
             proc: proc_handle,
-            pipe_handle: server_handle,
+            pipe_handle: write_handle,
             last_pong: Instant::now(),
             warned_stale: false,
             sandboxed,
@@ -2850,10 +2881,16 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         // handle as usize and rebuild HANDLE inside (same pattern as the
         // supervisor's pipe reader).
         let handle_usize = handle.0 as usize;
+        // Reader and heartbeat threads must NOT share one handle for
+        // concurrent synchronous ReadFile/WriteFile: on a pipe handle
+        // the write serializes behind the pending read and blocks
+        // forever (proven by retest logs). Duplicate per thread.
+        let reader_usize = duplicate_handle_usize(handle_usize).unwrap_or(handle_usize);
+        let heartbeat_usize = duplicate_handle_usize(handle_usize).unwrap_or(handle_usize);
         // Reader: supervisor commands. EOF/errors mean the supervisor is
         // gone — exit rather than orphan.
         std::thread::spawn(move || {
-            let handle = HANDLE(handle_usize as *mut core::ffi::c_void);
+            let handle = HANDLE(reader_usize as *mut core::ffi::c_void);
             let mut buffer = [0u8; 4096];
             loop {
                 let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
@@ -2865,13 +2902,11 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 }
             }
         });
-        let heartbeat_handle_usize = handle_usize;
         std::thread::spawn(move || {
-            tracing::info!("heartbeat thread started");
             let mut first = true;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
-                let heartbeat_handle = HANDLE(heartbeat_handle_usize as *mut core::ffi::c_void);
+                let heartbeat_handle = HANDLE(heartbeat_usize as *mut core::ffi::c_void);
                 // Profiling: frame + JS dispatch timings ride along with
                 // the heartbeat (supervisor parses STATS lines before PONG).
                 let (js_last, js_max, _) = engine_script::js_stats();
@@ -2880,16 +2915,10 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     "STATS {:.3} {:.2} {:.3} {:.3}\n",
                     frame.frame_ms, frame.fps, js_last, js_max
                 );
-                if first {
-                    tracing::info!("heartbeat about to write STATS+PONG");
-                }
                 let stats_ok = pipe_write(heartbeat_handle, stats.as_bytes());
-                if first {
-                    tracing::info!(stats_ok, "heartbeat STATS write returned");
-                }
                 let pong_ok = pipe_write(heartbeat_handle, b"PONG\n");
                 if first {
-                    tracing::info!(pong_ok, "heartbeat PONG write returned");
+                    tracing::info!(stats_ok, pong_ok, "runtime first heartbeat writes");
                     first = false;
                 }
                 if !stats_ok || !pong_ok {
@@ -2897,6 +2926,9 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 }
             }
         });
+        if reader_usize != handle_usize || heartbeat_usize != handle_usize {
+            close_handle_usize(handle_usize);
+        }
     }
 
     match engine_script::run_dropped(&path) {
