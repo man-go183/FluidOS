@@ -1940,10 +1940,30 @@ fn run_powershell(script: &str) -> Result<String, String> {
 /// to PowerShell, which the sandbox job (1 process) rejects with
 /// ERROR_NOT_ENOUGH_QUOTA; COM stays inside the child process.
 fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> {
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CLSCTX_ALL, COINIT_MULTITHREADED,
+        RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
     use windows::Win32::System::Wmi::{IWbemContext, IWbemLocator, WbemLocator};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        // WMI/DCOM needs a process-wide security blanket (connect-level
+        // auth, impersonation) or queries can come back silently empty.
+        // Once per process; later calls would return RPC_E_TOO_LATE.
+        static WMI_SECURITY: std::sync::Once = std::sync::Once::new();
+        WMI_SECURITY.call_once(|| {
+            let _ = CoInitializeSecurity(
+                windows::Win32::Security::PSECURITY_DESCRIPTOR(core::ptr::null_mut()),
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_CONNECT,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                windows::Win32::System::Com::EOLE_AUTHENTICATION_CAPABILITIES(0),
+                None,
+            );
+        });
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)
             .map_err(|e| format!("CoCreateInstance(WbemLocator): {e}"))?;
         locator
@@ -1981,7 +2001,10 @@ fn wmi_first_instance(
             .map_err(|e| format!("WMI ExecQuery({query}): {e}"))?;
         let mut objects: [Option<windows::Win32::System::Wmi::IWbemClassObject>; 1] = [None];
         let mut returned: u32 = 0;
-        let _ = enumerator.Next(-1, &mut objects, &mut returned);
+        let hr = enumerator.Next(-1, &mut objects, &mut returned);
+        if returned == 0 {
+            tracing::warn!(hr = hr.0, query, "wmi: ExecQuery Next returned no instance");
+        }
         objects
             .into_iter()
             .next()
@@ -2015,7 +2038,19 @@ fn wmi_instance_string(
 
 fn brightness_get_wmi() -> Result<u32, String> {
     let services = wmi_services()?;
-    let instance = wmi_first_instance(&services, "SELECT CurrentBrightness FROM WmiMonitorBrightness")?;
+    let instance = match wmi_first_instance(&services, "SELECT CurrentBrightness FROM WmiMonitorBrightness") {
+        Ok(i) => i,
+        Err(first_err) => {
+            // Some drivers only enumerate with SELECT *; retry before
+            // giving up (the warn line above records the first attempt).
+            match wmi_first_instance(&services, "SELECT * FROM WmiMonitorBrightness") {
+                Ok(i) => i,
+                Err(second_err) => {
+                    return Err(format!("{first_err}; retry: {second_err}"));
+                }
+            }
+        }
+    };
     let wide_name = wide("CurrentBrightness");
     let mut variant: windows_core::VARIANT = unsafe { std::mem::zeroed() };
     unsafe {
@@ -2189,7 +2224,7 @@ fn focus_window_title(title: &str) -> bool {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
     };
     let entries = list_window_entries();
     let Some((ptr, _)) = entries.iter().find(|(_, t)| t == title) else {
@@ -2198,21 +2233,29 @@ fn focus_window_title(title: &str) -> bool {
     let hwnd = HWND(*ptr as *mut core::ffi::c_void);
     unsafe {
         // Foreground-steal rules reject a bare SetForegroundWindow from a
-        // background process. The classic workaround: temporarily attach
-        // to the foreground thread's input queue, which lends this call
-        // foreground privileges for the duration of the attach.
+        // background process. The classic workaround attaches to the
+        // FOREGROUND window's thread (not the target's): while attached,
+        // the input queues merge and the call inherits foreground
+        // privileges. (Attaching to the target thread — the previous
+        // version — does nothing when the target is our own window.)
         let current = GetCurrentThreadId();
         let foreground = GetForegroundWindow();
-        let target_thread = GetWindowThreadProcessId(hwnd, None);
-        let attached = !foreground.0.is_null()
-            && target_thread != 0
-            && target_thread != current
-            && AttachThreadInput(current, target_thread, true).as_bool();
+        let fg_thread = if foreground.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(foreground, None)
+        };
+        let attached = fg_thread != 0
+            && fg_thread != current
+            && AttachThreadInput(current, fg_thread, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
         let ok = SetForegroundWindow(hwnd).as_bool();
         if attached {
-            let _ = AttachThreadInput(current, target_thread, false);
+            let _ = AttachThreadInput(current, fg_thread, false);
         }
-        ok
+        let result = ok || GetForegroundWindow() == hwnd;
+        tracing::info!(attached, result, "focusWindow attempt");
+        result
     }
 }
 
@@ -2511,11 +2554,22 @@ fn toast_show(title: &str, body: &str) -> bool {
             return false;
         }
     };
+    // Unpackaged processes have no package identity, so the WithId
+    // factory rejects them (0x80073D54). The supported desktop path is
+    // an explicit process AUMID (registered in HKCU by the supervisor)
+    // plus a notifier created from the current process identity.
+    let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows_core::w!("FluidOS"));
     let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("FluidOS")) {
         Ok(n) => n,
-        Err(e) => {
-            tracing::warn!(error = %e, "toast: CreateToastNotifierWithId failed (AUMID registered by supervisor?)");
-            return false;
+        Err(e1) => {
+            tracing::info!(error = %e1, "toast: CreateToastNotifierWithId failed, trying CreateToastNotifier");
+            match ToastNotificationManager::CreateToastNotifier() {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::warn!(error = %e, "toast: CreateToastNotifier failed");
+                    return false;
+                }
+            }
         }
     };
     match notifier.Show(&toast) {
