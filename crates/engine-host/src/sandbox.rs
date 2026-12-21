@@ -172,7 +172,13 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let sddl: Vec<u16> = "S:(ML;;NW;;;LW)"
+    // One descriptor sets BOTH: Low integrity label (SACL) and an
+    // Everyone-full DACL. The DACL matters because the restricted
+    // token's DACL checks against inherited folder ACLs were still
+    // denying writes (observed: storage.json Access Denied even in a
+    // freshly labelled folder). This folder is FluidOS's own
+    // per-experience data dir, so Everyone-full is safe here.
+    let sddl: Vec<u16> = "D:(A;;FA;;;WD)S:(ML;;NW;;;LW)"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -211,23 +217,100 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
 /// Medium label, which would deny a Low-integrity runtime write
 /// access to its own storage (observed: storage.json Access Denied).
 pub fn label_low_integrity(path: &Path) -> Result<(), String> {
+    enable_security_privilege();
     label_one_integrity(path)?;
-    fn walk(dir: &Path) {
+    fn walk(dir: &Path, ok: &mut u32, failed: &mut u32) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let entry_path = entry.path();
-            let _ = label_one_integrity(&entry_path);
+            match label_one_integrity(&entry_path) {
+                Ok(()) => *ok += 1,
+                Err(_) => *failed += 1,
+            }
             if entry_path.is_dir() {
-                walk(&entry_path);
+                walk(&entry_path, ok, failed);
             }
         }
     }
     if path.is_dir() {
-        walk(path);
+        let (mut ok, mut failed) = (0u32, 0u32);
+        walk(path, &mut ok, &mut failed);
+        tracing::info!(path = %path.display(), labelled = ok, failed, "recursive low-integrity labelling done");
     }
     Ok(())
+}
+
+/// Best-effort enable SeSecurityPrivilege in this process token.
+/// Setting integrity labels (SACLs) requires it; the privilege is
+/// present in a normal user token but disabled until enabled.
+fn enable_security_privilege() {
+    #[repr(C)]
+    struct LuidRaw {
+        low: u32,
+        high: i32,
+    }
+    #[repr(C)]
+    struct LuidAndAttributesRaw {
+        luid: LuidRaw,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenPrivilegesRaw {
+        count: u32,
+        privileges: [LuidAndAttributesRaw; 1],
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn LookupPrivilegeValueW(
+            system_name: PCWSTR,
+            name: PCWSTR,
+            luid: *mut LuidRaw,
+        ) -> BOOL;
+        fn AdjustTokenPrivileges(
+            token: HANDLE,
+            disable_all: BOOL,
+            new_state: *mut TokenPrivilegesRaw,
+            buffer_length: u32,
+            previous_state: *mut c_void,
+            return_length: *mut u32,
+        ) -> BOOL;
+    }
+    use windows::Win32::Security::TOKEN_ACCESS_MASK;
+    let name_wide: Vec<u16> = "SeSecurityPrivilege"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut token = HANDLE(std::ptr::null_mut());
+        // TOKEN_ADJUST_PRIVILEGES (0x0020) | TOKEN_QUERY (0x0008)
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS_MASK(0x28), &mut token).is_err()
+        {
+            return;
+        }
+        let mut luid = LuidRaw { low: 0, high: 0 };
+        if LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name_wide.as_ptr()), &mut luid)
+            .as_bool()
+        {
+            let mut state = TokenPrivilegesRaw {
+                count: 1,
+                privileges: [LuidAndAttributesRaw {
+                    luid,
+                    attributes: 2, // SE_PRIVILEGE_ENABLED
+                }],
+            };
+            let _ = AdjustTokenPrivileges(
+                token,
+                BOOL(0),
+                &mut state,
+                std::mem::size_of::<TokenPrivilegesRaw>() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        close_handle(token);
+    }
 }
 
 /// Create the supervisor end of a named pipe with a DACL granting
