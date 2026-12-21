@@ -2929,6 +2929,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 };
                 let text = String::from_utf8_lossy(&buffer[..read]);
                 if text.contains("STOP") {
+                    tracing::warn!("STOP received on command pipe, terminating process");
                     exit_process_zero();
                 }
             }
@@ -2946,6 +2947,9 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 // WM_QUIT never reached the message loop (observed
                 // lingering windowless processes after window close).
                 if engine_win::quit_requested() {
+                    // Logged so the next retest shows whether this
+                    // thread fired (and when) vs never reached here.
+                    tracing::warn!("quit backstop firing: last visible window closed, terminating process");
                     exit_process_zero();
                 }
                 let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);
@@ -2992,6 +2996,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         ..WindowOptions::default()
     };
     engine_win::run_app(&hidden, Vec::new())?;
+    tracing::info!(experience = %name, "runtime message loop exited");
     Ok(())
 }
 

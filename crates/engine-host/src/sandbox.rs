@@ -307,21 +307,31 @@ pub fn spawn_restricted(
                 &mut sid_size,
             )
             .map_err(|e| format!("CreateWellKnownSid(Low) failed: {e}"))?;
-            // TokenIntegrityLevel needs room for the label struct PLUS the
-            // SID itself; passing only size_of::<TOKEN_MANDATORY_LABEL>()
-            // fails with ERROR_INVALID_PARAMETER.
-            let total = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() + sid_size as usize;
+            // TokenIntegrityLevel needs ONE contiguous buffer: the label
+            // struct followed by the SID bytes, with the struct's Sid
+            // pointer aimed at that in-buffer SID. (Previously the SID
+            // only lived in a separate allocation and the bytes after
+            // the struct in this buffer were zeros — a malformed label
+            // that SetTokenInformation accepts but process creation
+            // under the token then rejects with 0x80070057.)
+            let offset = std::mem::size_of::<TOKEN_MANDATORY_LABEL>();
+            let total = offset + sid_size as usize;
             let mut label_buffer = vec![0u8; total];
+            std::ptr::copy_nonoverlapping(
+                sid_buffer.as_ptr(),
+                label_buffer.as_mut_ptr().add(offset),
+                sid_size as usize,
+            );
             let label = TOKEN_MANDATORY_LABEL {
                 Label: SID_AND_ATTRIBUTES {
-                    Sid: PSID(sid_buffer.as_mut_ptr() as *mut c_void),
+                    Sid: PSID(label_buffer.as_mut_ptr().add(offset) as *mut c_void),
                     Attributes: 0x20, // SE_GROUP_INTEGRITY
                 },
             };
             std::ptr::copy_nonoverlapping(
                 &label as *const TOKEN_MANDATORY_LABEL as *const u8,
                 label_buffer.as_mut_ptr(),
-                std::mem::size_of::<TOKEN_MANDATORY_LABEL>(),
+                offset,
             );
             SetTokenInformation(
                 restricted_token,
