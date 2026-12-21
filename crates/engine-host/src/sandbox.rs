@@ -156,6 +156,16 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             out: *mut *mut c_void,
             ret_len: *mut u32,
         ) -> BOOL;
+        fn GetSecurityDescriptorDacl(
+            descriptor: *const c_void,
+            present: *mut BOOL,
+            dacl: *mut *const c_void,
+        ) -> BOOL;
+        fn GetSecurityDescriptorSacl(
+            descriptor: *const c_void,
+            present: *mut BOOL,
+            sacl: *mut *const c_void,
+        ) -> BOOL;
         fn SetNamedSecurityInfoW(
             object_name: PCWSTR,
             object_type: u32,
@@ -183,7 +193,11 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
     // INFORMATION (0x10), which sets ONLY the SACL — the DACL in the
     // descriptor was silently ignored, so the label landed but the
     // write grant never did. Must pass DACL|LABEL (0x14).
-    let sddl: Vec<u16> = "D:(A;OICI;FA;;;WD)S:(ML;;NW;;;LW)"
+    // Folders get OICI on the label ACE so children inherit the Low
+    // label (prior art: sbxshell labelSDDL uses OICI for dirs).
+    let label_inherit = if path.is_dir() { "OICI" } else { "" };
+    let sddl_string = format!("D:(A;OICI;FA;;;WD)S:(ML;{label_inherit};NW;;;LW)");
+    let sddl: Vec<u16> = sddl_string
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -203,6 +217,28 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         // extraction, DACL-only readback) were reverted; they return
         // one at a time, each behind its own step log, on this base.
         tracing::info!(step = "convert-ok", path = %path.display(), "label step");
+        // Extract the ACLs themselves: SetNamedSecurityInfoW takes
+        // PACL pointers, not descriptor pointers. Passing the whole
+        // descriptor (previous builds) meant neither grant landed —
+        // sbxshell's applyObjectEdit extracts sd.DACL()/sd.SACL()
+        // the same way and verifies by readback.
+        let mut dacl_present = BOOL(0);
+        let mut dacl_ptr: *const c_void = std::ptr::null();
+        let mut sacl_present = BOOL(0);
+        let mut sacl_ptr: *const c_void = std::ptr::null();
+        let dacl_extracted =
+            GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl_ptr);
+        let sacl_extracted =
+            GetSecurityDescriptorSacl(descriptor, &mut sacl_present, &mut sacl_ptr);
+        tracing::info!(step = "acl-extract-done", dacl_ok = dacl_extracted.as_bool(), sacl_ok = sacl_extracted.as_bool(), "label step");
+        if dacl_extracted.as_bool() == false
+            || sacl_extracted.as_bool() == false
+            || dacl_ptr.is_null()
+            || sacl_ptr.is_null()
+        {
+            let _ = LocalFree(descriptor);
+            return Err("GetSecurityDescriptorDacl/Sacl extraction failed".to_string());
+        }
         // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) and
         // LABEL_SECURITY_INFORMATION (0x10) are applied in SEPARATE
         // calls so each result is observable: the combined 0x14 call
@@ -214,7 +250,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             0x04,
             std::ptr::null(),
             std::ptr::null(),
-            descriptor,
+            dacl_ptr,
             std::ptr::null(),
         );
         let label_result = SetNamedSecurityInfoW(
@@ -224,7 +260,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
-            descriptor,
+            sacl_ptr,
         );
         let _ = LocalFree(descriptor);
         tracing::info!(step = "set-calls-done", dacl = dacl_result, label = label_result, "label step");
