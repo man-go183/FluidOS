@@ -1948,12 +1948,12 @@ fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> 
             .map_err(|e| format!("CoCreateInstance(WbemLocator): {e}"))?;
         locator
             .ConnectServer(
-                windows_core::BSTR::from("root\\WMI"),
-                windows_core::BSTR::new(),
-                windows_core::BSTR::new(),
-                windows_core::BSTR::new(),
+                &windows_core::BSTR::from("root\\WMI"),
+                &windows_core::BSTR::new(),
+                &windows_core::BSTR::new(),
+                &windows_core::BSTR::new(),
                 0,
-                windows_core::BSTR::new(),
+                &windows_core::BSTR::new(),
                 Option::<&IWbemContext>::None,
             )
             .map_err(|e| format!("WMI ConnectServer(root\\WMI): {e}"))
@@ -1973,8 +1973,8 @@ fn wmi_first_instance(
         );
         let enumerator = services
             .ExecQuery(
-                windows_core::BSTR::from("WQL"),
-                windows_core::BSTR::from(query),
+                &windows_core::BSTR::from("WQL"),
+                &windows_core::BSTR::from(query),
                 flags,
                 Option::<&IWbemContext>::None,
             )
@@ -2050,7 +2050,7 @@ fn brightness_set_wmi(level: u32) -> Result<(), String> {
     unsafe {
         services
             .GetObject(
-                windows_core::BSTR::from("WmiMonitorBrightnessMethods"),
+                &windows_core::BSTR::from("WmiMonitorBrightnessMethods"),
                 WBEM_GENERIC_FLAG_TYPE(0),
                 Option::<&IWbemContext>::None,
                 Some(&mut class_obj),
@@ -2099,8 +2099,8 @@ fn brightness_set_wmi(level: u32) -> Result<(), String> {
     unsafe {
         services
             .ExecMethod(
-                windows_core::BSTR::from(&path),
-                windows_core::BSTR::from("WmiSetBrightness"),
+                &windows_core::BSTR::from(&path),
+                &windows_core::BSTR::from("WmiSetBrightness"),
                 WBEM_GENERIC_FLAG_TYPE(0),
                 Option::<&IWbemContext>::None,
                 &params,
@@ -2191,7 +2191,8 @@ fn focus_window_title(title: &str) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
     };
-    let Some((ptr, _)) = list_window_entries().iter().find(|(_, t)| t == title) else {
+    let entries = list_window_entries();
+    let Some((ptr, _)) = entries.iter().find(|(_, t)| t == title) else {
         return false;
     };
     let hwnd = HWND(*ptr as *mut core::ffi::c_void);
