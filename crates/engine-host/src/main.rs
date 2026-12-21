@@ -2930,6 +2930,12 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
             let mut first = true;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
+                // Backstop: last visible window closed -> exit even if
+                // WM_QUIT never reached the message loop (observed
+                // lingering windowless processes after window close).
+                if engine_win::quit_requested() {
+                    std::process::exit(0);
+                }
                 let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);
                 // Profiling: frame + JS dispatch timings ride along with
                 // the heartbeat (supervisor parses STATS lines before PONG).

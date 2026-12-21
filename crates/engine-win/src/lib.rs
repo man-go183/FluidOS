@@ -310,6 +310,21 @@ pub fn frame_stats() -> FrameStats {
     }
 }
 
+/// Set once the last visible window is destroyed (quit requested).
+/// The message loop exits via WM_QUIT; runtime heartbeat threads
+/// also poll this as a backstop so a lost WM_QUIT cannot leave a
+/// windowless process lingering.
+pub fn quit_requested() -> bool {
+    #[cfg(windows)]
+    {
+        platform::quit_requested()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// One retained element of a window, derived from its draw commands.
 /// This is the element model the UIA provider exposes: the window
 /// root plus one element per content-bearing command (text/image).
@@ -629,6 +644,16 @@ mod platform {
     static FRAME_MS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static FRAME_FPS_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static FRAME_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    // Set when the last visible window is destroyed. The message loop
+    // also exits via WM_QUIT, but runtime heartbeat threads poll this
+    // as a backstop: if the quit message never lands, a windowless
+    // process would otherwise linger until stopped/killed.
+    static QUIT_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    pub fn quit_requested() -> bool {
+        QUIT_REQUESTED.load(Ordering::SeqCst)
+    }
 
     fn record_frame(elapsed: std::time::Duration) {
         let ms = elapsed.as_secs_f64() * 1000.0;
@@ -1380,6 +1405,7 @@ mod platform {
                 // process, while a windowless background script (no destroy
                 // event at all) still stays alive on its timers.
                 if remaining_visible == 0 {
+                    QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
                     PostQuitMessage(0);
                 }
                 LRESULT(0)
