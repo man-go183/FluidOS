@@ -220,7 +220,7 @@ const TRAY_MENU_EXIT: u32 = 1002;
 /// return the chosen command id (0 = dismissed/Esc). Standard Win32
 /// sequence: foreground the owner window first so the menu dismisses
 /// correctly, then post WM_NULL afterwards to release the foreground.
-fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND) -> u32 {
+fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, launcher_visible: bool) -> u32 {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
@@ -250,11 +250,18 @@ fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND) -> u32 {
         );
         let mut point = POINT::default();
         let _ = GetCursorPos(&mut point);
-        let _ = SetForegroundWindow(hwnd);
+        let foregrounded = SetForegroundWindow(hwnd);
+        // DIAGNOSTIC (temporary): tray right-click reportedly hangs.
+        // These fields separate the suspects: foreground failure on a
+        // hidden owner, hang inside TrackPopupMenuEx (no return log),
+        // or a hang after the menu returns (choice logged, action not).
+        tracing::info!(visible = launcher_visible, foreground_ok = foregrounded.as_bool(), x = point.x, y = point.y, "tray menu: showing");
         // The windows 0.58 wrapper takes raw u32 flags and returns BOOL;
         // with TPM_RETURNCMD the chosen command id comes back in .0.
         let flags = TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0;
         let choice = TrackPopupMenuEx(menu, flags, point.x, point.y, hwnd, None).0 as u32;
+        let last_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        tracing::info!(choice, last_error, "tray menu: returned");
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         choice
@@ -1728,13 +1735,16 @@ impl Supervisor {
                                 windows::Win32::Foundation::HWND(ptr as *mut core::ffi::c_void)
                             });
                             if let Some(hwnd) = hwnd {
-                                match show_tray_menu(hwnd) {
+                                tracing::info!(visible = self.launcher_visible, "tray menu: right-click received");
+                                match show_tray_menu(hwnd, self.launcher_visible) {
                                     TRAY_MENU_OPEN => {
+                                        tracing::info!("tray menu: Open selected");
                                         if !self.launcher_visible {
                                             self.toggle_launcher_visible();
                                         }
                                     }
                                     TRAY_MENU_EXIT => {
+                                        tracing::info!("tray menu: Exit selected");
                                         if self.tray_added {
                                             remove_tray_icon(hwnd);
                                             self.tray_added = false;
