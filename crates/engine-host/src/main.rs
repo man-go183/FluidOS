@@ -1236,7 +1236,27 @@ impl Supervisor {
     fn stop(&mut self, name: &str) {
         if let Some(index) = self.running_by_name(name) {
             let mut running = self.running.remove(index);
-            running.proc.kill();
+            // Ask politely first: STOP on the down-pipe makes the child
+            // exit(0) itself. Hard-kill only if it ignores us (~1.5s).
+            let mut exited = running.pipe_handle == 0;
+            if !exited {
+                let _ = pipe_write(
+                    windows::Win32::Foundation::HANDLE(
+                        running.pipe_handle as *mut core::ffi::c_void,
+                    ),
+                    b"STOP\n",
+                );
+                for _ in 0..30 {
+                    if running.proc.try_wait().is_some() {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            if !exited {
+                running.proc.kill();
+            }
             running.proc.close();
             close_handle_usize(running.pipe_handle);
             self.status = format!("{name} stopped");
