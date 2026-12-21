@@ -359,36 +359,6 @@ fn close_handle_usize(handle: usize) {
     }
 }
 
-/// Duplicate a raw handle (same access) for use by another thread.
-/// Named-pipe reader/writer threads need separate handle objects:
-/// concurrent synchronous operations on one handle serialize.
-fn duplicate_handle_usize(handle: usize) -> Option<usize> {
-    use windows::Win32::Foundation::{DuplicateHandle, BOOL, DUPLICATE_SAME_ACCESS, HANDLE};
-    use windows::Win32::System::Threading::GetCurrentProcess;
-    if handle == 0 {
-        return None;
-    }
-    unsafe {
-        let mut dup = HANDLE::default();
-        let process = GetCurrentProcess();
-        DuplicateHandle(
-            process,
-            HANDLE(handle as *mut core::ffi::c_void),
-            process,
-            &mut dup,
-            0,
-            BOOL(0),
-            DUPLICATE_SAME_ACCESS,
-        )
-        .ok()?;
-        if dup.is_invalid() {
-            None
-        } else {
-            Some(dup.0 as usize)
-        }
-    }
-}
-
 /// Stream lines from a raw pipe HANDLE (sandboxed child output) into
 /// the supervisor log channel. The reader thread owns the handle.
 fn spawn_line_reader(handle: usize, name: &str, tx: Sender<ChildEvent>) {
@@ -1024,19 +994,45 @@ impl Supervisor {
         }
         self.counter += 1;
         let pipe_name = format!("FluidOS-{}-{}", std::process::id(), self.counter);
+        // Two pipes, one per direction: concurrent synchronous ops on a
+        // single pipe endpoint serialize (a write blocks behind a
+        // pending read), so heartbeat (up) and STOP commands (down)
+        // never share an endpoint in either process.
+        let down_pipe_name = format!("{pipe_name}-down");
         let token = make_ipc_token(self.counter);
         let want_sandbox = self.settings.wants_restricted_sandbox()
             && !matches!(std::env::var("FLUIDOS_SANDBOX").as_deref(), Ok("job"));
-        let server_handle_opt = if want_sandbox {
-            sandbox::create_pipe_server_sandboxed(&pipe_name)
-        } else {
-            create_pipe_server(&pipe_name)
+        let make_server = |n: &str| -> Option<usize> {
+            if want_sandbox {
+                sandbox::create_pipe_server_sandboxed(n)
+            } else {
+                create_pipe_server(n)
+            }
         };
-        let Some(server_handle) = server_handle_opt else {
+        let Some(server_handle) = make_server(&pipe_name) else {
             self.status = format!("could not start {name}: pipe creation failed");
             self.dirty = true;
             return;
         };
+        let Some(down_handle) = make_server(&down_pipe_name) else {
+            close_handle_usize(server_handle);
+            self.status = format!("could not start {name}: pipe creation failed");
+            self.dirty = true;
+            return;
+        };
+        // Accept the child's down-pipe connection whenever it arrives
+        // (blocks in this helper thread until the child connects).
+        {
+            let down = down_handle;
+            std::thread::spawn(move || {
+                use windows::Win32::Foundation::HANDLE;
+                use windows::Win32::System::Pipes::ConnectNamedPipe;
+                let handle = HANDLE(down as *mut core::ffi::c_void);
+                unsafe {
+                    let _ = ConnectNamedPipe(handle, None);
+                }
+            });
+        }
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fluidos.exe"));
         let runtime_args: Vec<String> = vec![
             "--runtime".to_string(),
@@ -1113,6 +1109,7 @@ impl Supervisor {
                     self.status = format!("could not start {name}: {e}");
                     self.dirty = true;
                     close_handle_usize(server_handle);
+                    close_handle_usize(down_handle);
                     return;
                 }
             };
@@ -1151,11 +1148,8 @@ impl Supervisor {
         }
         let proc_handle = proc_handle.expect("spawn produced a process handle");
         self.record_recent(&name);
-        // Pipe reader: heartbeat PONGs from the runtime. The reader
-        // thread owns the server handle for blocking reads; STOP writes
-        // use a duplicated handle (concurrent sync read+write on one
-        // pipe handle serializes and deadlocks).
-        let write_handle = duplicate_handle_usize(server_handle).unwrap_or(server_handle);
+        // Pipe reader: heartbeat PONGs from the runtime (up-pipe,
+        // read-only in this process; STOP goes through the down-pipe).
         if server_handle != 0 {
             let tx = self.tx.clone();
             let line_name = name.clone();
@@ -1207,7 +1201,7 @@ impl Supervisor {
                         }
                     }
                 }
-                // Reader thread owned this handle; close it (writer uses a dup).
+                // Reader thread owned this handle; close it.
                 close_handle_usize(handle.0 as usize);
             });
         }
@@ -1215,7 +1209,7 @@ impl Supervisor {
             name: name.clone(),
             path,
             proc: proc_handle,
-            pipe_handle: write_handle,
+            pipe_handle: down_handle,
             last_pong: Instant::now(),
             warned_stale: false,
             sandboxed,
@@ -2866,31 +2860,36 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
 fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResult<()> {
     use windows::Win32::Foundation::HANDLE;
     let name = experience_name(&path);
-    let handle = connect_pipe_client(&pipe_name)
+    // Two pipes, one per direction (never concurrent sync read+write
+    // on one endpoint — that serializes and deadlocks, proven by
+    // retest logs even across DuplicateHandle):
+    //   up:   this process -> supervisor (HELLO/STATS/PONG)
+    //   down: supervisor -> this process (STOP)
+    let down_pipe_name = format!("{pipe_name}-down");
+    let up_handle = connect_pipe_client(&pipe_name)
         .map(|usize_handle| HANDLE(usize_handle as *mut core::ffi::c_void));
-    match &handle {
+    let down_handle = connect_pipe_client(&down_pipe_name)
+        .map(|usize_handle| HANDLE(usize_handle as *mut core::ffi::c_void));
+    match &up_handle {
         Some(_) => tracing::info!(experience = %name, "runtime pipe connected"),
         None => {
             tracing::warn!(experience = %name, pipe = %pipe_name, "runtime pipe CONNECT FAILED")
         }
     }
-    if let Some(handle) = handle {
+    if let Some(handle) = up_handle {
         let hello_ok = pipe_write(handle, format!("HELLO {name} {ipc_token}\n").as_bytes());
         tracing::info!(experience = %name, hello_ok, "runtime HELLO sent");
-        // HANDLE (*mut c_void) is not Send, so both threads capture the raw
-        // handle as usize and rebuild HANDLE inside (same pattern as the
-        // supervisor's pipe reader).
-        let handle_usize = handle.0 as usize;
-        // Reader and heartbeat threads must NOT share one handle for
-        // concurrent synchronous ReadFile/WriteFile: on a pipe handle
-        // the write serializes behind the pending read and blocks
-        // forever (proven by retest logs). Duplicate per thread.
-        let reader_usize = duplicate_handle_usize(handle_usize).unwrap_or(handle_usize);
-        let heartbeat_usize = duplicate_handle_usize(handle_usize).unwrap_or(handle_usize);
-        // Reader: supervisor commands. EOF/errors mean the supervisor is
-        // gone — exit rather than orphan.
-        std::thread::spawn(move || {
-            let handle = HANDLE(reader_usize as *mut core::ffi::c_void);
+        // HANDLE (*mut c_void) is not Send, so threads capture raw
+        // handles as usize and rebuild HANDLE inside (same pattern as
+        // the supervisor's pipe reader).
+        let up_usize = handle.0 as usize;
+        // Reader: supervisor commands on the down-pipe. EOF/errors mean
+        // the supervisor is gone — exit rather than orphan.
+        match down_handle {
+            Some(down) => {
+                let down_usize = down.0 as usize;
+                std::thread::spawn(move || {
+                    let handle = HANDLE(down_usize as *mut core::ffi::c_void);
             let mut buffer = [0u8; 4096];
             loop {
                 let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
@@ -2901,12 +2900,17 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     std::process::exit(0);
                 }
             }
-        });
+                });
+            }
+            None => {
+                tracing::warn!(experience = %name, pipe = %down_pipe_name, "runtime command pipe CONNECT FAILED");
+            }
+        }
         std::thread::spawn(move || {
             let mut first = true;
             loop {
                 std::thread::sleep(Duration::from_secs(3));
-                let heartbeat_handle = HANDLE(heartbeat_usize as *mut core::ffi::c_void);
+                let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);
                 // Profiling: frame + JS dispatch timings ride along with
                 // the heartbeat (supervisor parses STATS lines before PONG).
                 let (js_last, js_max, _) = engine_script::js_stats();
@@ -2926,9 +2930,6 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 }
             }
         });
-        if reader_usize != handle_usize || heartbeat_usize != handle_usize {
-            close_handle_usize(handle_usize);
-        }
     }
 
     match engine_script::run_dropped(&path) {
