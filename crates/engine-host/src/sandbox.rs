@@ -203,6 +203,10 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
         }
+        // STEP LOG (temporary diagnostic): build 611f566 crashed the
+        // supervisor during labelling with no completion line; these
+        // step lines identify the exact call that dies.
+        tracing::info!(step = "convert-ok", path = %path.display(), "label step");
         // The DACL argument must point at the DACL itself, extracted
         // from the descriptor — passing the whole descriptor pointer
         // as the PACL was wrong (diagnosed from build 8480a53 logs:
@@ -217,6 +221,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             let _ = LocalFree(descriptor);
             return Err("GetSecurityDescriptorDacl failed".to_string());
         }
+        tracing::info!(step = "dacl-extract-ok", null = dacl_ptr.is_null(), "label step");
         // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) and
         // LABEL_SECURITY_INFORMATION (0x10) are applied in SEPARATE
         // calls so each result is observable: the combined 0x14 call
@@ -241,6 +246,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             descriptor,
         );
         let _ = LocalFree(descriptor);
+        tracing::info!(step = "set-calls-done", dacl = dacl_result, label = label_result, "label step");
         if dacl_result == 0 && label_result == 0 {
             Ok(())
         } else {
@@ -281,7 +287,8 @@ pub fn label_low_integrity(path: &Path) -> Result<(), String> {
         // not proof the DACL/label landed (builds up to 9c92ba2
         // returned success while the child was still denied), so the
         // descriptor itself is the evidence.
-        tracing::info!(path = %path.display(), labelled = ok, failed, privilege = %privilege_status, sddl = %readback_sddl(path), "recursive low-integrity labelling done");
+        tracing::info!(path = %path.display(), labelled = ok, failed, privilege = %privilege_status, "recursive low-integrity labelling done");
+        tracing::info!(path = %path.display(), sddl = %readback_sddl(path), "data folder dacL readback");
     }
     Ok(())
 }
