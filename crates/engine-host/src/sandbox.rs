@@ -499,7 +499,7 @@ fn spawn_restricted_inner(
             cmd_line,
             None,
             None,
-            BOOL(variant.inherit_handles as u8),
+            BOOL(variant.inherit_handles as i32),
             creation_flags,
             if variant.use_env {
                 Some(environment.as_ptr() as *const c_void)
