@@ -371,13 +371,13 @@ pub fn spawn_restricted(
         // null for the restricted token to resolve. (A truly private
         // desktop would move experience windows off the visible
         // desktop, so this targets the same suspected cause safely.)
-        let desktop_wide: Vec<u16> = "Default"
+        let mut desktop_wide: Vec<u16> = "Default"
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
         let startup = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-            lpDesktop: PWSTR(desktop_wide.as_ptr()),
+            lpDesktop: PWSTR(desktop_wide.as_mut_ptr()),
             dwFlags: STARTUPINFOW_FLAGS(0x100), // STARTF_USESTDHANDLES
             hStdInput: stdin_read,
             hStdOutput: stdout_write,
