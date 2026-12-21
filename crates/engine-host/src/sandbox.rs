@@ -147,7 +147,23 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
 /// Label a folder Low integrity so a low-integrity process can write
 /// there (experience storage). Raw advapi32 FFI: the windows 0.58
 /// crate does not surface `SetNamedSecurityInfoW`/`ConvertString...`.
+/// Crash-proof step marker: appended straight to a file (no
+/// buffering in between), so the last marker present identifies the
+/// call that crashed even though tracing lines may be lost buffered.
+fn label_step_file(path: &Path, marker: &str) {
+    use std::io::Write;
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let file = parent.join("label-steps.txt");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let _ = writeln!(f, "{marker} path={}", path.display());
+        let _ = f.flush();
+    }
+}
+
 fn label_one_integrity(path: &Path) -> Result<(), String> {
+    label_step_file(path, "enter");
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -155,16 +171,6 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             revision: u32,
             out: *mut *mut c_void,
             ret_len: *mut u32,
-        ) -> BOOL;
-        fn GetSecurityDescriptorDacl(
-            descriptor: *const c_void,
-            present: *mut BOOL,
-            dacl: *mut *const c_void,
-        ) -> BOOL;
-        fn GetSecurityDescriptorSacl(
-            descriptor: *const c_void,
-            present: *mut BOOL,
-            sacl: *mut *const c_void,
         ) -> BOOL;
         fn SetNamedSecurityInfoW(
             object_name: PCWSTR,
@@ -203,11 +209,12 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         .collect();
     unsafe {
         let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let mut ret_len: u32 = 0;
         let ok = ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl.as_ptr()),
             1, // SDDL_REVISION_1
             &mut descriptor,
-            std::ptr::null_mut(),
+            &mut ret_len,
         );
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
@@ -217,33 +224,46 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         // extraction, DACL-only readback) were reverted; they return
         // one at a time, each behind its own step log, on this base.
         tracing::info!(step = "convert-ok", path = %path.display(), "label step");
-        // Extract the ACLs themselves: SetNamedSecurityInfoW takes
-        // PACL pointers, not descriptor pointers. Passing the whole
-        // descriptor (previous builds) meant neither grant landed —
-        // sbxshell's applyObjectEdit extracts sd.DACL()/sd.SACL()
-        // the same way and verifies by readback.
-        let mut dacl_present = BOOL(0);
-        let mut dacl_ptr: *const c_void = std::ptr::null();
-        let mut sacl_present = BOOL(0);
-        let mut sacl_ptr: *const c_void = std::ptr::null();
-        let dacl_extracted =
-            GetSecurityDescriptorDacl(descriptor, &mut dacl_present, &mut dacl_ptr);
-        let sacl_extracted =
-            GetSecurityDescriptorSacl(descriptor, &mut sacl_present, &mut sacl_ptr);
-        tracing::info!(step = "acl-extract-done", dacl_ok = dacl_extracted.as_bool(), sacl_ok = sacl_extracted.as_bool(), "label step");
-        if dacl_extracted.as_bool() == false
-            || sacl_extracted.as_bool() == false
-            || dacl_ptr.is_null()
-            || sacl_ptr.is_null()
+        label_step_file(path, "after-convert");
+        // Locate the ACLs by parsing the self-relative descriptor's
+        // own offset fields (Owner@4, Group@8, Sacl@12, Dacl@16),
+        // bounds-checked against the converted length. The
+        // GetSecurityDescriptorDacl/Sacl API calls crashed the
+        // supervisor in build fa77c2f (log ended at convert-ok);
+        // sbxshell likewise parses descriptor offsets itself.
+        label_step_file(path, "before-parse");
+        let hdr = descriptor as *const u8;
+        let read_u32 = |off: usize| {
+            u32::from_ne_bytes([
+                *hdr.add(off),
+                *hdr.add(off + 1),
+                *hdr.add(off + 2),
+                *hdr.add(off + 3),
+            ])
+        };
+        let sacl_off = read_u32(12) as usize;
+        let dacl_off = read_u32(16) as usize;
+        label_step_file(
+            path,
+            &format!("after-parse sacl_off={sacl_off} dacl_off={dacl_off} len={ret_len}"),
+        );
+        if ret_len < 20
+            || sacl_off == 0
+            || dacl_off == 0
+            || sacl_off >= ret_len as usize
+            || dacl_off >= ret_len as usize
         {
             let _ = LocalFree(descriptor);
-            return Err("GetSecurityDescriptorDacl/Sacl extraction failed".to_string());
+            return Err("descriptor offsets out of range".to_string());
         }
+        let sacl_ptr = hdr.add(sacl_off) as *const c_void;
+        let dacl_ptr = hdr.add(dacl_off) as *const c_void;
         // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) and
         // LABEL_SECURITY_INFORMATION (0x10) are applied in SEPARATE
         // calls so each result is observable: the combined 0x14 call
         // returned success yet writes were still denied (build
         // 9c92ba2), so we no longer trust a single combined return.
+        label_step_file(path, "before-dacl-set");
         let dacl_result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
@@ -253,6 +273,8 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             dacl_ptr,
             std::ptr::null(),
         );
+        label_step_file(path, &format!("after-dacl-set code={dacl_result}"));
+        label_step_file(path, "before-label-set");
         let label_result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
@@ -262,6 +284,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             std::ptr::null(),
             sacl_ptr,
         );
+        label_step_file(path, &format!("after-label-set code={label_result}"));
         let _ = LocalFree(descriptor);
         tracing::info!(step = "set-calls-done", dacl = dacl_result, label = label_result, "label step");
         if dacl_result == 0 && label_result == 0 {
