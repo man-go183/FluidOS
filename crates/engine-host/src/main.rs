@@ -43,9 +43,15 @@ static PENDING_EDITOR_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PENDING_EDITOR_CLOSED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("fluidos failed: {error}");
-        std::process::exit(1);
+    match run() {
+        Err(error) => {
+            eprintln!("fluidos failed: {error}");
+            std::process::exit(1);
+        }
+        // Normal returns hard-exit: returning through lang_start
+        // cleanup was observed to stall for seconds (process stuck
+        // in exit limbo after window close) on the runtime path.
+        Ok(()) => exit_process_zero(),
     }
 }
 
@@ -2929,7 +2935,9 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 };
                 let text = String::from_utf8_lossy(&buffer[..read]);
                 if text.contains("STOP") {
-                    tracing::warn!("STOP received on command pipe, terminating process");
+                    // Terminate first, no logging before it: if the
+                    // main thread is mid-exit holding the stdout lock,
+                    // a tracing call here would block and never exit.
                     exit_process_zero();
                 }
             }
@@ -2947,9 +2955,11 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 // WM_QUIT never reached the message loop (observed
                 // lingering windowless processes after window close).
                 if engine_win::quit_requested() {
-                    // Logged so the next retest shows whether this
-                    // thread fired (and when) vs never reached here.
-                    tracing::warn!("quit backstop firing: last visible window closed, terminating process");
+                    // Terminate FIRST, no logging before it: when the
+                    // main thread is stuck in exit cleanup it holds
+                    // the stdout lock, so a tracing call here blocks
+                    // forever and the backstop never fires (proven by
+                    // retest: loop-exit logged, backstop never did).
                     exit_process_zero();
                 }
                 let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);

@@ -267,6 +267,41 @@ pub fn spawn_restricted(
     env_overrides: &[(String, String)],
     cwd: &Path,
 ) -> Result<SandboxSpawn, String> {
+    // Bisect ladder (one build): desktop, env sorting (both ways) and
+    // label contiguity are already ruled out as the 0x80070057 cause,
+    // so try progressively simpler parameter sets and log which
+    // variant CreateProcessAsUserW accepts. First success wins; if
+    // all fail, the combined error names every variant's result.
+    let variants: [(bool, bool, &str); 4] = [
+        (true, true, "full"),
+        (true, false, "full-no-env"),
+        (false, true, "no-label"),
+        (false, false, "no-label-no-env"),
+    ];
+    let mut errors: Vec<String> = Vec::new();
+    for &(use_label, use_env, label) in &variants {
+        match spawn_restricted_inner(exe, args, env_overrides, cwd, use_env, use_label) {
+            Ok(spawn) => {
+                tracing::info!(variant = label, "sandbox spawn succeeded");
+                return Ok(spawn);
+            }
+            Err(e) => {
+                tracing::warn!(variant = label, error = %e, "sandbox spawn attempt failed");
+                errors.push(format!("{label}: {e}"));
+            }
+        }
+    }
+    Err(errors.join(" | "))
+}
+
+fn spawn_restricted_inner(
+    exe: &Path,
+    args: &[String],
+    env_overrides: &[(String, String)],
+    cwd: &Path,
+    use_env: bool,
+    use_label: bool,
+) -> Result<SandboxSpawn, String> {
     unsafe {
         // 1. Current token -> restricted LUA token.
         let mut current_token = HANDLE(std::ptr::null_mut());
@@ -293,7 +328,8 @@ pub fn spawn_restricted(
         restricted_result.map_err(|e| format!("CreateRestrictedToken failed: {e}"))?;
 
         // 2. Low integrity label on the restricted token.
-        let integrity_result = (|| -> Result<(), String> {
+        let integrity_result = if use_label {
+            (|| -> Result<(), String> {
             let mut sid_size: u32 = 0;
             let _ = CreateWellKnownSid(WinLowLabelSid, PSID(std::ptr::null_mut()), PSID(std::ptr::null_mut()), &mut sid_size);
             if sid_size == 0 {
@@ -340,7 +376,10 @@ pub fn spawn_restricted(
                 total as u32,
             )
             .map_err(|e| format!("SetTokenInformation(TokenIntegrityLevel) failed: {e}"))
-        })();
+            })()
+        } else {
+            Ok(())
+        };
         if let Err(e) = integrity_result {
             close_handle(restricted_token);
             return Err(e);
@@ -427,7 +466,11 @@ pub fn spawn_restricted(
             None,
             BOOL(1),
             creation_flags,
-            Some(environment.as_ptr() as *const c_void),
+            if use_env {
+                Some(environment.as_ptr() as *const c_void)
+            } else {
+                None
+            },
             PCWSTR(cwd_wide.as_ptr()),
             &startup,
             &mut process_info,
