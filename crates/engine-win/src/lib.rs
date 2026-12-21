@@ -571,7 +571,7 @@ mod platform {
     };
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, GetClientRect, InvalidateRect,
+        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, InvalidateRect,
         PAINTSTRUCT, SetWindowRgn, UpdateWindow,
     };
     use windows::Win32::Graphics::Imaging::{
@@ -585,7 +585,8 @@ mod platform {
     };
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetMessageW,
         GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
         CS_VREDRAW,
