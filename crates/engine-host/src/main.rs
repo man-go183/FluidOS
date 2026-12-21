@@ -3121,15 +3121,19 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             GetWindowLongPtrW as GetLong, PostQuitMessage, RegisterClassW, SendMessageW,
             SetTimer, SetWindowLongPtrW, SetWindowTextW,
             TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HMENU, MSG, ShowWindow,
-            SW_HIDE, WINDOW_EX_STYLE,
+            SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
             WINDOW_STYLE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
             WS_VSCROLL, WS_VISIBLE,
         };
         use windows_core::PCWSTR;
 
+        tracing::info!(root = %root.display(), prefer_web, "editor thread starting");
         let hinstance: HINSTANCE = match GetModuleHandleW(None) {
             Ok(module) => module.into(),
-            Err(_) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "editor: GetModuleHandleW failed");
+                return;
+            }
         };
         let bg_brush = CreateSolidBrush(COLORREF(0x0022_170F));
         let class = WNDCLASSW {
@@ -3143,7 +3147,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         let _atom = RegisterClassW(&class);
 
         let title_wide = wide(&format!("FluidOS Editor — {}", root.display()));
-        let Ok(hwnd) = CreateWindowExW(
+        let hwnd = match CreateWindowExW(
             WINDOW_EX_STYLE(0),
             windows_core::w!("FluidOSEditor"),
             PCWSTR(title_wide.as_ptr()),
@@ -3156,9 +3160,18 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             None,
             hinstance,
             None,
-        ) else {
-            return;
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(error = %e, "editor: window creation failed");
+                return;
+            }
         };
+        // The window is created without WS_VISIBLE; it must be shown
+        // explicitly (previously missing entirely: the editor thread
+        // ran its message loop on an invisible window).
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        tracing::info!(hwnd = hwnd.0 as usize, "editor window shown");
 
         let files = collect_files(&root);
         let edit_brush = CreateSolidBrush(COLORREF(0x0029_1D1E));
