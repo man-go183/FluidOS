@@ -198,24 +198,36 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
         }
-        // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) |
-        // LABEL_SECURITY_INFORMATION (0x10): BOTH the DACL and the
-        // SACL/label in the descriptor must be requested, or the
-        // DACL is silently not applied (the storage-denied bug).
-        let result = SetNamedSecurityInfoW(
+        // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) and
+        // LABEL_SECURITY_INFORMATION (0x10) are applied in SEPARATE
+        // calls so each result is observable: the combined 0x14 call
+        // returned success yet writes were still denied (build
+        // 9c92ba2), so we no longer trust a single combined return.
+        let dacl_result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
-            0x04 | 0x10,
+            0x04,
+            std::ptr::null(),
+            std::ptr::null(),
+            descriptor,
+            std::ptr::null(),
+        );
+        let label_result = SetNamedSecurityInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            1,
+            0x10,
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
             descriptor,
         );
         let _ = LocalFree(descriptor);
-        if result == 0 {
+        if dacl_result == 0 && label_result == 0 {
             Ok(())
         } else {
-            Err(format!("SetNamedSecurityInfoW failed ({result})"))
+            Err(format!(
+                "SetNamedSecurityInfoW dacl={dacl_result} label={label_result}"
+            ))
         }
     }
 }
@@ -225,7 +237,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
 /// Medium label, which would deny a Low-integrity runtime write
 /// access to its own storage (observed: storage.json Access Denied).
 pub fn label_low_integrity(path: &Path) -> Result<(), String> {
-    enable_security_privilege();
+    let privilege_status = enable_security_privilege();
     label_one_integrity(path)?;
     fn walk(dir: &Path, ok: &mut u32, failed: &mut u32) {
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -245,15 +257,87 @@ pub fn label_low_integrity(path: &Path) -> Result<(), String> {
     if path.is_dir() {
         let (mut ok, mut failed) = (0u32, 0u32);
         walk(path, &mut ok, &mut failed);
-        tracing::info!(path = %path.display(), labelled = ok, failed, "recursive low-integrity labelling done");
+        // Readback: log the folder's ACTUAL security descriptor after
+        // labelling. A success return from SetNamedSecurityInfoW is
+        // not proof the DACL/label landed (builds up to 9c92ba2
+        // returned success while the child was still denied), so the
+        // descriptor itself is the evidence.
+        tracing::info!(path = %path.display(), labelled = ok, failed, privilege = %privilege_status, sddl = %readback_sddl(path), "recursive low-integrity labelling done");
     }
     Ok(())
+}
+
+/// Read a file/folder's security descriptor back as an SDDL string
+/// (best-effort; returns an explanation instead of failing).
+fn readback_sddl(path: &Path) -> String {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: PCWSTR,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *const c_void,
+            revision: u32,
+            security_info: u32,
+            out: *mut *mut u16,
+        ) -> BOOL;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    let path_wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        // OWNER(1)|GROUP(2)|DACL(4)|SACL(8)
+        let result = GetNamedSecurityInfoW(
+            PCWSTR(path_wide.as_ptr()),
+            1,
+            0x1 | 0x2 | 0x4 | 0x8,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if result != 0 || descriptor.is_null() {
+            return format!("GetNamedSecurityInfoW failed ({result})");
+        }
+        let mut out: *mut u16 = std::ptr::null_mut();
+        // Convert API flags: DACL_SECURITY_INFORMATION=1, SACL=2.
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor,
+            1,
+            0x1 | 0x2,
+            &mut out,
+        );
+        if ok.as_bool() == false || out.is_null() {
+            let _ = LocalFree(descriptor);
+            return "ConvertSecurityDescriptorToStringSecurityDescriptorW failed".to_string();
+        }
+        let mut len = 0usize;
+        while len < 8192 && *out.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(out, len));
+        let _ = LocalFree(out as *mut c_void);
+        let _ = LocalFree(descriptor);
+        text
+    }
 }
 
 /// Best-effort enable SeSecurityPrivilege in this process token.
 /// Setting integrity labels (SACLs) requires it; the privilege is
 /// present in a normal user token but disabled until enabled.
-fn enable_security_privilege() {
+fn enable_security_privilege() -> String {
     #[repr(C)]
     struct LuidRaw {
         low: u32,
@@ -295,9 +379,10 @@ fn enable_security_privilege() {
         // TOKEN_ADJUST_PRIVILEGES (0x0020) | TOKEN_QUERY (0x0008)
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ACCESS_MASK(0x28), &mut token).is_err()
         {
-            return;
+            return "OpenProcessToken failed".to_string();
         }
         let mut luid = LuidRaw { low: 0, high: 0 };
+        let mut status = "LookupPrivilegeValueW failed".to_string();
         if LookupPrivilegeValueW(PCWSTR::null(), PCWSTR(name_wide.as_ptr()), &mut luid)
             .as_bool()
         {
@@ -308,7 +393,7 @@ fn enable_security_privilege() {
                     attributes: 2, // SE_PRIVILEGE_ENABLED
                 }],
             };
-            let _ = AdjustTokenPrivileges(
+            let adjusted = AdjustTokenPrivileges(
                 token,
                 BOOL(0),
                 &mut state,
@@ -316,8 +401,17 @@ fn enable_security_privilege() {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
             );
+            // AdjustTokenPrivileges returns TRUE even when the
+            // privilege was not assigned; ERROR_NOT_ALL_ASSIGNED
+            // (1300) in last-error is the tell, so report both.
+            let last_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+            status = format!(
+                "AdjustTokenPrivileges ok={} last_error={last_error}",
+                adjusted.as_bool()
+            );
         }
         close_handle(token);
+        status
     }
 }
 

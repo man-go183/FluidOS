@@ -578,6 +578,150 @@ fn make_window_handle<'js>(
     Ok(obj)
 }
 
+/// Probe-write a scratch file in `dir`; returns "ok" or the error.
+/// Used only to diagnose storage write denials from the child's side.
+fn storage_probe_write(dir: &Path) -> String {
+    let probe = dir.join(format!("fluidos-storage-probe-{}.txt", std::process::id()));
+    match std::fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            "ok".to_string()
+        }
+        Err(e) => format!("{e}"),
+    }
+}
+
+/// Read a path's security descriptor back as SDDL (best-effort).
+fn storage_readback_sddl(path: &Path) -> String {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetNamedSecurityInfoW(
+            object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            owner: *mut *mut c_void,
+            group: *mut *mut c_void,
+            dacl: *mut *mut c_void,
+            sacl: *mut *mut c_void,
+            descriptor: *mut *mut c_void,
+        ) -> u32;
+        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor: *const c_void,
+            revision: u32,
+            security_info: u32,
+            out: *mut *mut u16,
+        ) -> i32;
+        fn LocalFree(mem: *mut c_void) -> *mut c_void;
+    }
+    let path_wide: Vec<u16> = path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut descriptor: *mut c_void = std::ptr::null_mut();
+        let result = GetNamedSecurityInfoW(
+            path_wide.as_ptr(),
+            1,
+            0x1 | 0x2 | 0x4 | 0x8,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        );
+        if result != 0 || descriptor.is_null() {
+            return format!("GetNamedSecurityInfoW failed ({result})");
+        }
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 0x1 | 0x2, &mut out);
+        if ok == 0 || out.is_null() {
+            let _ = LocalFree(descriptor);
+            return "Convert... failed".to_string();
+        }
+        let mut len = 0usize;
+        while len < 8192 && *out.add(len) != 0 {
+            len += 1;
+        }
+        let text = String::from_utf16_lossy(std::slice::from_raw_parts(out, len));
+        let _ = LocalFree(out as *mut c_void);
+        let _ = LocalFree(descriptor);
+        text
+    }
+}
+
+/// Own token integrity level RID (4096=Low, 8192=Medium, 12288=High),
+/// as the child sees it — proves whether the sandbox token applied.
+fn storage_token_rid() -> String {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+        fn GetTokenInformation(
+            token: *mut c_void,
+            class: u32,
+            buffer: *mut u8,
+            length: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        // TOKEN_QUERY = 0x0008
+        if OpenProcessToken(GetCurrentProcess(), 0x8, &mut token) == 0 || token.is_null() {
+            return "OpenProcessToken failed".to_string();
+        }
+        let mut buffer = vec![0u8; 512];
+        let mut returned: u32 = 0;
+        // TokenIntegrityLevel = 25
+        let ok = GetTokenInformation(token, 25, buffer.as_mut_ptr(), buffer.len() as u32, &mut returned);
+        let _ = CloseHandle(token);
+        if ok == 0 {
+            return "GetTokenInformation failed".to_string();
+        }
+        // TOKEN_MANDATORY_LABEL: Sid pointer first; the SID lives in
+        // this same buffer at the pointed-to offset.
+        let sid_ptr = std::ptr::read_unaligned(buffer.as_ptr() as *const usize);
+        let base = buffer.as_ptr() as usize;
+        if sid_ptr < base || sid_ptr >= base + buffer.len() {
+            return "SID pointer out of buffer".to_string();
+        }
+        let sid = std::slice::from_raw_parts(sid_ptr as *const u8, 64);
+        let count = sid[1] as usize;
+        if count == 0 || 8 + 4 * count > sid.len() {
+            return "bad SID".to_string();
+        }
+        let last = 8 + 4 * (count - 1);
+        let rid = u32::from_le_bytes([sid[last], sid[last + 1], sid[last + 2], sid[last + 3]]);
+        let name = match rid {
+            4096 => "Low",
+            8192 => "Medium",
+            12288 => "High",
+            _ => "?",
+        };
+        format!("{rid}({name})")
+    }
+}
+
+/// One-shot diagnostics for a failed storage write, appended to the
+/// error so the experience log itself carries the evidence.
+fn storage_diagnostics(path: &Path) -> String {
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    format!(
+        "[diag rid={} folder_sddl={} probe_data={} probe_temp={}]",
+        storage_token_rid(),
+        storage_readback_sddl(&parent),
+        storage_probe_write(&parent),
+        storage_probe_write(&std::env::temp_dir()),
+    )
+}
+
 fn storage_load(path: &Path) -> HashMap<String, String> {
     std::fs::read_to_string(path)
         .ok()
@@ -592,8 +736,13 @@ fn storage_save(path: &Path, map: &HashMap<String, String>) -> CoreResult<()> {
     }
     let text = serde_json::to_string(map)
         .map_err(|e| err(format!("cannot serialise storage: {e}")))?;
-    std::fs::write(path, text)
-        .map_err(|e| err(format!("cannot write storage {}: {e}", path.display())))
+    std::fs::write(path, text).map_err(|e| {
+        err(format!(
+            "cannot write storage {}: {e} {}",
+            path.display(),
+            storage_diagnostics(path)
+        ))
+    })
 }
 
 fn make_storage_object<'js>(
