@@ -1208,7 +1208,7 @@ impl Supervisor {
                     }
                 }
                 // Reader thread owned this handle; close it (writer uses a dup).
-                let _ = windows::Win32::Foundation::CloseHandle(handle);
+                close_handle_usize(handle.0 as usize);
             });
         }
         self.running.push(Running {
