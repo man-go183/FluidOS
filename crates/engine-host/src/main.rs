@@ -4147,9 +4147,8 @@ unsafe extern "system" fn editor_proc(
 fn register_toast_aumid() {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::Foundation::HKEY;
         use windows::Win32::System::Registry::{
-            RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
+            RegCloseKey, RegCreateKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, REG_DWORD, REG_SZ,
         };
         use windows_core::{w, PCWSTR};
         let mut key = HKEY(std::ptr::null_mut());
