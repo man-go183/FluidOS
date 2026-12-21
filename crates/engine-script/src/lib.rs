@@ -2250,11 +2250,13 @@ fn focus_window_title(title: &str) -> bool {
             && AttachThreadInput(current, fg_thread, true).as_bool();
         let _ = BringWindowToTop(hwnd);
         let ok = SetForegroundWindow(hwnd).as_bool();
+        let last_err = std::io::Error::last_os_error();
+        let fg_after = GetForegroundWindow();
         if attached {
             let _ = AttachThreadInput(current, fg_thread, false);
         }
-        let result = ok || GetForegroundWindow() == hwnd;
-        tracing::info!(attached, result, "focusWindow attempt");
+        let result = ok || fg_after == hwnd;
+        tracing::info!(attached, result, current, fg_thread, ok, foreground = foreground.0 as usize, fg_after = fg_after.0 as usize, last_error = %last_err, "focusWindow attempt");
         result
     }
 }
