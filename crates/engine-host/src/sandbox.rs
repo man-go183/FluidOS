@@ -173,12 +173,17 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
     // One descriptor sets BOTH: Low integrity label (SACL) and an
-    // Everyone-full DACL. The DACL matters because the restricted
-    // token's DACL checks against inherited folder ACLs were still
-    // denying writes (observed: storage.json Access Denied even in a
-    // freshly labelled folder). This folder is FluidOS's own
+    // Everyone-full DACL with inheritance (OICI) so files created
+    // inside inherit the grant. The DACL matters because the
+    // restricted token's DACL checks against inherited folder ACLs were
+    // still denying writes (observed: storage.json Access Denied even
+    // in a freshly labelled folder). This folder is FluidOS's own
     // per-experience data dir, so Everyone-full is safe here.
-    let sddl: Vec<u16> = "D:(A;;FA;;;WD)S:(ML;;NW;;;LW)"
+    // BUG FIXED: the first version passed only LABEL_SECURITY_
+    // INFORMATION (0x10), which sets ONLY the SACL — the DACL in the
+    // descriptor was silently ignored, so the label landed but the
+    // write grant never did. Must pass DACL|LABEL (0x14).
+    let sddl: Vec<u16> = "D:(A;OICI;FA;;;WD)S:(ML;;NW;;;LW)"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -193,11 +198,14 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
         }
-        // SE_FILE_OBJECT = 1, LABEL_SECURITY_INFORMATION = 0x10.
+        // SE_FILE_OBJECT = 1. DACL_SECURITY_INFORMATION (0x04) |
+        // LABEL_SECURITY_INFORMATION (0x10): BOTH the DACL and the
+        // SACL/label in the descriptor must be requested, or the
+        // DACL is silently not applied (the storage-denied bug).
         let result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
-            0x10,
+            0x04 | 0x10,
             std::ptr::null(),
             std::ptr::null(),
             std::ptr::null(),
