@@ -1613,9 +1613,13 @@ mod platform {
             let mut last_err = String::new();
             // Device variants: (label, driver type, create flags). 0x20 =
             // D3D11_CREATE_DEVICE_BGRA_SUPPORT.
+            // BGRA first: CreateDxgiSurfaceRenderTarget on the swap-chain
+            // back buffer requires D3D11_CREATE_DEVICE_BGRA_SUPPORT (0x20) on
+            // the device — a plain device creates the swap chain fine, then
+            // fails RT creation with E_INVALIDARG (observed on HD 520).
             let device_variants: [(&str, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE, u32); 2] = [
-                ("plain", D3D_DRIVER_TYPE_HARDWARE, 0),
                 ("bgra", D3D_DRIVER_TYPE_HARDWARE, 0x20),
+                ("plain", D3D_DRIVER_TYPE_HARDWARE, 0),
             ];
             for (dev_name, driver_type, flags) in device_variants {
                 if chosen.is_some() {
