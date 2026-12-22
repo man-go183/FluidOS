@@ -38,8 +38,10 @@ use std::time::{Duration, Instant};
 /// so the editor's PostMessageW and engine-win's dispatch arm can't drift.
 const APP_CODE_EDITOR_RUN: u32 = 1;
 const APP_CODE_EDITOR_CLOSED: u32 = 2;
+const APP_CODE_EDITOR_THEME: u32 = 3;
 
 static PENDING_EDITOR_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PENDING_EDITOR_THEME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_EDITOR_CLOSED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 fn main() {
@@ -701,6 +703,7 @@ enum HitAction {
     CycleRender,
     CycleSandbox,
     CycleEditor,
+    CycleTheme,
     SaveSettings,
     ExportDiagnostics,
     ExportLogTail,
@@ -1806,6 +1809,21 @@ impl Supervisor {
                             }
                             self.dirty = true;
                         }
+                        HitAction::CycleTheme => {
+                            self.settings.editor_theme =
+                                match self.settings.editor_theme_mode() {
+                                    "dark" => "light".to_string(),
+                                    "light" => "system".to_string(),
+                                    _ => "dark".to_string(),
+                                };
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "editor theme: {} (System follows Windows; applies to editors opened afterwards)",
+                                    self.settings.editor_theme
+                                );
+                            }
+                            self.dirty = true;
+                        }
                         HitAction::SaveSettings => {
                             let text = read_edit_text(self.settings_edit_hwnd).trim().to_string();
                             self.settings.data_dir_override =
@@ -1845,6 +1863,17 @@ impl Supervisor {
                 } else if ev.key_code == APP_CODE_EDITOR_CLOSED {
                     if let Some(path) = PENDING_EDITOR_CLOSED.lock().unwrap().take() {
                         self.open_editors.retain(|p| p != &path);
+                    }
+                } else if ev.key_code == APP_CODE_EDITOR_THEME {
+                    if let Some(mode) = PENDING_EDITOR_THEME.lock().unwrap().take() {
+                        self.settings.editor_theme = mode;
+                        if self.persist_settings() {
+                            self.status = format!(
+                                "editor theme: {} (applied live to the open editor)",
+                                self.settings.editor_theme
+                            );
+                        }
+                        self.dirty = true;
                     }
                 }
             }
@@ -2839,21 +2868,35 @@ impl Supervisor {
             },
             self.settings.wants_webview2_editor(), HitAction::CycleEditor);
 
+        let theme_value = match self.settings.editor_theme_mode() {
+            "dark" => ui_string("settings.theme.dark", "en").to_string(),
+            "light" => ui_string("settings.theme.light", "en").to_string(),
+            _ => format!(
+                "{} — Windows {}",
+                ui_string("settings.theme.system", "en"),
+                if windows_system_dark() { "dark" } else { "light" }
+            ),
+        };
+        Self::chip(commands, hits, 24.0, 426.0, 712.0,
+            ui_string("settings.theme", "en"),
+            &theme_value,
+            self.settings.editor_theme_mode() != "light", HitAction::CycleTheme);
+
         for (label, x, action) in [
             (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
             (ui_string("settings.log_tail", "en"), 256.0, HitAction::ExportLogTail),
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
-                x, y: 434.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
+                x, y: 470.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
             });
-            Self::push_text(commands, label.to_string(), x + 12.0, 439.0, 200.0, 13.0, COL_TEXT);
-            hits.push(Hit { entry: usize::MAX, action, x, y: 434.0, w: 220.0, h: 28.0 });
+            Self::push_text(commands, label.to_string(), x + 12.0, 475.0, 200.0, 13.0, COL_TEXT);
+            hits.push(Hit { entry: usize::MAX, action, x, y: 470.0, w: 220.0, h: 28.0 });
         }
 
-        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 478.0, 712.0, 11.0, COL_MUTED);
+        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 514.0, 712.0, 11.0, COL_MUTED);
         Self::push_text(commands, 
             format!("Settings file: {}", self.settings_path.display()),
-            24.0, 500.0, 712.0, 11.0, COL_MUTED,
+            24.0, 536.0, 712.0, 11.0, COL_MUTED,
         );
     }
 }
@@ -3269,6 +3312,10 @@ struct EditorState {
     web_loading: bool,
     /// Spinner ring rotation angle in degrees.
     loading_angle: u32,
+    /// Normalized theme mode: system | dark | light.
+    theme_mode: String,
+    /// Effective theme (after resolving "system" against Windows).
+    dark: bool,
 }
 
 fn collect_files(root: &Path) -> Vec<PathBuf> {
@@ -3348,7 +3395,14 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
                 return;
             }
         };
-        let bg_brush = CreateSolidBrush(COLORREF(0x0022_170F));
+        let theme_settings = AppSettings::load_or_default(&AppSettings::path_next_to_exe());
+        let theme_mode = theme_settings.editor_theme_mode().to_string();
+        let editor_dark = theme_settings.editor_effective_dark(windows_system_dark());
+        let bg_brush = CreateSolidBrush(COLORREF(if editor_dark {
+            0x001B_1610
+        } else {
+            0x00F3_F3F3
+        }));
         let class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(editor_proc),
@@ -3396,11 +3450,24 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         // ran its message loop on an invisible window).
         let _ = ShowWindow(hwnd, SW_SHOW);
         tracing::info!(hwnd = hwnd.0 as usize, "editor window shown");
+        editor_apply_titlebar_theme(hwnd, editor_dark);
 
         let files = collect_files(&root);
-        let edit_brush = CreateSolidBrush(COLORREF(0x0029_1D1E));
-        let sidebar_brush = CreateSolidBrush(COLORREF(0x001B_1610));
-        let spinner_brush = CreateSolidBrush(COLORREF(0x00A6_B814));
+        let edit_brush = CreateSolidBrush(COLORREF(if editor_dark {
+            0x0029_1D1E
+        } else {
+            0x00FF_FFFF
+        }));
+        let sidebar_brush = CreateSolidBrush(COLORREF(if editor_dark {
+            0x001B_1610
+        } else {
+            0x00F3_F3F3
+        }));
+        let spinner_brush = CreateSolidBrush(COLORREF(if editor_dark {
+            0x00A6_B814
+        } else {
+            0x0088_940D
+        }));
         let font = CreateFontW(
             -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, windows_core::w!("Segoe UI"),
         );
@@ -3422,6 +3489,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             brush_spinner: spinner_brush.0 as usize,
             web_loading: false,
             loading_angle: 0,
+            theme_mode: theme_mode.clone(),
+            dark: editor_dark,
         });
         // Box the state and stash its pointer NOW, before any code that
         // pumps messages (WebView2 creation below): a close during that
@@ -3701,7 +3770,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             state.rich = is_rich;
             if is_rich {
                 // EM_SETBKGNDCOLOR (1091) to the editor background.
-                let _ = SendMessageW(edit, 1091, WPARAM(0), LPARAM(0x001D_1E29));
+                let _ = SendMessageW(edit, 1091, WPARAM(0), LPARAM(if state.dark { 0x001D_1E29 } else { 0x00FF_FFFF }));
             }
             for id in [IDC_NAMEEDIT, IDC_CONSOLE] {
                 if let Ok(ctrl) = GetDlgItem(hwnd, id) {
@@ -3760,6 +3829,80 @@ unsafe fn editor_state(hwnd: windows::Win32::Foundation::HWND) -> Option<&'stati
     } else {
         Some(&mut *(ptr as *mut EditorState))
     }
+}
+
+/// True when Windows is in dark mode (AppsUseLightTheme == 0).
+/// Any registry failure defaults to dark (the long-standing look).
+fn windows_system_dark() -> bool {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+    };
+    let sub_wide = wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let name_wide = wide("AppsUseLightTheme");
+    unsafe {
+        let mut key = HKEY(std::ptr::null_mut());
+        let ret = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            windows_core::PCWSTR(sub_wide.as_ptr()),
+            0,
+            KEY_READ,
+            &mut key,
+        );
+        if ret.0 != 0 {
+            return true;
+        }
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let ret = RegQueryValueExW(
+            key,
+            windows_core::PCWSTR(name_wide.as_ptr()),
+            None,
+            None,
+            Some(&mut value as *mut u32 as *mut u8),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if ret.0 != 0 {
+            return true;
+        }
+        value == 0
+    }
+}
+
+/// Force the editor caption to the effective theme (dark/light)
+/// regardless of the Windows personalization setting.
+fn editor_apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let value: i32 = if dark { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &value as *const i32 as *const core::ffi::c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
+fn editor_send_theme(state: &EditorState) {
+    editor_web_send(
+        state,
+        serde_json::json!({
+            "type": "theme",
+            "mode": state.theme_mode,
+            "effective": if state.dark { "dark" } else { "light" },
+        }),
+    );
+}
+
+fn editor_apply_theme(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+    dark: bool,
+) {
+    state.dark = dark;
+    editor_apply_titlebar_theme(hwnd, dark);
+    editor_send_theme(state);
 }
 
 fn editor_hide_loading(hwnd: windows::Win32::Foundation::HWND, state: &mut EditorState) {
@@ -4031,7 +4174,7 @@ fn editor_apply_run(
 /// Lightweight JS syntax highlighting for the RichEdit code area:
 /// comments, strings, numbers, keywords, Engine/console identifiers.
 /// Token positions are character indices (RichEdit selection units).
-fn editor_highlight(edit: windows::Win32::Foundation::HWND, content: &str) {
+fn editor_highlight(edit: windows::Win32::Foundation::HWND, content: &str, dark: bool) {
     use windows::Win32::Foundation::COLORREF;
     use windows::Win32::UI::Controls::RichEdit::EM_EXSETSEL;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
@@ -4041,11 +4184,23 @@ fn editor_highlight(edit: windows::Win32::Foundation::HWND, content: &str) {
         cp_min: i32,
         cp_max: i32,
     }
-    const C_KEYWORD: COLORREF = COLORREF(0x00D6_9C56); // #569CD6
-    const C_STRING: COLORREF = COLORREF(0x0078_91CE); // #CE9178
-    const C_COMMENT: COLORREF = COLORREF(0x0055_996A); // #6A9955
-    const C_NUMBER: COLORREF = COLORREF(0x00A8_CEB5); // #B5CEA8
-    const C_IDENT: COLORREF = COLORREF(0x004F_C3C3); // #C3C34F-ish
+    let (C_KEYWORD, C_STRING, C_COMMENT, C_NUMBER, C_IDENT) = if dark {
+        (
+            COLORREF(0x00D6_9C56), // #569CD6
+            COLORREF(0x0078_91CE), // #CE9178
+            COLORREF(0x0055_996A), // #6A9955
+            COLORREF(0x00A8_CEB5), // #B5CEA8
+            COLORREF(0x004F_C3C3), // #C3C34F-ish
+        )
+    } else {
+        (
+            COLORREF(0x00FF_0000), // #0000FF
+            COLORREF(0x0015_15A3), // #A31515
+            COLORREF(0x0000_8000), // #008000
+            COLORREF(0x0058_8609), // #098658
+            COLORREF(0x0026_5E79), // #795E26
+        )
+    };
     const KEYWORDS: &[&str] = &[
         "const", "let", "var", "function", "return", "if", "else", "for", "while", "await",
         "async", "new", "class", "import", "export", "from", "try", "catch", "throw",
@@ -4418,6 +4573,7 @@ fn editor_handle_web_message(
                 None => editor_send_files(state),
             }
             editor_hide_loading(hwnd, state);
+            editor_send_theme(state);
         }
         "content" => {
             if !state.loading {
@@ -4476,6 +4632,37 @@ fn editor_handle_web_message(
             }
         }
         "loadFailed" => editor_fallback_to_native(hwnd, state),
+        "themeCycle" => {
+            use windows::Win32::Foundation::{LPARAM, WPARAM};
+            let next = match state.theme_mode.as_str() {
+                "dark" => "light",
+                "light" => "system",
+                _ => "dark",
+            };
+            state.theme_mode = next.to_string();
+            if let Ok(mut slot) = PENDING_EDITOR_THEME.lock() {
+                *slot = Some(next.to_string());
+            }
+            if state.launcher_hwnd != 0 {
+                let launcher = windows::Win32::Foundation::HWND(
+                    state.launcher_hwnd as *mut core::ffi::c_void,
+                );
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        launcher,
+                        APP_MESSAGE,
+                        WPARAM(APP_CODE_EDITOR_THEME as usize),
+                        LPARAM(0),
+                    )
+                };
+            }
+            let dark = match next {
+                "dark" => true,
+                "light" => false,
+                _ => windows_system_dark(),
+            };
+            editor_apply_theme(hwnd, state, dark);
+        }
         "cancel" => {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
@@ -4611,7 +4798,7 @@ fn editor_load_file(
                 })
                 .unwrap_or(false);
             if state.rich && is_js {
-                editor_highlight(edit, &content);
+                editor_highlight(edit, &content, state.dark);
             }
         }
         state.loading = false;
@@ -4775,8 +4962,8 @@ unsafe extern "system" fn editor_proc(
             WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
                 if let Some(state) = editor_state(hwnd) {
                     let dc = windows::Win32::Graphics::Gdi::HDC(lparam.0 as *mut core::ffi::c_void);
-                    let _ = SetBkColor(dc, COLORREF(0x0029_1D1E));
-                    let _ = SetTextColor(dc, COLORREF(0x00E8_E2E2));
+                    let _ = SetBkColor(dc, if state.dark { COLORREF(0x0029_1D1E) } else { COLORREF(0x00FF_FFFF) });
+                    let _ = SetTextColor(dc, if state.dark { COLORREF(0x00E8_E2E2) } else { COLORREF(0x001F_1F1F) });
                     return LRESULT(state.brush_edit as isize);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4788,8 +4975,12 @@ unsafe extern "system" fn editor_proc(
                 if let Some(state) = editor_state(hwnd) {
                     let label = GetDlgItem(hwnd, IDC_LOADINGTEXT).unwrap_or_default();
                     if !label.0.is_null() && label.0 == lparam.0 as *mut core::ffi::c_void {
+                        let _ = SetBkColor(dc, if state.dark { COLORREF(0x001B_1610) } else { COLORREF(0x00F3_F3F3) });
+                        let _ = SetTextColor(dc, if state.dark { COLORREF(0x00B8_A898) } else { COLORREF(0x0055_5555) });
                         return LRESULT(state.brush_sidebar as isize);
                     }
+                    let _ = SetBkColor(dc, if state.dark { COLORREF(0x0029_1D1E) } else { COLORREF(0x00FF_FFFF) });
+                    let _ = SetTextColor(dc, if state.dark { COLORREF(0x00B8_A898) } else { COLORREF(0x0055_5555) });
                     return LRESULT(state.brush_edit as isize);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -4845,6 +5036,30 @@ unsafe extern "system" fn editor_proc(
                                 let _ = windows::Win32::UI::WindowsAndMessaging::InvalidateRect(
                                     spin, None, false,
                                 );
+                            }
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            0x001A => {
+                // WM_SETTINGCHANGE: Windows theme toggled; in System
+                // mode follow it live.
+                if let Some(state) = editor_state(hwnd) {
+                    if state.theme_mode == "system" {
+                        let is_theme = unsafe {
+                            let mut p = lparam.0 as *const u16;
+                            let mut s = String::new();
+                            while *p != 0 {
+                                s.push(char::from_u32(*p as u32).unwrap_or('?'));
+                                p = p.add(1);
+                            }
+                            s == "ImmersiveColorSet"
+                        };
+                        if is_theme {
+                            let dark = windows_system_dark();
+                            if dark != state.dark {
+                                editor_apply_theme(hwnd, state, dark);
                             }
                         }
                     }

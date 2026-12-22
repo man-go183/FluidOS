@@ -5,67 +5,90 @@
 <title>FluidOS Editor</title>
 <link rel="stylesheet" href="vs/editor/editor.main.css">
 <style>
-  html, body { margin: 0; height: 100%; background: #0d1114; color: #dbe4ea; font-family: "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  :root {
+    --bg:#0d1114; --panel:#10161b; --border:#26313a; --head:#7d8b96; --file:#c7d0d8; --file-ico:#5b6b76;
+    --pen:#46545f; --pen-hover:#9fb2bf; --active-bg:#173a3f; --active-text:#e6f4f1; --accent:#14b8a6;
+    --text:#dbe4ea; --btn:#22303b; --btn-border:#334654; --btn-hover:#2a3d4b;
+    --primary:#0d9488; --primary-hover:#14b8a6; --primary-text:#eafffb;
+    --danger:#8c2b3e; --danger-border:#a83a50; --danger-hover:#a83a50; --danger-text:#ffffff;
+    --danger-ghost-text:#e0657f; --danger-ghost-hover:rgba(168,58,80,.16);
+    --console-bg:#0a0e11; --console-text:#93a5b1;
+    --input-bg:#0d1114; --input-text:#e6edf2; --chip-bg:#0d1114; --chip-text:#e6edf2;
+    --prompt-bg:#141b21; --unsaved:#e8b93e; --dot:#14b8a6; --scrim:rgba(4,6,8,.62);
+  }
+  :root[data-theme="light"] {
+    --bg:#ededed; --panel:#f3f3f3; --border:#d4d4d4; --head:#616161; --file:#1f1f1f; --file-ico:#8a8a8a;
+    --pen:#a6a6a6; --pen-hover:#616161; --active-bg:#d9f1ea; --active-text:#0b3d38; --accent:#0d9488;
+    --text:#1f1f1f; --btn:#ffffff; --btn-border:#c8c8c8; --btn-hover:#f0f0f0;
+    --primary:#0d9488; --primary-hover:#0b7a70; --primary-text:#ffffff;
+    --danger:#9e2b35; --danger-border:#9e2b35; --danger-hover:#8c2430; --danger-text:#ffffff;
+    --danger-ghost-text:#b3261e; --danger-ghost-hover:rgba(154,38,48,.08);
+    --console-bg:#ffffff; --console-text:#3b3b3b;
+    --input-bg:#ffffff; --input-text:#1f1f1f; --chip-bg:#f3f3f3; --chip-text:#1f1f1f;
+    --prompt-bg:#ffffff; --unsaved:#b26a00; --dot:#0d9488; --scrim:rgba(32,32,32,.35);
+  }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font-family: "Segoe UI", system-ui, sans-serif; overflow: hidden; }
   #app { position: relative; display: flex; height: 100%; }
 
   /* Sidebar */
-  #sidebar { width: 252px; flex: none; display: flex; flex-direction: column; background: #10161b; border-right: 1px solid #26313a; min-height: 0; }
-  .side-head { padding: 14px 16px 10px; font-size: 11px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; }
+  #sidebar { width: 252px; flex: none; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); min-height: 0; }
+  .side-head { padding: 14px 16px 10px; font-size: 11px; letter-spacing: .14em; color: var(--head); font-weight: 600; }
   #files { flex: 1; overflow-y: auto; min-height: 0; }
-  .file { display: flex; align-items: center; gap: 9px; padding: 8px 16px; font-size: 14px; color: #c7d0d8; cursor: default; }
-  .file .ico { width: 16px; text-align: center; font-size: 12px; color: #5b6b76; flex: none; }
-  .file.active { background: #173a3f; color: #e6f4f1; box-shadow: inset 3px 0 0 #14b8a6; }
-  .file.active .ico { color: #14b8a6; }
-  .file .pen { margin-left: auto; color: #46545f; flex: none; display: flex; cursor: pointer; }
-  .file:hover .pen { color: #9fb2bf; }
-  .file.active .pen { color: #14b8a6; }
+  .file { display: flex; align-items: center; gap: 9px; padding: 8px 16px; font-size: 14px; color: var(--file); cursor: default; }
+  .file .ico { width: 16px; text-align: center; font-size: 12px; color: var(--file-ico); flex: none; }
+  .file.active { background: var(--active-bg); color: var(--active-text); box-shadow: inset 3px 0 0 var(--accent); }
+  .file.active .ico { color: var(--accent); }
+  .file .pen { margin-left: auto; color: var(--pen); flex: none; display: flex; cursor: pointer; }
+  .file:hover .pen { color: var(--pen-hover); }
+  .file.active .pen { color: var(--accent); }
   .file .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .file input.rename { flex: 1; min-width: 0; background: #0d1114; color: #e6edf2; border: 1px solid #14b8a6; border-radius: 4px; font: inherit; font-size: 14px; padding: 4px 8px; outline: none; }
-  .side-foot { padding: 12px; border-top: 1px solid #26313a; }
+  .file input.rename { flex: 1; min-width: 0; background: var(--input-bg); color: var(--input-text); border: 1px solid var(--accent); border-radius: 4px; font: inherit; font-size: 14px; padding: 4px 8px; outline: none; }
+  .side-foot { padding: 12px; border-top: 1px solid var(--border); }
   #newRow { display: none; gap: 8px; margin-bottom: 10px; }
   #newRow.visible { display: flex; }
-  #newName { flex: 1; min-width: 0; background: #0d1114; color: #e6edf2; border: 1px solid #334654; border-radius: 6px; font: inherit; font-size: 13px; padding: 7px 10px; outline: none; }
-  #newName:focus { border-color: #14b8a6; }
+  #newName { flex: 1; min-width: 0; background: var(--input-bg); color: var(--input-text); border: 1px solid var(--btn-border); border-radius: 6px; font: inherit; font-size: 13px; padding: 7px 10px; outline: none; }
+  #newName:focus { border-color: var(--accent); }
   #newBtn { width: 100%; }
 
-  button { font: inherit; font-size: 13px; color: #dbe4ea; background: #22303b; border: 1px solid #334654; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
-  button:hover { background: #2a3d4b; }
-  button.primary { background: #0d9488; border-color: #0d9488; color: #eafffb; font-weight: 600; }
-  button.primary:hover { background: #14b8a6; }
-  button.red { background: #8c2b3e; border-color: #a83a50; color: #ffffff; }
-  button.red:hover { background: #a83a50; }
-  button.redghost { background: transparent; border-color: #a83a50; color: #e0657f; }
-  button.redghost:hover { background: rgba(168,58,80,.16); }
+  button { font: inherit; font-size: 13px; color: var(--text); background: var(--btn); border: 1px solid var(--btn-border); border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  button:hover { background: var(--btn-hover); }
+  button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-text); font-weight: 600; }
+  button.primary:hover { background: var(--primary-hover); }
+  button.red { background: var(--danger); border-color: var(--danger-border); color: var(--danger-text); }
+  button.red:hover { background: var(--danger-hover); }
+  button.redghost { background: transparent; border-color: var(--danger-border); color: var(--danger-ghost-text); }
+  button.redghost:hover { background: var(--danger-ghost-hover); }
 
   /* Main column */
   #main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-  #topbar { flex: none; height: 42px; display: flex; align-items: center; justify-content: flex-end; padding: 0 12px; background: #10161b; border-bottom: 1px solid #26313a; }
-  #topbar button { padding: 6px 14px; background: transparent; color: #9fb2bf; }
-  #container { flex: 1; min-height: 0; background: #1e1e1e; }
-  #console { flex: none; height: 118px; border-top: 1px solid #26313a; background: #0a0e11; display: flex; flex-direction: column; }
-  .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; cursor: pointer; user-select: none; }
+  #topbar { flex: none; height: 42px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
+  #topbar button { padding: 6px 14px; background: transparent; color: var(--head); }
+  #themeBtn { min-width: 36px; }
+  #container { flex: 1; min-height: 0; background: var(--bg); }
+  #console { flex: none; height: 118px; border-top: 1px solid var(--border); background: var(--console-bg); display: flex; flex-direction: column; }
+  .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: var(--head); font-weight: 600; cursor: pointer; user-select: none; }
   #consoleChevron { margin-right: 6px; }
   #console.collapsed { height: auto; }
   #console.collapsed #consoleBody { display: none; }
-  #consoleBody { padding: 0 14px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: #93a5b1; overflow: hidden; white-space: pre-wrap; word-break: break-all; }
+  #consoleBody { padding: 0 14px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: var(--console-text); overflow: hidden; white-space: pre-wrap; word-break: break-all; }
 
   /* Bottom bar */
-  #statusbar { flex: none; height: 46px; display: flex; align-items: center; gap: 14px; padding: 0 14px; background: #10161b; border-top: 1px solid #26313a; }
-  #statusWrap { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #c7d0d8; min-width: 0; }
-  #dot { width: 8px; height: 8px; border-radius: 50%; background: #14b8a6; flex: none; }
-  #dot.unsaved { background: #e8b93e; }
+  #statusbar { flex: none; height: 46px; display: flex; align-items: center; gap: 14px; padding: 0 14px; background: var(--panel); border-top: 1px solid var(--border); }
+  #statusWrap { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--file); min-width: 0; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dot); flex: none; }
+  #dot.unsaved { background: var(--unsaved); }
   #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #cursorText { font-size: 12px; color: #7d8b96; flex: none; }
+  #cursorText { font-size: 12px; color: var(--head); flex: none; }
   #statusbar .spacer { flex: 1; }
   #statusbar button { padding: 7px 16px; }
 
   /* Confirmation prompt */
-  #promptWrap { position: absolute; inset: 0; background: rgba(4,6,8,.62); display: none; align-items: center; justify-content: center; z-index: 5; }
+  #promptWrap { position: absolute; inset: 0; background: var(--scrim); display: none; align-items: center; justify-content: center; z-index: 5; }
   #promptWrap.visible { display: flex; }
-  .prompt { width: 430px; background: #141b21; border: 1px solid #334654; border-radius: 10px; box-shadow: 0 22px 70px rgba(0,0,0,.65); padding: 20px 22px 16px; }
-  .prompt h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; color: #eef3f6; }
-  .prompt p { margin: 0 0 16px; font-size: 13.5px; line-height: 1.55; color: #9fb2bf; }
-  .prompt code { font-family: "Cascadia Code", Consolas, monospace; color: #e6edf2; background: #0d1114; border: 1px solid #26313a; border-radius: 4px; padding: 1px 6px; font-size: 12.5px; }
+  .prompt { width: 430px; background: var(--prompt-bg); border: 1px solid var(--btn-border); border-radius: 10px; box-shadow: 0 22px 70px rgba(0,0,0,.65); padding: 20px 22px 16px; }
+  .prompt h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; color: var(--text); }
+  .prompt p { margin: 0 0 16px; font-size: 13.5px; line-height: 1.55; color: var(--head); }
+  .prompt code { font-family: "Cascadia Code", Consolas, monospace; color: var(--chip-text); background: var(--chip-bg); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-size: 12.5px; }
   .prompt-btns { display: flex; justify-content: flex-end; gap: 10px; }
   .prompt-btns button { padding: 8px 18px; }
 </style>
@@ -121,7 +144,7 @@
   </aside>
 
   <div id="main">
-    <div id="topbar"><button id="cancelBtn">Cancel</button></div>
+    <div id="topbar"><button id="themeBtn" title="Theme: System (following Windows)">◐</button><button id="cancelBtn">Cancel</button></div>
     <div id="container"></div>
     <div id="console">
       <div class="console-head" id="consoleHead"><span id="consoleChevron">▾</span>CONSOLE — SUPERVISOR.LOG TAIL</div>
@@ -186,6 +209,21 @@
     if (ext === 'JSON') return '{}';
     return ext.slice(0, 4);
   }
+  var themeMode = 'system';
+  var effectiveTheme = 'dark';
+  function applyTheme(m) {
+    if (!m) return;
+    themeMode = m.mode || 'system';
+    effectiveTheme = m.effective || 'dark';
+    document.documentElement.dataset.theme = effectiveTheme === 'light' ? 'light' : 'dark';
+    try { monaco.editor.setTheme(effectiveTheme === 'light' ? 'vs' : 'vs-dark'); } catch (e) {}
+    var b = document.getElementById('themeBtn');
+    if (b) {
+      b.textContent = themeMode === 'light' ? '☀' : (themeMode === 'dark' ? '☾' : '◐');
+      b.title = 'Theme: ' + themeMode + (themeMode === 'system' ? ' (following Windows)' : '');
+    }
+  }
+
   function updateStatus() {
     dotEl.className = dirty ? 'unsaved' : '';
     if (statusOverride) { statusTextEl.textContent = statusOverride; }
@@ -235,6 +273,9 @@
   }
   window.__fluidosRequestClose = requestClose;
   document.getElementById('cancelBtn').addEventListener('click', requestClose);
+  document.getElementById('themeBtn').addEventListener('click', function () {
+    post({ type: 'themeCycle' });
+  });
 
   function renderFiles() {
     filesEl.innerHTML = '';
@@ -353,6 +394,8 @@
       statusOverride = null;
       if (m.file) currentFile = m.file;
       updateStatus();
+    } else if (m.type === 'theme') {
+      applyTheme(m);
     } else if (m.type === 'console') {
       consoleBodyEl.textContent = m.text || '';
     }
@@ -426,6 +469,7 @@
       minimap: { enabled: false },
       scrollBeyondLastLine: false
     });
+    applyTheme({ mode: themeMode, effective: effectiveTheme });
     editor.onDidChangeModelContent(function () {
       if (loading) return;
       dirty = true;

@@ -43,6 +43,11 @@ pub struct AppSettings {
     /// `"webview2"` (Monaco in WebView2) or `"richedit"` (native).
     #[serde(default = "default_editor_mode")]
     pub editor: String,
+    /// Editor theme: `"system"` (follow Windows light/dark),
+    /// `"dark"` or `"light"` (manual override). Editor only;
+    /// the launcher/experiences keep their own colors.
+    #[serde(default = "default_editor_theme")]
+    pub editor_theme: String,
 }
 
 fn default_language_mode() -> String {
@@ -57,6 +62,9 @@ fn default_sandbox_mode() -> String {
 fn default_editor_mode() -> String {
     "webview2".to_string()
 }
+fn default_editor_theme() -> String {
+    "system".to_string()
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -67,6 +75,7 @@ impl Default for AppSettings {
             render_backend: default_render_backend(),
             sandbox: default_sandbox_mode(),
             editor: default_editor_mode(),
+            editor_theme: default_editor_theme(),
         }
     }
 }
@@ -132,7 +141,28 @@ impl AppSettings {
     pub fn wants_webview2_editor(&self) -> bool {
         !self.editor.eq_ignore_ascii_case("richedit")
     }
-}
+
+    /// Normalized editor theme mode: "system" | "dark" | "light".
+    /// Unknown/blank values fall back to "system".
+    pub fn editor_theme_mode(&self) -> &'static str {
+        if self.editor_theme.eq_ignore_ascii_case("dark") {
+            "dark"
+        } else if self.editor_theme.eq_ignore_ascii_case("light") {
+            "light"
+        } else {
+            "system"
+        }
+    }
+
+    /// Whether the editor should render dark, given the current
+    /// Windows system dark/light state (used in "system" mode).
+    pub fn editor_effective_dark(&self, system_dark: bool) -> bool {
+        match self.editor_theme_mode() {
+            "dark" => true,
+            "light" => false,
+            _ => system_dark,
+        }
+    }
 
 /// Windows primary language id for English is 0x09 (LANG_ENGLISH);
 /// the low 10 bits carry the primary language.
@@ -175,6 +205,10 @@ pub fn ui_string(key: &str, _lang: &str) -> &'static str {
         "settings.editor" => "Code editor",
         "settings.editor.webview2" => "WebView2 + Monaco",
         "settings.editor.richedit" => "Native RichEdit (fallback)",
+        "settings.theme" => "Editor theme",
+        "settings.theme.system" => "System (follow Windows)",
+        "settings.theme.dark" => "Dark",
+        "settings.theme.light" => "Light",
         "settings.diagnostics" => "Export diagnostics bundle",
         "settings.log_tail" => "Export log tail",
         "settings.restart_note" => "Backend/sandbox/editor changes apply to experiences and editors started afterwards. Data folder applies on next FluidOS start.",
@@ -244,6 +278,22 @@ mod tests {
         assert!(settings.wants_webview2_editor());
         assert!(!settings.autostart);
         assert_eq!(settings.data_dir_override, None);
+        assert_eq!(settings.editor_theme_mode(), "system");
+        assert!(settings.editor_effective_dark(true));
+        assert!(!settings.editor_effective_dark(false));
+    }
+
+    #[test]
+    fn theme_mode_resolution() {
+        let mut settings = AppSettings::default();
+        settings.editor_theme = "dark".to_string();
+        assert_eq!(settings.editor_theme_mode(), "dark");
+        assert!(settings.editor_effective_dark(false));
+        settings.editor_theme = "LIGHT".to_string();
+        assert_eq!(settings.editor_theme_mode(), "light");
+        assert!(!settings.editor_effective_dark(true));
+        settings.editor_theme = "nonsense".to_string();
+        assert_eq!(settings.editor_theme_mode(), "system");
     }
 
     #[test]
