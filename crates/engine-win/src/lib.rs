@@ -433,6 +433,10 @@ pub enum UiEventKind {
     /// the mouse message (low word of lparam, e.g. WM_LBUTTONUP), `x`
     /// carries the tray icon id (wparam).
     TrayCallback,
+    /// WM_SETTINGCHANGE broadcast (e.g. Windows light/dark toggle
+    /// arrives as "ImmersiveColorSet"); handled by the supervisor
+    /// to follow the system theme live.
+    SettingChange,
 }
 
 /// Input event dispatched to the registered handler on the UI thread.
@@ -1430,6 +1434,13 @@ mod platform {
                     '\0',
                 );
                 LRESULT(0)
+            }
+            0x001A => {
+                // WM_SETTINGCHANGE: a system setting changed. Forward
+                // it (Windows light/dark toggle included) and let the
+                // default proc do its usual frame refresh.
+                dispatch_ui_event(hwnd, UiEventKind::SettingChange, 0, 0, 0, 0, '\0');
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DESTROY => {
                 let (remaining, remaining_visible) = WINDOWS.with(|cell| {
