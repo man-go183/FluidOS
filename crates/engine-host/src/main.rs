@@ -38,10 +38,10 @@ use std::time::{Duration, Instant};
 /// so the editor's PostMessageW and engine-win's dispatch arm can't drift.
 const APP_CODE_EDITOR_RUN: u32 = 1;
 const APP_CODE_EDITOR_CLOSED: u32 = 2;
-const APP_CODE_EDITOR_THEME: u32 = 3;
+const APP_CODE_THEME: u32 = 3;
 
 static PENDING_EDITOR_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
-static PENDING_EDITOR_THEME: Mutex<Option<String>> = Mutex::new(None);
+static PENDING_THEME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_EDITOR_CLOSED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Supervisor -> running editors theme push: (sequence, mode). The
@@ -1858,19 +1858,19 @@ impl Supervisor {
                             self.dirty = true;
                         }
                         HitAction::CycleTheme => {
-                            self.settings.editor_theme =
-                                match self.settings.editor_theme_mode() {
+                            self.settings.theme =
+                                match self.settings.theme_mode() {
                                     "dark" => "light".to_string(),
                                     "light" => "system".to_string(),
                                     _ => "dark".to_string(),
                                 };
                             if self.persist_settings() {
                                 self.status = format!(
-                                    "editor theme: {} (applied live to open editors)",
-                                    self.settings.editor_theme
+                                    "theme: {} (applied live to open editors)",
+                                    self.settings.theme
                                 );
                             }
-                            push_theme_to_editors(self.settings.editor_theme_mode());
+                            push_theme_to_editors(self.settings.theme_mode());
                             self.apply_launcher_titlebar_theme();
                             self.dirty = true;
                         }
@@ -1914,17 +1914,17 @@ impl Supervisor {
                     if let Some(path) = PENDING_EDITOR_CLOSED.lock().unwrap().take() {
                         self.open_editors.retain(|p| p != &path);
                     }
-                } else if ev.key_code == APP_CODE_EDITOR_THEME {
-                    if let Some(mode) = PENDING_EDITOR_THEME.lock().unwrap().take() {
-                        self.settings.editor_theme = mode;
+                } else if ev.key_code == APP_CODE_THEME {
+                    if let Some(mode) = PENDING_THEME.lock().unwrap().take() {
+                        self.settings.theme = mode;
                         if self.persist_settings() {
                             self.status = format!(
-                                "editor theme: {} (applied live to the open editor)",
-                                self.settings.editor_theme
+                                "theme: {} (applied live to the open editor)",
+                                self.settings.theme
                             );
                         }
                         self.apply_launcher_titlebar_theme();
-                        push_theme_to_editors(self.settings.editor_theme_mode());
+                        push_theme_to_editors(self.settings.theme_mode());
                         self.dirty = true;
                     }
                 }
@@ -1972,7 +1972,7 @@ impl Supervisor {
             UiEventKind::SettingChange => {
                 // Windows light/dark toggled: in System mode the
                 // launcher (palette + title bar) follows live.
-                if self.settings.editor_theme_mode() == "system" {
+                if self.settings.theme_mode() == "system" {
                     self.apply_launcher_titlebar_theme();
                     self.dirty = true;
                 }
@@ -2576,7 +2576,7 @@ impl Supervisor {
     }
 
     /// Repaint the launcher title bar for the effective theme
-    /// (DWM immersive dark mode follows editor_theme / Windows).
+    /// (DWM immersive dark mode follows theme / Windows).
     fn apply_launcher_titlebar_theme(&self) {
         if let Some(hwnd) = self.launcher.and_then(engine_win::hwnd_of) {
             let dark = self
@@ -2945,7 +2945,7 @@ impl Supervisor {
             },
             self.settings.wants_webview2_editor(), HitAction::CycleEditor);
 
-        let theme_value = match self.settings.editor_theme_mode() {
+        let theme_value = match self.settings.theme_mode() {
             "dark" => ui_string("settings.theme.dark", "en").to_string(),
             "light" => ui_string("settings.theme.light", "en").to_string(),
             _ => format!(
@@ -2957,7 +2957,7 @@ impl Supervisor {
         Self::chip(pal, commands, hits, 24.0, 426.0, 712.0,
             ui_string("settings.theme", "en"),
             &theme_value,
-            self.settings.editor_theme_mode() != "light", HitAction::CycleTheme);
+            self.settings.theme_mode() != "light", HitAction::CycleTheme);
 
         for (label, x, action) in [
             (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
@@ -3476,7 +3476,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             }
         };
         let theme_settings = AppSettings::load_or_default(&AppSettings::path_next_to_exe());
-        let theme_mode = theme_settings.editor_theme_mode().to_string();
+        let theme_mode = theme_settings.theme_mode().to_string();
         let editor_dark = theme_settings.editor_effective_dark(windows_system_dark());
         let bg_brush = CreateSolidBrush(COLORREF(if editor_dark {
             0x001B_1610
@@ -4757,7 +4757,7 @@ fn editor_handle_web_message(
                 _ => "dark",
             };
             state.theme_mode = next.to_string();
-            if let Ok(mut slot) = PENDING_EDITOR_THEME.lock() {
+            if let Ok(mut slot) = PENDING_THEME.lock() {
                 *slot = Some(next.to_string());
             }
             if state.launcher_hwnd != 0 {
@@ -4768,7 +4768,7 @@ fn editor_handle_web_message(
                     windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                         launcher,
                         APP_MESSAGE,
-                        WPARAM(APP_CODE_EDITOR_THEME as usize),
+                        WPARAM(APP_CODE_THEME as usize),
                         LPARAM(0),
                     )
                 };
