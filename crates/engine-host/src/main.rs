@@ -44,6 +44,18 @@ static PENDING_EDITOR_RUN: Mutex<Option<PathBuf>> = Mutex::new(None);
 static PENDING_EDITOR_THEME: Mutex<Option<String>> = Mutex::new(None);
 static PENDING_EDITOR_CLOSED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Supervisor -> running editors theme push: (sequence, mode). The
+/// editor timer polls this and applies newer sequences live, so a
+/// launcher chip change reaches already-open editors.
+static LAUNCHER_THEME_PUSH: Mutex<(u64, String)> = Mutex::new((0, String::new()));
+
+fn push_theme_to_editors(mode: &str) {
+    if let Ok(mut slot) = LAUNCHER_THEME_PUSH.lock() {
+        slot.0 += 1;
+        slot.1 = mode.to_string();
+    }
+}
+
 fn main() {
     match run() {
         Err(error) => {
@@ -752,14 +764,50 @@ thread_local! {
     static SUPERVISOR: RefCell<Option<Supervisor>> = const { RefCell::new(None) };
 }
 
-const COL_BG: Color = Color::new(15, 23, 34, 255);
-const COL_PANEL: Color = Color::new(30, 41, 59, 255);
-const COL_PANEL_SEL: Color = Color::new(44, 58, 82, 255);
-const COL_ORANGE: Color = Color::new(249, 115, 22, 255);
-const COL_TEXT: Color = Color::new(226, 232, 240, 255);
-const COL_MUTED: Color = Color::new(148, 163, 184, 255);
-const COL_DARK_TEXT: Color = Color::new(15, 23, 34, 255);
-const COL_TEAL: Color = Color::new(20, 184, 166, 255);
+/// Launcher palette, resolved from the editor theme setting
+/// (system = follow Windows). The launcher follows the same mode
+/// as the editor, so flipping the Editor theme chip recolors
+/// the launcher live.
+#[derive(Debug, Clone, Copy)]
+struct Palette {
+    bg: Color,
+    panel: Color,
+    panel_sel: Color,
+    orange: Color,
+    text: Color,
+    muted: Color,
+    dark_text: Color,
+    teal: Color,
+    slate: Color,
+}
+
+fn launcher_palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: Color::new(15, 23, 34, 255),
+            panel: Color::new(30, 41, 59, 255),
+            panel_sel: Color::new(44, 58, 82, 255),
+            orange: Color::new(249, 115, 22, 255),
+            text: Color::new(226, 232, 240, 255),
+            muted: Color::new(148, 163, 184, 255),
+            dark_text: Color::new(15, 23, 34, 255),
+            teal: Color::new(20, 184, 166, 255),
+            slate: Color::new(51, 65, 85, 255),
+        }
+    } else {
+        Palette {
+            bg: Color::new(248, 250, 252, 255),
+            panel: Color::new(255, 255, 255, 255),
+            panel_sel: Color::new(226, 232, 240, 255),
+            orange: Color::new(249, 115, 22, 255),
+            text: Color::new(15, 23, 34, 255),
+            muted: Color::new(100, 116, 139, 255),
+            dark_text: Color::new(255, 255, 255, 255),
+            teal: Color::new(13, 148, 136, 255),
+            slate: Color::new(203, 213, 225, 255),
+        }
+    }
+}
 
 const ROW_Y0: f32 = 118.0;
 const ROW_H: f32 = 58.0;
@@ -1818,10 +1866,12 @@ impl Supervisor {
                                 };
                             if self.persist_settings() {
                                 self.status = format!(
-                                    "editor theme: {} (System follows Windows; applies to editors opened afterwards)",
+                                    "editor theme: {} (applied live to open editors)",
                                     self.settings.editor_theme
                                 );
                             }
+                            push_theme_to_editors(self.settings.editor_theme_mode());
+                            self.apply_launcher_titlebar_theme();
                             self.dirty = true;
                         }
                         HitAction::SaveSettings => {
@@ -1873,6 +1923,7 @@ impl Supervisor {
                                 self.settings.editor_theme
                             );
                         }
+                        self.apply_launcher_titlebar_theme();
                         self.dirty = true;
                     }
                 }
@@ -1917,6 +1968,14 @@ impl Supervisor {
                     _ => {}
                 }
             }
+            UiEventKind::SettingChange => {
+                // Windows light/dark toggled: in System mode the
+                // launcher (palette + title bar) follows live.
+                if self.settings.editor_theme_mode() == "system" {
+                    self.apply_launcher_titlebar_theme();
+                    self.dirty = true;
+                }
+            }
             _ => {}
         }
         if self.dirty {
@@ -1942,7 +2001,8 @@ impl Supervisor {
         self.sync_edit_visibility();
         let mut commands: Vec<DrawCommand> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
-        commands.push(DrawCommand::Clear(COL_BG));
+        let pal = launcher_palette(self.settings.editor_effective_dark(windows_system_dark()));
+        commands.push(DrawCommand::Clear(pal.bg));
         commands.push(DrawCommand::Text {
             content: "FluidOS".to_string(),
             x: 28.0,
@@ -1950,11 +2010,11 @@ impl Supervisor {
             width: 400.0,
             height: 50.0,
             size: 28.0,
-            color: COL_TEXT,
+            color: pal.text,
         });
         // Header buttons: Refresh / New / Delete (entry = usize::MAX marks
         // non-row hits; on_event only selects real entries).
-        let slate = Color::new(51, 65, 85, 255);
+        let slate = pal.slate;
         let header_buttons = [
             ("Settings", 372.0, 82.0, HitAction::OpenSettings, slate),
             ("Refresh", 468.0, 92.0, HitAction::Refresh, slate),
@@ -1965,7 +2025,7 @@ impl Supervisor {
                 64.0,
                 HitAction::DeleteExp,
                 if self.delete_armed.is_some() {
-                    COL_ORANGE
+                    pal.orange
                 } else {
                     slate
                 },
@@ -1990,9 +2050,9 @@ impl Supervisor {
                 color: if action == HitAction::DeleteExp
                     && self.delete_armed.is_some()
                 {
-                    COL_DARK_TEXT
+                    pal.dark_text
                 } else {
-                    COL_TEXT
+                    pal.text
                 },
             });
             hits.push(Hit {
@@ -2011,7 +2071,7 @@ impl Supervisor {
             width: 60.0,
             height: 20.0,
             size: 13.0,
-            color: COL_MUTED,
+            color: pal.muted,
         });
         commands.push(DrawCommand::Text {
             content: "Experiences".to_string(),
@@ -2020,7 +2080,7 @@ impl Supervisor {
             width: 400.0,
             height: 26.0,
             size: 14.0,
-            color: COL_MUTED,
+            color: pal.muted,
         });
         // Scroll buttons for the 4-row visible window over the list.
         for (label, x, action) in [("▲", 700.0, HitAction::ScrollUp), ("▼", 728.0, HitAction::ScrollDown)] {
@@ -2039,7 +2099,7 @@ impl Supervisor {
                 width: 14.0,
                 height: 18.0,
                 size: 12.0,
-                color: COL_TEXT,
+                color: pal.text,
             });
             hits.push(Hit {
                 entry: usize::MAX,
@@ -2055,7 +2115,7 @@ impl Supervisor {
             y: 96.0,
             width: 704.0,
             height: 2.0,
-            color: COL_ORANGE,
+            color: pal.orange,
         });
 
         if self.view == ViewMode::Settings {
@@ -2069,7 +2129,7 @@ impl Supervisor {
                 width: 700.0,
                 height: 40.0,
                 size: 20.0,
-                color: COL_TEXT,
+                color: pal.text,
             });
             commands.push(DrawCommand::Text {
                 content: "Drop an experience folder or a .js file onto this window to launch it.".to_string(),
@@ -2078,7 +2138,7 @@ impl Supervisor {
                 width: 700.0,
                 height: 30.0,
                 size: 14.0,
-                color: COL_MUTED,
+                color: pal.muted,
             });
             commands.push(DrawCommand::Text {
                 content: format!(
@@ -2090,7 +2150,7 @@ impl Supervisor {
                 width: 700.0,
                 height: 30.0,
                 size: 13.0,
-                color: COL_MUTED,
+                color: pal.muted,
             });
         }
 
@@ -2107,7 +2167,7 @@ impl Supervisor {
                 width: 700.0,
                 height: 40.0,
                 size: 20.0,
-                color: COL_TEXT,
+                color: pal.text,
             });
         }
 
@@ -2129,7 +2189,7 @@ impl Supervisor {
                 width: 712.0,
                 height: 50.0,
                 radius: 10.0,
-                color: if selected { COL_PANEL_SEL } else { COL_PANEL },
+                color: if selected { pal.panel_sel } else { pal.panel },
             });
             // Icon tile: colored rounded square with the entry's initial.
             let tile_hash: usize = entry.name.bytes().map(|b| b as usize).sum();
@@ -2154,7 +2214,7 @@ impl Supervisor {
                 width: 16.0,
                 height: 22.0,
                 size: 16.0,
-                color: COL_DARK_TEXT,
+                color: pal.dark_text,
             });
             commands.push(DrawCommand::Text {
                 content: entry.name.clone(),
@@ -2163,7 +2223,7 @@ impl Supervisor {
                 width: 480.0,
                 height: 30.0,
                 size: 17.0,
-                color: COL_TEXT,
+                color: pal.text,
             });
             let running_index = self.running_by_name(&entry.name);
             let (status_text, status_color) = match running_index {
@@ -2171,7 +2231,7 @@ impl Supervisor {
                     let r = &self.running[ri];
                     let sandbox_tag = if r.sandboxed { " · sandbox" } else { "" };
                     if self.running[ri].last_pong.elapsed() > Duration::from_secs(12) {
-                        ("Running — not responding".to_string(), COL_ORANGE)
+                        ("Running — not responding".to_string(), pal.orange)
                     } else {
                         (
                             format!(
@@ -2180,11 +2240,11 @@ impl Supervisor {
                                 r.mem_working_bytes / (1024 * 1024),
                                 sandbox_tag
                             ),
-                            COL_TEAL,
+                            pal.teal,
                         )
                     }
                 }
-                None => ("Stopped".to_string(), COL_MUTED),
+                None => ("Stopped".to_string(), pal.muted),
             };
             commands.push(DrawCommand::Text {
                 content: status_text,
@@ -2196,9 +2256,9 @@ impl Supervisor {
                 color: status_color,
             });
             let (button_label, button_color, button_text) = if running_index.is_some() {
-                ("Stop", Color::new(69, 26, 3, 255), COL_ORANGE)
+                ("Stop", Color::new(69, 26, 3, 255), pal.orange)
             } else {
-                ("Launch", COL_ORANGE, COL_DARK_TEXT)
+                ("Launch", pal.orange, pal.dark_text)
             };
             commands.push(DrawCommand::FillRoundedRectangle {
                 x: 548.0,
@@ -2232,7 +2292,7 @@ impl Supervisor {
                     width: 84.0,
                     height: 32.0,
                     radius: 8.0,
-                    color: Color::new(51, 65, 85, 255),
+                    color: pal.slate,
                 });
                 commands.push(DrawCommand::Text {
                     content: "Edit".to_string(),
@@ -2241,7 +2301,7 @@ impl Supervisor {
                     width: 40.0,
                     height: 24.0,
                     size: 13.0,
-                    color: COL_TEXT,
+                    color: pal.text,
                 });
                 hits.push(Hit {
                     entry: index,
@@ -2267,9 +2327,9 @@ impl Supervisor {
                     height: 28.0,
                     radius: 8.0,
                     color: if marked {
-                        COL_TEAL
+                        pal.teal
                     } else {
-                        Color::new(51, 65, 85, 255)
+                        pal.slate
                     },
                 });
                 commands.push(DrawCommand::Text {
@@ -2283,7 +2343,7 @@ impl Supervisor {
                     width: 210.0,
                     height: 20.0,
                     size: 13.0,
-                    color: if marked { COL_DARK_TEXT } else { COL_TEXT },
+                    color: if marked { pal.dark_text } else { pal.text },
                 });
                 hits.push(Hit {
                     entry: selected_index,
@@ -2317,7 +2377,7 @@ impl Supervisor {
                     width: 466.0,
                     height: 20.0,
                     size: 12.0,
-                    color: COL_MUTED,
+                    color: pal.muted,
                 });
             }
         }
@@ -2335,7 +2395,7 @@ impl Supervisor {
                     width: 470.0,
                     height: 24.0,
                     size: 14.0,
-                    color: COL_MUTED,
+                    color: pal.muted,
                 });
                 let cols = if CAPABILITIES.len() > 12 { 6 } else { 4 };
                 let chip_pitch = if cols == 6 { 120.0 } else { 180.0 };
@@ -2353,9 +2413,9 @@ impl Supervisor {
                         height: 28.0,
                         radius: 8.0,
                         color: if on {
-                            COL_TEAL
+                            pal.teal
                         } else {
-                            Color::new(51, 65, 85, 255)
+                            pal.slate
                         },
                     });
                     commands.push(DrawCommand::Text {
@@ -2365,7 +2425,7 @@ impl Supervisor {
                         width: chip_w - 16.0,
                         height: 20.0,
                         size: 13.0,
-                        color: if on { COL_DARK_TEXT } else { COL_TEXT },
+                        color: if on { pal.dark_text } else { pal.text },
                     });
                     hits.push(Hit {
                         entry: selected_index,
@@ -2392,11 +2452,11 @@ impl Supervisor {
                 }
                 for (label, on, action, x) in pills {
                     let fill = if on {
-                        COL_TEAL
+                        pal.teal
                     } else if matches!(action, HitAction::ToggleSandbox) {
                         Color::new(185, 28, 28, 255)
                     } else {
-                        Color::new(51, 65, 85, 255)
+                        pal.slate
                     };
                     commands.push(DrawCommand::FillRoundedRectangle {
                         x,
@@ -2413,7 +2473,7 @@ impl Supervisor {
                         width: 94.0,
                         height: 18.0,
                         size: 12.0,
-                        color: if on { COL_DARK_TEXT } else { COL_TEXT },
+                        color: if on { pal.dark_text } else { pal.text },
                     });
                     hits.push(Hit {
                         entry: selected_index,
@@ -2437,7 +2497,7 @@ impl Supervisor {
             width: 712.0,
             height: 20.0,
             size: 12.0,
-            color: COL_MUTED,
+            color: pal.muted,
         });
         for (label, x, action) in [
             ("Run", 552.0, HitAction::PasteRun),
@@ -2449,7 +2509,7 @@ impl Supervisor {
                 width: 84.0,
                 height: 24.0,
                 radius: 8.0,
-                color: COL_ORANGE,
+                color: pal.orange,
             });
             commands.push(DrawCommand::Text {
                 content: label.to_string(),
@@ -2458,7 +2518,7 @@ impl Supervisor {
                 width: 64.0,
                 height: 18.0,
                 size: 12.0,
-                color: COL_DARK_TEXT,
+                color: pal.dark_text,
             });
             hits.push(Hit {
                 entry: usize::MAX,
@@ -2478,7 +2538,7 @@ impl Supervisor {
             width: 712.0,
             height: 24.0,
             size: 12.0,
-            color: COL_MUTED,
+            color: pal.muted,
         });
         commands.push(DrawCommand::Text {
             content: "Drop installs an experience. Ctrl+Alt+Space toggles this window; closing hides to the tray."
@@ -2488,7 +2548,7 @@ impl Supervisor {
             width: 712.0,
             height: 24.0,
             size: 12.0,
-            color: COL_MUTED,
+            color: pal.muted,
         });
 
         self.hits = hits;
@@ -2511,6 +2571,20 @@ impl Supervisor {
                 self.status = format!("settings save failed: {e}");
                 false
             }
+        }
+    }
+
+    /// Repaint the launcher title bar for the effective theme
+    /// (DWM immersive dark mode follows editor_theme / Windows).
+    fn apply_launcher_titlebar_theme(&self) {
+        if let Some(hwnd) = self.launcher.and_then(engine_win::hwnd_of) {
+            let dark = self
+                .settings
+                .editor_effective_dark(windows_system_dark());
+            apply_titlebar_theme(
+                windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+                dark,
+            );
         }
     }
 
@@ -2735,6 +2809,7 @@ impl Supervisor {
     }
 
     fn chip(
+        pal: Palette,
         commands: &mut Vec<DrawCommand>,
         hits: &mut Vec<Hit>,
         x: f32,
@@ -2745,7 +2820,7 @@ impl Supervisor {
         on: bool,
         action: HitAction,
     ) {
-        let slate = Color::new(51, 65, 85, 255);
+        let slate = pal.slate;
         commands.push(DrawCommand::Text {
             content: label.to_string(),
             x,
@@ -2753,7 +2828,7 @@ impl Supervisor {
             width: 380.0,
             height: 20.0,
             size: 13.0,
-            color: COL_TEXT,
+            color: pal.text,
         });
         let chip_x = x + 392.0;
         let chip_w = w - 392.0;
@@ -2763,7 +2838,7 @@ impl Supervisor {
             width: chip_w,
             height: 28.0,
             radius: 8.0,
-            color: if on { COL_TEAL } else { slate },
+            color: if on { pal.teal } else { slate },
         });
         commands.push(DrawCommand::Text {
             content: value.to_string(),
@@ -2772,7 +2847,7 @@ impl Supervisor {
             width: chip_w - 16.0,
             height: 20.0,
             size: 13.0,
-            color: if on { COL_DARK_TEXT } else { COL_TEXT },
+            color: if on { pal.dark_text } else { pal.text },
         });
         hits.push(Hit {
             entry: usize::MAX,
@@ -2806,27 +2881,28 @@ impl Supervisor {
 
     /// Settings view body (drawn in place of rows/permissions/paste).
     fn draw_settings(&mut self, commands: &mut Vec<DrawCommand>, hits: &mut Vec<Hit>) {
-        let slate = Color::new(51, 65, 85, 255);
-        Self::push_text(commands, ui_string("settings.title", "en").to_string(), 24.0, 108.0, 400.0, 18.0, COL_TEXT);
+        let pal = launcher_palette(self.settings.editor_effective_dark(windows_system_dark()));
+        let slate = pal.slate;
+        Self::push_text(commands, ui_string("settings.title", "en").to_string(), 24.0, 108.0, 400.0, 18.0, pal.text);
         // Back button.
         commands.push(DrawCommand::FillRoundedRectangle {
             x: 640.0, y: 104.0, width: 92.0, height: 30.0, radius: 8.0, color: slate,
         });
-        Self::push_text(commands, ui_string("settings.back", "en").to_string(), 678.0, 110.0, 60.0, 13.0, COL_TEXT);
+        Self::push_text(commands, ui_string("settings.back", "en").to_string(), 678.0, 110.0, 60.0, 13.0, pal.text);
         hits.push(Hit { entry: usize::MAX, action: HitAction::CloseSettings, x: 640.0, y: 104.0, w: 92.0, h: 30.0 });
 
         Self::push_text(commands, 
             format!("{} — current: {}", ui_string("settings.data_dir", "en"), self.data_root.display()),
-            24.0, 146.0, 712.0, 13.0, COL_MUTED,
+            24.0, 146.0, 712.0, 13.0, pal.muted,
         );
         // Native EDIT (data folder) sits at (24,172,600x24); Save beside it.
         commands.push(DrawCommand::FillRoundedRectangle {
-            x: 632.0, y: 172.0, width: 100.0, height: 24.0, radius: 8.0, color: COL_ORANGE,
+            x: 632.0, y: 172.0, width: 100.0, height: 24.0, radius: 8.0, color: pal.orange,
         });
-        Self::push_text(commands, ui_string("settings.save", "en").to_string(), 642.0, 176.0, 90.0, 13.0, COL_DARK_TEXT);
+        Self::push_text(commands, ui_string("settings.save", "en").to_string(), 642.0, 176.0, 90.0, 13.0, pal.dark_text);
         hits.push(Hit { entry: usize::MAX, action: HitAction::SaveSettings, x: 632.0, y: 172.0, w: 100.0, h: 24.0 });
 
-        Self::chip(commands, hits, 24.0, 246.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 246.0, 712.0,
             ui_string("settings.autostart", "en"),
             if self.settings.autostart { "ON" } else { "OFF" },
             self.settings.autostart, HitAction::ToggleAutostart);
@@ -2836,12 +2912,12 @@ impl Supervisor {
         } else {
             ui_string("settings.language.en", "en")
         };
-        Self::chip(commands, hits, 24.0, 282.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 282.0, 712.0,
             ui_string("settings.language", "en"),
             lang_value,
             self.settings.language != "auto", HitAction::CycleLanguage);
 
-        Self::chip(commands, hits, 24.0, 318.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 318.0, 712.0,
             ui_string("settings.render", "en"),
             if self.settings.wants_dcomp() {
                 ui_string("settings.render.dcomp", "en")
@@ -2850,7 +2926,7 @@ impl Supervisor {
             },
             self.settings.wants_dcomp(), HitAction::CycleRender);
 
-        Self::chip(commands, hits, 24.0, 354.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 354.0, 712.0,
             ui_string("settings.sandbox", "en"),
             if self.settings.wants_restricted_sandbox() {
                 ui_string("settings.sandbox.restricted", "en")
@@ -2859,7 +2935,7 @@ impl Supervisor {
             },
             self.settings.wants_restricted_sandbox(), HitAction::CycleSandbox);
 
-        Self::chip(commands, hits, 24.0, 390.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 390.0, 712.0,
             ui_string("settings.editor", "en"),
             if self.settings.wants_webview2_editor() {
                 ui_string("settings.editor.webview2", "en")
@@ -2877,7 +2953,7 @@ impl Supervisor {
                 if windows_system_dark() { "dark" } else { "light" }
             ),
         };
-        Self::chip(commands, hits, 24.0, 426.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 426.0, 712.0,
             ui_string("settings.theme", "en"),
             &theme_value,
             self.settings.editor_theme_mode() != "light", HitAction::CycleTheme);
@@ -2889,14 +2965,14 @@ impl Supervisor {
             commands.push(DrawCommand::FillRoundedRectangle {
                 x, y: 470.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
             });
-            Self::push_text(commands, label.to_string(), x + 12.0, 475.0, 200.0, 13.0, COL_TEXT);
+            Self::push_text(commands, label.to_string(), x + 12.0, 475.0, 200.0, 13.0, pal.text);
             hits.push(Hit { entry: usize::MAX, action, x, y: 470.0, w: 220.0, h: 28.0 });
         }
 
-        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 514.0, 712.0, 11.0, COL_MUTED);
+        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 514.0, 712.0, 11.0, pal.muted);
         Self::push_text(commands, 
             format!("Settings file: {}", self.settings_path.display()),
-            24.0, 536.0, 712.0, 11.0, COL_MUTED,
+            24.0, 536.0, 712.0, 11.0, pal.muted,
         );
     }
 }
@@ -3075,6 +3151,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
                     sup.search_hwnd = search_hwnd;
                     sup.paste_hwnd = paste_hwnd;
                     sup.settings_edit_hwnd = settings_hwnd;
+                    sup.apply_launcher_titlebar_theme();
                 }
             });
             // Tray icon + global hotkey (Ctrl+Alt+Space) + close-to-tray veto.
@@ -3316,6 +3393,8 @@ struct EditorState {
     theme_mode: String,
     /// Effective theme (after resolving "system" against Windows).
     dark: bool,
+    /// Last LAUNCHER_THEME_PUSH sequence this editor applied.
+    theme_push_seen: u64,
 }
 
 fn collect_files(root: &Path) -> Vec<PathBuf> {
@@ -3450,7 +3529,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         // ran its message loop on an invisible window).
         let _ = ShowWindow(hwnd, SW_SHOW);
         tracing::info!(hwnd = hwnd.0 as usize, "editor window shown");
-        editor_apply_titlebar_theme(hwnd, editor_dark);
+        apply_titlebar_theme(hwnd, editor_dark);
 
         let files = collect_files(&root);
         let edit_brush = CreateSolidBrush(COLORREF(if editor_dark {
@@ -3491,6 +3570,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             loading_angle: 0,
             theme_mode: theme_mode.clone(),
             dark: editor_dark,
+            theme_push_seen: 0,
         });
         // Box the state and stash its pointer NOW, before any code that
         // pumps messages (WebView2 creation below): a close during that
@@ -3871,7 +3951,7 @@ fn windows_system_dark() -> bool {
 
 /// Force the editor caption to the effective theme (dark/light)
 /// regardless of the Windows personalization setting.
-fn editor_apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
+fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     let value: i32 = if dark { 1 } else { 0 };
     unsafe {
@@ -3900,9 +3980,31 @@ fn editor_apply_theme(
     state: &mut EditorState,
     dark: bool,
 ) {
+    let changed = state.dark != dark;
     state.dark = dark;
-    editor_apply_titlebar_theme(hwnd, dark);
+    apply_titlebar_theme(hwnd, dark);
     editor_send_theme(state);
+    if changed && state.rich {
+        // RichEdit fallback: recreate brushes and repaint so the
+        // native editor follows the theme live too.
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ};
+        use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, InvalidateRect, SendMessageW};
+        let mk = |c: u32| CreateSolidBrush(windows::Win32::Foundation::COLORREF(c)).0 as usize;
+        let old = [state.brush_edit, state.brush_sidebar, state.brush_spinner];
+        state.brush_edit = mk(if dark { 0x0029_1D1E } else { 0x00FF_FFFF });
+        state.brush_sidebar = mk(if dark { 0x001B_1610 } else { 0x00F3_F3F3 });
+        state.brush_spinner = mk(if dark { 0x00A6_B814 } else { 0x0088_940D });
+        unsafe {
+            for old_brush in old {
+                let _ = DeleteObject(HGDIOBJ(old_brush as *mut core::ffi::c_void));
+            }
+            if let Ok(edit) = GetDlgItem(hwnd, IDC_EDIT) {
+                let _ = SendMessageW(edit, 1091, WPARAM(0), LPARAM(if dark { 0x001D_1E29 } else { 0x00FF_FFFF }));
+            }
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+    }
 }
 
 fn editor_hide_loading(hwnd: windows::Win32::Foundation::HWND, state: &mut EditorState) {
@@ -5034,6 +5136,25 @@ unsafe extern "system" fn editor_proc(
                 // WM_TIMER (500ms): refresh the console pane tail.
                 if wparam.0 == 1 {
                     if let Some(state) = editor_state(hwnd) {
+                        let push = if let Ok(slot) = LAUNCHER_THEME_PUSH.lock() {
+                            Some((slot.0, slot.1.clone()))
+                        } else {
+                            None
+                        };
+                        if let Some((seq, mode)) = push {
+                            if seq > state.theme_push_seen && !mode.is_empty() {
+                                state.theme_push_seen = seq;
+                                if mode != state.theme_mode {
+                                    state.theme_mode = mode;
+                                    let dark = match state.theme_mode.as_str() {
+                                        "dark" => true,
+                                        "light" => false,
+                                        _ => windows_system_dark(),
+                                    };
+                                    editor_apply_theme(hwnd, state, dark);
+                                }
+                            }
+                        }
                         editor_refresh_console(hwnd, state);
                         editor_drain_web_messages(hwnd, state);
                     }
