@@ -158,7 +158,7 @@
   </div>
 </div>
 
-<script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'pageerror', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
+<script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'loadFailed', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
 <script>
   var PEN_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 17.25V21h3.75L17.819 9.93l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a1.003 1.003 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
 
@@ -459,7 +459,7 @@
     var lt = document.getElementById('loadingText');
     if (lt) lt.textContent = 'Editor failed to load — see supervisor log';
     fluidosReport({
-      type: 'pageerror',
+      type: 'loadFailed',
       message: 'require failed: ' + String(err && err.message ? err.message : err),
       source: (err && err.requireModules ? err.requireModules.join(',') : ''),
       lineno: 0

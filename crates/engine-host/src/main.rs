@@ -4286,6 +4286,32 @@ fn editor_delete_current(
     }
 }
 
+/// WebView2 exists but the page/Monaco failed to load: tear the web
+/// surface down and continue in the native RichEdit editor so the
+/// user always gets a working editor.
+fn editor_fallback_to_native(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+) {
+    let Some(web) = state.web.take() else {
+        return;
+    };
+    webedit::shutdown(web.controller_raw, web.webview_raw);
+    editor_set_native_visible(hwnd, true);
+    let current = state.current.clone();
+    if let Some(relative) = current {
+        editor_load_file(hwnd, state, &relative);
+    }
+    editor_set_status(
+        hwnd,
+        "Web editor failed to load — using RichEdit fallback",
+    );
+    tracing::warn!(
+        experience = %state.root.display(),
+        "editor: fell back to RichEdit after web load failure"
+    );
+}
+
 fn editor_handle_web_message(
     hwnd: windows::Win32::Foundation::HWND,
     state: &mut EditorState,
@@ -4358,6 +4384,7 @@ fn editor_handle_web_message(
                 None => editor_set_status(hwnd, "File not found"),
             }
         }
+        "loadFailed" => editor_fallback_to_native(hwnd, state),
         "cancel" => {
             let _ = unsafe { DestroyWindow(hwnd) };
         }
