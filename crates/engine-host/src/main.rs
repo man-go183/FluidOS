@@ -3319,6 +3319,17 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             Ok(module) => module.into(),
             Err(e) => {
                 tracing::warn!(error = %e, "editor: GetModuleHandleW failed");
+                if let Ok(mut slot) = PENDING_EDITOR_CLOSED.lock() {
+                    *slot = Some(root.clone());
+                }
+                if launcher_hwnd != 0 {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        HWND(launcher_hwnd as *mut core::ffi::c_void),
+                        APP_MESSAGE,
+                        WPARAM(APP_CODE_EDITOR_CLOSED as usize),
+                        LPARAM(0),
+                    );
+                }
                 return;
             }
         };
@@ -3351,6 +3362,17 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             Ok(h) => h,
             Err(e) => {
                 tracing::warn!(error = %e, "editor: window creation failed");
+                if let Ok(mut slot) = PENDING_EDITOR_CLOSED.lock() {
+                    *slot = Some(root.clone());
+                }
+                if launcher_hwnd != 0 {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        HWND(launcher_hwnd as *mut core::ffi::c_void),
+                        APP_MESSAGE,
+                        WPARAM(APP_CODE_EDITOR_CLOSED as usize),
+                        LPARAM(0),
+                    );
+                }
                 return;
             }
         };
@@ -3378,6 +3400,15 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             rich: false,
             web: None,
         });
+        // Box the state and stash its pointer NOW, before any code that
+        // pumps messages (WebView2 creation below): a close during that
+        // pump dispatches WM_DESTROY on this thread, and the handler needs
+        // the pointer to post the closed notification. (Previously stashed
+        // only after all setup, so an early close was silently dropped and
+        // the supervisor kept the path in open_editors forever.)
+        let state_ptr = Box::into_raw(state);
+        let state = unsafe { &mut *state_ptr };
+        SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
 
         let list_hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -3537,7 +3568,16 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         );
         let want_web = prefer_web && editor_env != "richedit" && monaco_exists;
         if want_web {
-            match webedit::try_create(hwnd.0 as usize, 252, 16, 640, 520, &monaco_dir) {
+            let web_result = webedit::try_create(hwnd.0 as usize, 252, 16, 640, 520, &monaco_dir);
+            // A close during the pumping creation above dispatched
+            // WM_DESTROY on this thread: it already posted the closed
+            // notification and freed the state box. Bail out without
+            // touching the (freed) state again.
+            if !windows::Win32::UI::WindowsAndMessaging::IsWindow(hwnd).as_bool() {
+                tracing::info!(experience = %root.display(), "editor: window closed during WebView2 creation; thread exiting");
+                return;
+            }
+            match web_result {
                 Ok(editor) => {
                     if let Ok(edit_h) = &edit_hwnd {
                         let _ = ShowWindow(*edit_h, SW_HIDE);
@@ -3607,9 +3647,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
                 }
                 editor_load_file(hwnd, &mut *state, &relative);
             }
-            // Stash state for the window procedure (reclaimed on WM_DESTROY).
-            let ptr = Box::into_raw(state) as isize;
-            SetWindowLongPtrW(hwnd, GWL_USERDATA, ptr);
+            // (State pointer was stashed in GWL_USERDATA right after state
+            // creation, before any message-pumping setup — see above.)
             // Keep hwnds reachable from proc via well-known ids:
             // proc finds children with GetDlgItem.
             let mut message = MSG::default();
