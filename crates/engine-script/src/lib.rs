@@ -3849,6 +3849,7 @@ fn dispatch_event(ev: UiEvent) {
             UiEventKind::AppMessage => "appMessage",
             UiEventKind::HotKey => "hotkey",
             UiEventKind::TrayCallback => "trayCallback",
+            UiEventKind::SettingChange => "settingChange",
         };
         let _ = obj.set("type", kind);
         let _ = obj.set("windowId", ev.window_id.0);
