@@ -1598,14 +1598,40 @@ mod platform {
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
             desc.BufferCount = 2;
             desc.Scaling = DXGI_SCALING_NONE;
-            desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            desc.AlphaMode = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
-            // DComp visuals only accept swap chains created for composition;
-            // a ForHwnd chain with PREMULTIPLIED alpha fails creation with
-            // DXGI_ERROR_INVALID_CALL (0x887A0001) on this path.
-            let swapchain = dxgi_factory
-                .CreateSwapChainForComposition(&d3d_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>)
-                .map_err(|e| format!("CreateSwapChainForComposition failed: {e} (desc w={} h={} fmt={} count={} usage={} buffers={} scaling={} effect={} alpha={})", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count, desc.BufferUsage.0, desc.BufferCount, desc.Scaling.0, desc.SwapEffect.0, desc.AlphaMode.0))?;
+            // DComp visuals only accept swap chains created for composition.
+            // Flip-model effects need a WDDM 1.2+ driver; older drivers reject
+            // them with DXGI_ERROR_INVALID_CALL (observed 0x887A0001 here while
+            // the desc values were textbook), so try a logged ladder and use
+            // the first effect/alpha combination the driver accepts.
+            let attempts: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE); 4] = [
+                ("flip-sequential+premultiplied", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
+                ("sequential+premultiplied", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
+                ("discard+premultiplied", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
+                ("discard+unspecified", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED),
+            ];
+            let mut swapchain_opt = None;
+            let mut used_attempt = "";
+            let mut used_effect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+            let mut used_alpha = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            let mut last_err = String::new();
+            for (name, effect, alpha) in attempts {
+                desc.SwapEffect = effect;
+                desc.AlphaMode = alpha;
+                match dxgi_factory.CreateSwapChainForComposition(&d3d_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>) {
+                    Ok(sc) => {
+                        swapchain_opt = Some(sc);
+                        used_attempt = name;
+                        used_effect = effect;
+                        used_alpha = alpha;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("attempt {name}: {e} (w={} h={} fmt={} count={} usage={} buffers={} scaling={} effect={} alpha={})", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count, desc.BufferUsage.0, desc.BufferCount, desc.Scaling.0, effect.0, alpha.0);
+                        tracing::warn!(attempt = name, error = %e, w = desc.Width, h = desc.Height, "DComp swap chain attempt failed");
+                    }
+                }
+            }
+            let swapchain = swapchain_opt.ok_or_else(|| format!("CreateSwapChainForComposition failed on all attempts; last: {last_err}"))?;
             let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
@@ -1639,7 +1665,7 @@ mod platform {
                 d2d_factory,
             });
             let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
-            tracing::info!(hwnd = state.hwnd.0 as isize, "DirectComposition render target created");
+            tracing::info!(hwnd = state.hwnd.0 as isize, attempt = used_attempt, effect = used_effect.0, alpha = used_alpha.0, "DirectComposition render target created");
             state.dcomp = Some(surface);
             Ok(render_target)
         }
