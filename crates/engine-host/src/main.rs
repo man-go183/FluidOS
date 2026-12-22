@@ -255,7 +255,7 @@ fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, launcher_visible: bool
         // These fields separate the suspects: foreground failure on a
         // hidden owner, hang inside TrackPopupMenuEx (no return log),
         // or a hang after the menu returns (choice logged, action not).
-        tracing::info!(visible = launcher_visible, foreground_ok = foregrounded.as_bool(), x = point.x, y = point.y, "tray menu: showing");
+        tracing::debug!(visible = launcher_visible, foreground_ok = foregrounded.as_bool(), x = point.x, y = point.y, "tray menu: showing");
         // The windows 0.58 wrapper takes raw u32 flags and returns BOOL;
         // with TPM_RETURNCMD the chosen command id comes back in .0.
         let flags = TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0;
@@ -1864,16 +1864,16 @@ impl Supervisor {
                                 windows::Win32::Foundation::HWND(ptr as *mut core::ffi::c_void)
                             });
                             if let Some(hwnd) = hwnd {
-                                tracing::info!(visible = self.launcher_visible, "tray menu: right-click received");
+                                tracing::debug!(visible = self.launcher_visible, "tray menu: right-click received");
                                 match show_tray_menu(hwnd, self.launcher_visible) {
                                     TRAY_MENU_OPEN => {
-                                        tracing::info!("tray menu: Open selected");
+                                        tracing::debug!("tray menu: Open selected");
                                         if !self.launcher_visible {
                                             self.toggle_launcher_visible();
                                         }
                                     }
                                     TRAY_MENU_EXIT => {
-                                        tracing::info!("tray menu: Exit selected");
+                                        tracing::debug!("tray menu: Exit selected");
                                         if self.tray_added {
                                             remove_tray_icon(hwnd);
                                             self.tray_added = false;

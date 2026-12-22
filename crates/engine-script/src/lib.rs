@@ -2621,9 +2621,17 @@ fn spawn_file_watcher(state: Arc<ScriptState>, folder: PathBuf) {
             HANDLE(std::ptr::null_mut()),
         )
     };
-    let Ok(handle) = handle else {
-        tracing::warn!(target: "js", "watchFolder: cannot open folder {}", folder.display());
-        return;
+    let handle = match handle {
+        Ok(handle) => handle,
+        Err(e) => {
+            // Display without the \\?\ verbatim prefix (canonicalized
+            // paths read as noise); include the OS error, which the
+            // old warning discarded.
+            let shown = folder.display().to_string();
+            let shown = shown.strip_prefix(r"\\?\").unwrap_or(&shown).to_string();
+            tracing::warn!(target: "js", "watchFolder: cannot open folder {shown} ({e})");
+            return;
+        }
     };
     let handle_usize = handle.0 as usize;
     state

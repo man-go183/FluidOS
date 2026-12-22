@@ -30,19 +30,10 @@
 <div id="container"></div>
 <script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'pageerror', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
 <script>
-  // Dummy worker: Monaco works without real web workers for editing.
-  var workerCode = 'self.onmessage = function() {};';
-  var workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
-  window.MonacoEnvironment = {
-    getWorker: function () {
-      try {
-        return new Worker(workerUrl);
-      } catch (e) {
-        fluidosReport({ type: 'pageerror', message: 'getWorker failed: ' + e.message, source: '', lineno: 0 });
-        throw e;
-      }
-    }
-  };
+  // Real web workers: vs/base/worker/workerMain.js is vendored, so
+  // Monaco's default worker creation (loader-relative) finds it. The
+  // former dummy no-op worker caused unhandledrejection noise at
+  // ready time (worker RPC promises rejecting) — now gone.
   require.config({ paths: { vs: 'https://fluidos.local/vs' } });
   // NOTE: do NOT list vs/basic-languages/typescript/typescript here:
   // its factory synchronously requires vs/editor/editor.api, which

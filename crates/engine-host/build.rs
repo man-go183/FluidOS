@@ -22,12 +22,27 @@ fn run() -> Result<(), String> {
     if !icon.exists() {
         return Err(format!("icon not found at {}", icon.display()));
     }
+    // Compatibility manifest (supportedOS GUIDs only): stops the
+    // version lie — GetVersionEx/RtlGetVersion otherwise report 6.2
+    // on Windows 10/11, which leaks into the JS-visible osVersion.
+    // No dpiAwareness/trustInfo elements, so DPI/UAC behavior is
+    // unchanged from shipping without a manifest.
+    let manifest = manifest_dir.join("fluidos.manifest");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    if !manifest.exists() {
+        return Err(format!("manifest not found at {}", manifest.display()));
+    }
     let rc_exe = find_rc_exe().ok_or_else(|| "rc.exe not found".to_string())?;
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| "OUT_DIR unset".to_string())?);
     let rc_path = out_dir.join("fluidos.rc");
     let res_path = out_dir.join("fluidos.res");
-    // Resource statement: id 1 becomes the application icon.
-    let rc_text = format!("1 ICON \"{}\"\r\n", icon.display());
+    // Resource statements: id 1 ICON becomes the application icon;
+    // id 1 RT_MANIFEST is CREATEPROCESS_MANIFEST_RESOURCE_ID.
+    let rc_text = format!(
+        "1 ICON \"{}\"\r\n1 RT_MANIFEST \"{}\"\r\n",
+        icon.display(),
+        manifest.display()
+    );
     std::fs::write(&rc_path, rc_text).map_err(|e| format!("cannot write .rc file: {e}"))?;
     let status = std::process::Command::new(&rc_exe)
         .arg("/nologo")

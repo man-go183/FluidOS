@@ -147,23 +147,8 @@ fn build_environment_block(overrides: &[(String, String)]) -> Vec<u16> {
 /// Label a folder Low integrity so a low-integrity process can write
 /// there (experience storage). Raw advapi32 FFI: the windows 0.58
 /// crate does not surface `SetNamedSecurityInfoW`/`ConvertString...`.
-/// Crash-proof step marker: appended straight to a file (no
-/// buffering in between), so the last marker present identifies the
-/// call that crashed even though tracing lines may be lost buffered.
-fn label_step_file(path: &Path, marker: &str) {
-    use std::io::Write;
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    let file = parent.join("label-steps.txt");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
-        let _ = writeln!(f, "{marker} path={}", path.display());
-        let _ = f.flush();
-    }
-}
 
 fn label_one_integrity(path: &Path) -> Result<(), String> {
-    label_step_file(path, "enter");
     #[link(name = "advapi32")]
     extern "system" {
         fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -219,19 +204,12 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         if ok.as_bool() == false || descriptor.is_null() {
             return Err("ConvertStringSecurityDescriptorToSecurityDescriptorW failed".to_string());
         }
-        // STEP LOGS (temporary): confirm the proven-safe calls around
-        // the set calls. The crashing build's new calls (DACL
-        // extraction, DACL-only readback) were reverted; they return
-        // one at a time, each behind its own step log, on this base.
-        tracing::info!(step = "convert-ok", path = %path.display(), "label step");
-        label_step_file(path, "after-convert");
         // Locate the ACLs by parsing the self-relative descriptor's
         // own offset fields (Owner@4, Group@8, Sacl@12, Dacl@16),
         // bounds-checked against the converted length. The
         // GetSecurityDescriptorDacl/Sacl API calls crashed the
         // supervisor in build fa77c2f (log ended at convert-ok);
         // sbxshell likewise parses descriptor offsets itself.
-        label_step_file(path, "before-parse");
         let hdr = descriptor as *const u8;
         let read_u32 = |off: usize| {
             u32::from_ne_bytes([
@@ -243,10 +221,6 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         };
         let sacl_off = read_u32(12) as usize;
         let dacl_off = read_u32(16) as usize;
-        label_step_file(
-            path,
-            &format!("after-parse sacl_off={sacl_off} dacl_off={dacl_off} len={ret_len}"),
-        );
         if ret_len < 20
             || sacl_off == 0
             || dacl_off == 0
@@ -263,7 +237,6 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
         // calls so each result is observable: the combined 0x14 call
         // returned success yet writes were still denied (build
         // 9c92ba2), so we no longer trust a single combined return.
-        label_step_file(path, "before-dacl-set");
         let dacl_result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
@@ -273,8 +246,6 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             dacl_ptr,
             std::ptr::null(),
         );
-        label_step_file(path, &format!("after-dacl-set code={dacl_result}"));
-        label_step_file(path, "before-label-set");
         let label_result = SetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
@@ -284,9 +255,7 @@ fn label_one_integrity(path: &Path) -> Result<(), String> {
             std::ptr::null(),
             sacl_ptr,
         );
-        label_step_file(path, &format!("after-label-set code={label_result}"));
         let _ = LocalFree(descriptor);
-        tracing::info!(step = "set-calls-done", dacl = dacl_result, label = label_result, "label step");
         if dacl_result == 0 && label_result == 0 {
             Ok(())
         } else {
@@ -363,16 +332,13 @@ fn readback_sddl(path: &Path) -> String {
         .collect();
     unsafe {
         let mut descriptor: *mut c_void = std::ptr::null_mut();
-        // OWNER(1)|GROUP(2)|DACL(4)|SACL(8). On a standard user token
-        // the SACL part fails 1314 (no SeSecurityPrivilege) and this
-        // returns the failure string — graceful, as in build 8480a53.
-        // (The DACL-only variant arrived with the crashing build and
-        // is reintroduced separately, with step logs, once the crash
-        // call is identified.)
+        // OWNER(1)|GROUP(2)|DACL(4) only: requesting the SACL (8)
+        // fails 1314 on a standard user token (no SeSecurityPrivilege),
+        // which masked the DACL evidence this readback exists for.
         let result = GetNamedSecurityInfoW(
             PCWSTR(path_wide.as_ptr()),
             1,
-            0x1 | 0x2 | 0x4 | 0x8,
+            0x1 | 0x2 | 0x4,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -387,7 +353,7 @@ fn readback_sddl(path: &Path) -> String {
         let ok = ConvertSecurityDescriptorToStringSecurityDescriptorW(
             descriptor,
             1,
-            0x1 | 0x2,
+            0x1,
             &mut out,
         );
         if ok.as_bool() == false || out.is_null() {
@@ -565,14 +531,14 @@ pub fn spawn_restricted(
     env_overrides: &[(String, String)],
     cwd: &Path,
 ) -> Result<SandboxSpawn, String> {
-    // Bisect ladder (one build): desktop, env sorting (both ways) and
-    // label contiguity are already ruled out as the 0x80070057 cause.
-    // Try every remaining suspected parameter dimension, strongest
-    // sandbox first; first success wins and is logged by variant
-    // name. If all fail, the combined error names every result.
+    // Spawn ladder: "full-no-env" is the proven-working variant
+    // (the env-block "full" variant fails 0x80070057 on this path),
+    // so it goes first; the rest remain as fallbacks. First success
+    // wins and is logged by variant name; if all fail, the combined
+    // error names every result.
     let variants: [SpawnVariant; 11] = [
-        SpawnVariant { name: "full", token_flags_mode: 0, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
         SpawnVariant { name: "full-no-env", token_flags_mode: 0, use_label: true, use_env: false, inherit_handles: true, use_app_name: false },
+        SpawnVariant { name: "full", token_flags_mode: 0, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
         SpawnVariant { name: "no-label", token_flags_mode: 0, use_label: false, use_env: true, inherit_handles: true, use_app_name: false },
         SpawnVariant { name: "no-label-no-env", token_flags_mode: 0, use_label: false, use_env: false, inherit_handles: true, use_app_name: false },
         SpawnVariant { name: "lua-only", token_flags_mode: 1, use_label: true, use_env: true, inherit_handles: true, use_app_name: false },
