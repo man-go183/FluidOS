@@ -1613,7 +1613,7 @@ mod platform {
             let mut last_err = String::new();
             // Device variants: (label, driver type, create flags). 0x20 =
             // D3D11_CREATE_DEVICE_BGRA_SUPPORT.
-            let device_variants: [(&str, windows::Win32::Graphics::Direct3D11::D3D_DRIVER_TYPE, u32); 2] = [
+            let device_variants: [(&str, windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE, u32); 2] = [
                 ("plain", D3D_DRIVER_TYPE_HARDWARE, 0),
                 ("bgra", D3D_DRIVER_TYPE_HARDWARE, 0x20),
             ];
@@ -1701,7 +1701,7 @@ mod platform {
                 let mut warp_ctx: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> = None;
                 let warp_created = windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
                     None,
-                    windows::Win32::Graphics::Direct3D11::D3D_DRIVER_TYPE_WARP,
+                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
                     windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
                     windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
                     Some(&[D3D_FEATURE_LEVEL_11_0]),
