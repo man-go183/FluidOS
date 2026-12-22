@@ -3949,10 +3949,15 @@ fn windows_system_dark() -> bool {
     }
 }
 
-/// Force the editor caption to the effective theme (dark/light)
-/// regardless of the Windows personalization setting.
+/// Force a window caption to the effective theme (dark/light)
+/// regardless of the Windows personalization setting. The frame
+/// refresh matters: changing the DWM attribute alone does not
+/// repaint the caption until a resize/reopen forces it.
 fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    };
     let value: i32 = if dark { 1 } else { 0 };
     unsafe {
         let _ = DwmSetWindowAttribute(
@@ -3960,6 +3965,15 @@ fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
+        );
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
         );
     }
 }
@@ -5195,7 +5209,9 @@ unsafe extern "system" fn editor_proc(
                         }
                     }
                 }
-                LRESULT(0)
+                // Pass through to DefWindowProc so default system-
+                // settings handling (including frame refresh) runs.
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             0x0010 => {
                 // WM_CLOSE
