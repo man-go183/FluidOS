@@ -3693,21 +3693,23 @@ unsafe fn editor_state(hwnd: windows::Win32::Foundation::HWND) -> Option<&'stati
 fn editor_set_native_visible(hwnd: windows::Win32::Foundation::HWND, visible: bool) {
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, ShowWindow, SW_HIDE, SW_SHOW};
     let cmd = if visible { SW_SHOW } else { SW_HIDE };
-    for id in [
-        IDC_FILELIST,
-        IDC_EDIT,
-        IDC_STATUS,
-        IDC_SAVE,
-        IDC_RUN,
-        IDC_CLOSE,
-        IDC_NAMEEDIT,
-        IDC_NEWFILE,
-        IDC_RENAMEFILE,
-        IDC_DELETEFILE,
-        IDC_CONSOLE,
-    ] {
-        if let Ok(ctrl) = GetDlgItem(hwnd, id) {
-            let _ = ShowWindow(ctrl, cmd);
+    unsafe {
+        for id in [
+            IDC_FILELIST,
+            IDC_EDIT,
+            IDC_STATUS,
+            IDC_SAVE,
+            IDC_RUN,
+            IDC_CLOSE,
+            IDC_NAMEEDIT,
+            IDC_NEWFILE,
+            IDC_RENAMEFILE,
+            IDC_DELETEFILE,
+            IDC_CONSOLE,
+        ] {
+            if let Ok(ctrl) = GetDlgItem(hwnd, id) {
+                let _ = ShowWindow(ctrl, cmd);
+            }
         }
     }
 }
@@ -4124,12 +4126,14 @@ fn editor_request_restart(state: &EditorState) {
     }
     if state.launcher_hwnd != 0 {
         let launcher = HWND(state.launcher_hwnd as *mut core::ffi::c_void);
-        let _ = PostMessageW(
-            launcher,
-            APP_MESSAGE,
-            WPARAM(APP_CODE_EDITOR_RUN as usize),
-            LPARAM(0),
-        );
+        let _ = unsafe {
+            PostMessageW(
+                launcher,
+                APP_MESSAGE,
+                WPARAM(APP_CODE_EDITOR_RUN as usize),
+                LPARAM(0),
+            )
+        };
     }
 }
 

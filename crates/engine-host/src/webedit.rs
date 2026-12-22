@@ -189,7 +189,7 @@ fn create_inner(
                                 slot.push(value.clone());
                             }
                             let _ = windows60::Win32::UI::WindowsAndMessaging::PostMessageW(
-                                HWND60(parent_raw as *mut std::ffi::c_void),
+                                Some(HWND60(parent_raw as *mut std::ffi::c_void)),
                                 WM_EDITOR_WEB,
                                 windows60::Win32::Foundation::WPARAM(0),
                                 windows60::Win32::Foundation::LPARAM(0),
