@@ -4842,40 +4842,50 @@ unsafe extern "system" fn editor_proc(
                     };
                     if dis.CtlID == IDC_LOADING as u32 {
                         use windows::Win32::Graphics::Gdi::{
-                            Chord, Ellipse, FillRect, HBRUSH, HGDIOBJ, SelectObject,
+                            FillRect, GetStockObject, Polygon, SelectObject, HBRUSH, HGDIOBJ, NULL_PEN,
                         };
+                        use windows::Win32::Foundation::POINT;
                         let dc = dis.hDC;
                         let rc = dis.rcItem;
                         let cx = (rc.left + rc.right) / 2;
                         let cy = (rc.top + rc.bottom) / 2;
                         let r = 23i32;
+                        let inner = r - 6;
+                        // Ring segment as one filled polygon: outer arc sweeping
+                        // 270 degrees from the current angle, then back along the
+                        // inner arc. (The old Chord + Ellipse hole-punch drew
+                        // default-pen outlines and never filled the middle.)
+                        let start = state.loading_angle as f64;
+                        let steps = 45i32;
+                        let mut pts: Vec<POINT> = Vec::with_capacity((steps * 2 + 2) as usize);
+                        for i in 0..=steps {
+                            let a = (start + i as f64 * 6.0).to_radians();
+                            pts.push(POINT {
+                                x: (cx as f64 + a.cos() * r as f64) as i32,
+                                y: (cy as f64 + a.sin() * r as f64) as i32,
+                            });
+                        }
+                        for i in (0..=steps).rev() {
+                            let a = (start + i as f64 * 6.0).to_radians();
+                            pts.push(POINT {
+                                x: (cx as f64 + a.cos() * inner as f64) as i32,
+                                y: (cy as f64 + a.sin() * inner as f64) as i32,
+                            });
+                        }
                         unsafe {
                             let _ = FillRect(
                                 dc,
                                 &rc,
                                 HBRUSH(state.brush_sidebar as *mut core::ffi::c_void),
                             );
-                            let rad = |deg: f64| {
-                                let a = deg.to_radians();
-                                (
-                                    (cx as f64 + a.cos() * r as f64) as i32,
-                                    (cy as f64 + a.sin() * r as f64) as i32,
-                                )
-                            };
-                            let (x1, y1) = rad(state.loading_angle as f64);
-                            let (x2, y2) = rad(state.loading_angle as f64 + 270.0);
-                            let prev = SelectObject(
+                            let prev_brush = SelectObject(
                                 dc,
                                 HGDIOBJ(state.brush_spinner as *mut core::ffi::c_void),
                             );
-                            let _ = Chord(dc, cx - r, cy - r, cx + r, cy + r, x1, y1, x2, y2);
-                            let inner = r - 6;
-                            let _ = SelectObject(
-                                dc,
-                                HGDIOBJ(state.brush_sidebar as *mut core::ffi::c_void),
-                            );
-                            let _ = Ellipse(dc, cx - inner, cy - inner, cx + inner, cy + inner);
-                            let _ = SelectObject(dc, prev);
+                            let prev_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                            let _ = Polygon(dc, &pts);
+                            let _ = SelectObject(dc, prev_pen);
+                            let _ = SelectObject(dc, prev_brush);
                         }
                     }
                 }
