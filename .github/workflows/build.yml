@@ -24,13 +24,13 @@ jobs:
       - name: Build release exe
         run: cargo build --release --workspace
 
-      - name: Package artifact (exe + image + README + Experiences folder)
+      - name: Package artifact (exe + assets incl. Monaco editor + README + Experiences folder)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path artifact/assets
           New-Item -ItemType Directory -Force -Path artifact/Experiences
           Copy-Item target/release/fluidos.exe artifact/
-          Copy-Item assets/test.jpg artifact/assets/
+          Copy-Item assets/* artifact/assets/ -Recurse
           Copy-Item README.md artifact/
 
       - name: Upload artifact

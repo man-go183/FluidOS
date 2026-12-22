@@ -3526,9 +3526,16 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         // WebView2/Monaco surface over the (hidden) native edit area.
         // Any failure leaves the RichEdit path fully intact.
         let monaco_dir = exe_dir().join("assets").join("monaco");
-        let want_web = prefer_web
-            && !matches!(std::env::var("FLUIDOS_EDITOR").as_deref(), Ok("richedit"))
-            && monaco_dir.join("index.html").exists();
+        let editor_env = std::env::var("FLUIDOS_EDITOR").unwrap_or_default();
+        let monaco_exists = monaco_dir.join("index.html").exists();
+        tracing::info!(
+            prefer_web,
+            editor_env = %editor_env,
+            monaco_dir = %monaco_dir.display(),
+            monaco_exists,
+            "editor: web gate"
+        );
+        let want_web = prefer_web && editor_env != "richedit" && monaco_exists;
         if want_web {
             match webedit::try_create(hwnd.0 as usize, 252, 16, 640, 520, &monaco_dir) {
                 Ok(editor) => {
