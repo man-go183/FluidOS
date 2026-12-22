@@ -58,6 +58,12 @@ fn run() -> Result<(), String> {
         return Err("rc.exe produced no .res file".to_string());
     }
     println!("cargo:rustc-link-arg={}", res_path.display());
+    // Visible in the Actions build log: proves (or refutes) that the
+    // icon+manifest resources actually embedded on CI.
+    println!(
+        "cargo:warning=FluidOS resources embedded (icon+manifest) from {}",
+        res_path.display()
+    );
     Ok(())
 }
 

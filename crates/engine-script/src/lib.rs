@@ -1017,6 +1017,18 @@ fn is_elevated() -> Result<bool, String> {
 }
 
 fn os_version_string() -> Result<String, String> {
+    // Registry first: GetVersionExW/RtlGetVersion apply the version
+    // lie (6.2) to apps without a Win10+ compatibility manifest, and
+    // the embedded manifest alone proved unreliable here. The
+    // CurrentVersion key always holds the true numbers.
+    const CV: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    let major = registry_read_string("HKLM", CV, "CurrentMajorVersionNumber");
+    let minor = registry_read_string("HKLM", CV, "CurrentMinorVersionNumber");
+    let build = registry_read_string("HKLM", CV, "CurrentBuildNumber");
+    if let (Ok(major), Ok(minor), Ok(build)) = (major, minor, build) {
+        let csd = registry_read_string("HKLM", CV, "DisplayVersion").unwrap_or_default();
+        return Ok(format!("{major}.{minor}.{build} {csd}").trim().to_string());
+    }
     use windows::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
     let mut info = OSVERSIONINFOW::default();
     info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
@@ -2153,7 +2165,34 @@ fn brightness_set_wmi(level: u32) -> Result<(), String> {
     let in_sig = in_sig.ok_or_else(|| "WMI method has no in-signature".to_string())?;
     let params = unsafe { in_sig.SpawnInstance(0) }
         .map_err(|e| format!("WMI SpawnInstance(WmiSetBrightness): {e}"))?;
-    let timeout = windows_core::VARIANT::from(1u32);
+    // Log the declared CIMTYPE of each in-parameter (spawned props are
+    // null; Get reports the class-declared type). This settles any
+    // variant-type mismatch at Put time with evidence, not guesses.
+    for prop in ["Timeout", "Brightness"] {
+        let wide_name = wide(prop);
+        let mut declared: i32 = 0;
+        let mut current: windows_core::VARIANT = unsafe { std::mem::zeroed() };
+        match unsafe {
+            params.Get(
+                windows_core::PCWSTR(wide_name.as_ptr()),
+                0,
+                &mut current,
+                Some(&mut declared),
+                None,
+            )
+        } {
+            Ok(()) => tracing::info!(prop, cimtype = declared, "wmi: declared set param type"),
+            Err(e) => tracing::warn!(
+                prop,
+                code = e.code().0,
+                "wmi: declared set param type read failed"
+            ),
+        }
+    }
+    // VT_I4 for Timeout: the documented WmiSetBrightness sample uses
+    // VT_I4 for this CIM_UINT32 method parameter; VT_UI4 Put returns
+    // 0x80041005 (type mismatch) with this provider.
+    let timeout = windows_core::VARIANT::from(1i32);
     let brightness = windows_core::VARIANT::from(level);
     unsafe {
         params
