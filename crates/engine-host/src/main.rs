@@ -4838,7 +4838,7 @@ unsafe extern "system" fn editor_proc(
                 if let Some(state) = editor_state(hwnd) {
                     let dis = unsafe {
                         &*(lparam.0
-                            as *const windows::Win32::UI::WindowsAndMessaging::DRAWITEMSTRUCT)
+                            as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT)
                     };
                     if dis.ctlID == IDC_LOADING as u32 {
                         use windows::Win32::Graphics::Gdi::{
@@ -5033,7 +5033,7 @@ unsafe extern "system" fn editor_proc(
                             state.loading_angle = (state.loading_angle + 12) % 360;
                             let spin = GetDlgItem(hwnd, IDC_LOADING).unwrap_or_default();
                             if !spin.0.is_null() {
-                                let _ = windows::Win32::UI::WindowsAndMessaging::InvalidateRect(
+                                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
                                     spin, None, false,
                                 );
                             }
