@@ -853,7 +853,7 @@ fn confirm_sandbox_off() -> bool {
     };
     unsafe {
         MessageBoxW(
-            None::<windows::Win32::Foundation::HWND>,
+            windows::Win32::Foundation::HWND(std::ptr::null_mut()),
             windows_core::w!("Turn OFF the sandbox for this experience?\n\nIt will run with FULL access to your Windows account, like any app you run yourself.\nFile and registry writes stay blocked until you enable the Write toggle."),
             windows_core::w!("FluidOS - sandbox off"),
             MB_OKCANCEL | MB_ICONWARNING,
