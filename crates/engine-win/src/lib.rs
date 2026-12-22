@@ -1571,34 +1571,6 @@ mod platform {
     fn try_create_dcomp(state: &mut NativeWindow) -> Result<ID2D1RenderTarget, String> {
         unsafe {
             use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-            let mut device_opt: Option<ID3D11Device> = None;
-            let mut context_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> =
-                None;
-            windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
-                windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device_opt),
-                None,
-                Some(&mut context_opt),
-            )
-            .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
-            let d3d_device = device_opt.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
-            // Environment probe (observation only): if every swap-chain
-            // attempt below fails, these fields identify the adapter/driver
-            // class responsible instead of another guess round.
-            let adapter_probe = d3d_device
-                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
-                .and_then(|d| d.GetAdapter())
-                .and_then(|a| a.GetDesc())
-                .map(|d| (String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string(), d.VendorId, d.DeviceId, d.DedicatedVideoMemory));
-            match &adapter_probe {
-                Ok((name, vendor, device, vram)) => tracing::info!(adapter = %name, vendor_id = *vendor, device_id = *device, dedicated_vram_mb = *vram / 1048576, "DComp device probe"),
-                Err(e) => tracing::warn!(error = %e, "DComp adapter probe failed"),
-            }
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()
                 .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
             let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
@@ -1608,42 +1580,163 @@ mod platform {
             desc.SampleDesc.Count = 1;
             desc.SampleDesc.Quality = 0;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            desc.BufferCount = 2;
-            desc.Scaling = DXGI_SCALING_NONE;
-            // DComp visuals only accept swap chains created for composition.
-            // Flip-model effects need a WDDM 1.2+ driver; older drivers reject
-            // them with DXGI_ERROR_INVALID_CALL (observed 0x887A0001 here while
-            // the desc values were textbook), so try a logged ladder and use
-            // the first effect/alpha combination the driver accepts.
-            let attempts: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE); 4] = [
-                ("flip-sequential+premultiplied", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
-                ("sequential+premultiplied", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
-                ("discard+premultiplied", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED),
-                ("discard+unspecified", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED),
+            // Exhaustive diagnosis in ONE build: every axis that stayed
+            // constant across the earlier all-fail runs (scaling, buffer
+            // count, device BGRA_SUPPORT flag) is varied here together with
+            // effect/alpha, each attempt logged. First success wins and is
+            // recorded in full below. If all hardware attempts fail, a WARP
+            // probe separates "our parameters" from "this driver".
+            let premult = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            let unspec = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED;
+            let effects: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE); 8] = [
+                ("flip-sequential", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult),
+                ("flip-discard", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD, premult),
+                ("sequential", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, premult),
+                ("discard", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, premult),
+                ("flip-sequential-unspec", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, unspec),
+                ("flip-discard-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD, unspec),
+                ("sequential-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, unspec),
+                ("discard-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, unspec),
             ];
-            let mut swapchain_opt = None;
-            let mut used_attempt = "";
+            let scalings: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SCALING); 2] = [
+                ("stretch", windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH),
+                ("none", windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE),
+            ];
+            let mut chosen: Option<(ID3D11Device, windows::Win32::Graphics::Dxgi::IDXGISwapChain1)> = None;
+            let mut used_attempt = String::new();
+            let mut used_device = "";
             let mut used_effect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            let mut used_alpha = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            let mut used_alpha = premult;
+            let mut used_scaling = windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE;
+            let mut used_buffers: u32 = 2;
+            let mut fail_count = 0u32;
             let mut last_err = String::new();
-            for (name, effect, alpha) in attempts {
-                desc.SwapEffect = effect;
-                desc.AlphaMode = alpha;
-                match dxgi_factory.CreateSwapChainForComposition(&d3d_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>) {
-                    Ok(sc) => {
-                        swapchain_opt = Some(sc);
-                        used_attempt = name;
-                        used_effect = effect;
-                        used_alpha = alpha;
-                        break;
-                    }
+            // Device variants: (label, driver type, create flags). 0x20 =
+            // D3D11_CREATE_DEVICE_BGRA_SUPPORT.
+            let device_variants: [(&str, windows::Win32::Graphics::Direct3D11::D3D_DRIVER_TYPE, u32); 2] = [
+                ("plain", D3D_DRIVER_TYPE_HARDWARE, 0),
+                ("bgra", D3D_DRIVER_TYPE_HARDWARE, 0x20),
+            ];
+            for (dev_name, driver_type, flags) in device_variants {
+                if chosen.is_some() {
+                    break;
+                }
+                let mut device_opt: Option<ID3D11Device> = None;
+                let mut context_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> = None;
+                let created = windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+                    None,
+                    driver_type,
+                    windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                    windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(flags),
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                );
+                let d3d_device = match created {
+                    Ok(()) => match device_opt {
+                        Some(d) => d,
+                        None => {
+                            tracing::warn!(device = dev_name, "DComp device variant returned no device");
+                            continue;
+                        }
+                    },
                     Err(e) => {
-                        last_err = format!("attempt {name}: {e} (w={} h={} fmt={} count={} usage={} buffers={} scaling={} effect={} alpha={})", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count, desc.BufferUsage.0, desc.BufferCount, desc.Scaling.0, effect.0, alpha.0);
-                        tracing::warn!(attempt = name, error = %e, w = desc.Width, h = desc.Height, "DComp swap chain attempt failed");
+                        tracing::warn!(device = dev_name, error = %e, "DComp device variant creation failed");
+                        continue;
+                    }
+                };
+                let adapter_probe = d3d_device
+                    .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                    .and_then(|d| d.GetAdapter())
+                    .and_then(|a| a.GetDesc())
+                    .map(|d| (String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string(), d.VendorId, d.DeviceId, d.DedicatedVideoMemory));
+                match &adapter_probe {
+                    Ok((name, vendor, device, vram)) => tracing::info!(device = dev_name, adapter = %name, vendor_id = *vendor, device_id = *device, dedicated_vram_mb = *vram / 1048576, "DComp device probe"),
+                    Err(e) => tracing::warn!(device = dev_name, error = %e, "DComp adapter probe failed"),
+                }
+                for (eff_name, effect, alpha) in effects {
+                    for (sc_name, scaling) in scalings {
+                        for buffers in [2u32, 1u32] {
+                            if chosen.is_some() {
+                                break;
+                            }
+                            desc.SwapEffect = effect;
+                            desc.AlphaMode = alpha;
+                            desc.Scaling = scaling;
+                            desc.BufferCount = buffers;
+                            let combo = format!("{eff_name}+{sc_name}+b{buffers}");
+                            match dxgi_factory.CreateSwapChainForComposition(&d3d_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>) {
+                                Ok(sc) => {
+                                    used_attempt = combo;
+                                    used_device = dev_name;
+                                    used_effect = effect;
+                                    used_alpha = alpha;
+                                    used_scaling = scaling;
+                                    used_buffers = buffers;
+                                    chosen = Some((d3d_device.clone(), sc));
+                                }
+                                Err(e) => {
+                                    fail_count += 1;
+                                    last_err = format!("attempt {dev_name}/{combo}: {e} (w={} h={} fmt={} count={} usage={} buffers={} scaling={} effect={} alpha={})", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count, desc.BufferUsage.0, buffers, scaling.0, effect.0, alpha.0);
+                                    tracing::warn!(device = dev_name, attempt = %combo, error = %e, effect = effect.0, alpha = alpha.0, scaling = scaling.0, buffers = buffers, "DComp swap chain attempt failed");
+                                }
+                            }
+                        }
+                        if chosen.is_some() {
+                            break;
+                        }
+                    }
+                    if chosen.is_some() {
+                        break;
                     }
                 }
             }
-            let swapchain = swapchain_opt.ok_or_else(|| format!("CreateSwapChainForComposition failed on all attempts; last: {last_err}"))?;
+            if chosen.is_none() {
+                // WARP diagnostic only (result logged, never used for
+                // rendering): separates wrong parameters from a driver that
+                // rejects swap-chain creation outright.
+                let mut warp_opt: Option<ID3D11Device> = None;
+                let mut warp_ctx: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> = None;
+                let warp_created = windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+                    None,
+                    windows::Win32::Graphics::Direct3D11::D3D_DRIVER_TYPE_WARP,
+                    windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                    windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
+                    Some(&[D3D_FEATURE_LEVEL_11_0]),
+                    D3D11_SDK_VERSION,
+                    Some(&mut warp_opt),
+                    None,
+                    Some(&mut warp_ctx),
+                );
+                match warp_created {
+                    Err(e) => tracing::warn!(error = %e, "DComp WARP probe device creation failed"),
+                    Ok(()) => {
+                        if let Some(warp_device) = warp_opt {
+                            let warp_attempts: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE, windows::Win32::Graphics::Dxgi::DXGI_SCALING, u32); 4] = [
+                                ("flip-sequential+none+b2+premult", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE, 2),
+                                ("flip-sequential+stretch+b2+premult", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
+                                ("discard+stretch+b2+premult", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
+                                ("discard+stretch+b2+unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, unspec, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
+                            ];
+                            for (name, effect, alpha, scaling, buffers) in warp_attempts {
+                                desc.SwapEffect = effect;
+                                desc.AlphaMode = alpha;
+                                desc.Scaling = scaling;
+                                desc.BufferCount = buffers;
+                                match dxgi_factory.CreateSwapChainForComposition(&warp_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>) {
+                                    Ok(_) => tracing::info!(attempt = name, "DComp WARP probe attempt succeeded (diagnostic only)"),
+                                    Err(e) => tracing::warn!(attempt = name, error = %e, "DComp WARP probe attempt failed"),
+                                }
+                            }
+                        } else {
+                            tracing::warn!("DComp WARP probe returned no device");
+                        }
+                    }
+                }
+            }
+            let (d3d_device, swapchain) = chosen.ok_or_else(|| format!("CreateSwapChainForComposition failed on all hardware attempts ({fail_count} failures); last: {last_err}"))?;
             let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
@@ -1677,7 +1770,7 @@ mod platform {
                 d2d_factory,
             });
             let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
-            tracing::info!(hwnd = state.hwnd.0 as isize, attempt = used_attempt, effect = used_effect.0, alpha = used_alpha.0, "DirectComposition render target created");
+            tracing::info!(hwnd = state.hwnd.0 as isize, attempt = %used_attempt, device = used_device, effect = used_effect.0, alpha = used_alpha.0, scaling = used_scaling.0, buffers = used_buffers, failures_before = fail_count, "DirectComposition render target created");
             state.dcomp = Some(surface);
             Ok(render_target)
         }
