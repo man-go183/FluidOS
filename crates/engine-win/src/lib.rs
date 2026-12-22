@@ -1587,6 +1587,18 @@ mod platform {
             )
             .map_err(|e| format!("D3D11CreateDevice failed: {e}"))?;
             let d3d_device = device_opt.ok_or_else(|| "D3D11CreateDevice returned no device".to_string())?;
+            // Environment probe (observation only): if every swap-chain
+            // attempt below fails, these fields identify the adapter/driver
+            // class responsible instead of another guess round.
+            let adapter_probe = d3d_device
+                .cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>()
+                .and_then(|d| d.GetAdapter())
+                .and_then(|a| a.GetDesc())
+                .map(|d| (String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string(), d.VendorId, d.DeviceId, d.DedicatedVideoMemory));
+            match &adapter_probe {
+                Ok((name, vendor, device, vram)) => tracing::info!(adapter = %name, vendor_id = *vendor, device_id = *device, dedicated_vram_mb = *vram / 1048576, "DComp device probe"),
+                Err(e) => tracing::warn!(error = %e, "DComp adapter probe failed"),
+            }
             let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()
                 .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
             let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
