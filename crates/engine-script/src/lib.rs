@@ -2643,7 +2643,10 @@ fn toast_show(title: &str, body: &str) -> bool {
     // factory rejects them (0x80073D54). The supported desktop path is
     // an explicit process AUMID (registered in HKCU by the supervisor)
     // plus a notifier created from the current process identity.
-    let _ = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows_core::w!("FluidOS")) };
+    match unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows_core::w!("FluidOS")) } {
+        Ok(()) => tracing::info!("toast: explicit AUMID set ok"),
+        Err(e) => tracing::warn!(code = e.code().0, "toast: SetCurrentProcessExplicitAppUserModelID failed"),
+    }
     let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from("FluidOS")) {
         Ok(n) => n,
         Err(e1) => {
