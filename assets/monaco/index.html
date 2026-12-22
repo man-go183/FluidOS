@@ -44,7 +44,11 @@
     }
   };
   require.config({ paths: { vs: 'https://fluidos.local/vs' } });
-  require(['vs/editor/editor.main', 'vs/basic-languages/typescript/typescript'], function () {
+  // NOTE: do NOT list vs/basic-languages/typescript/typescript here:
+  // its factory synchronously requires vs/editor/editor.api, which
+  // races the parallel editor.main load ("first mention" error). The
+  // bundle's language contribution loads it lazily on first use.
+  require(['vs/editor/editor.main'], function () {
     var editor = monaco.editor.create(document.getElementById('container'), {
       value: '',
       language: 'javascript',
