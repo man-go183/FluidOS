@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>FluidOS Editor</title>
+<link rel="stylesheet" href="vs/editor/editor.main.css">
 <style>
   html, body, #container { margin: 0; height: 100%; width: 100%; background: #1e1e29; }
 </style>
@@ -11,6 +12,22 @@
 <div id="container"></div>
 <script src="https://fluidos.local/vs/loader.js"></script>
 <script>
+  // Report page errors to the host log (diagnostics): if Monaco never
+  // becomes ready and no pageerror arrives either, the failure is in
+  // script loading itself (loader/virtual-host), not page JS.
+  function fluidosReport(obj) {
+    try {
+      if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage(JSON.stringify(obj));
+      }
+    } catch (e) {}
+  }
+  window.addEventListener('error', function (e) {
+    fluidosReport({ type: 'pageerror', message: String(e.message || 'unknown'), source: e.filename || '', lineno: e.lineno || 0 });
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    fluidosReport({ type: 'pageerror', message: 'unhandledrejection: ' + String(e.reason && e.reason.message ? e.reason.message : e.reason), source: '', lineno: 0 });
+  });
   // Dummy worker: Monaco works without real web workers for editing.
   var workerCode = 'self.onmessage = function() {};';
   var workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
@@ -47,6 +64,7 @@
       }
     });
     window.__fluidosReady = true;
+    fluidosReport({ type: 'ready' });
     if (window.__fluidosPending) {
       var p = window.__fluidosPending;
       window.__fluidosPending = null;

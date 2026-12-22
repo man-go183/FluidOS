@@ -164,9 +164,26 @@ fn create_inner(
                         if let Ok(value) =
                             serde_json::from_str::<serde_json::Value>(&message.to_string())
                         {
-                            if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
-                                if let Ok(mut slot) = content_clone.lock() {
-                                    *slot = text.to_string();
+                            match value.get("type").and_then(|v| v.as_str()) {
+                                Some("ready") => {
+                                    tracing::info!(
+                                        "editor: Monaco ready (page signalled __fluidosReady)"
+                                    );
+                                }
+                                Some("pageerror") => {
+                                    tracing::warn!(
+                                        message = %value.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+                                        source = %value.get("source").and_then(|v| v.as_str()).unwrap_or(""),
+                                        lineno = %value.get("lineno").and_then(|v| v.as_u64()).unwrap_or(0),
+                                        "editor: page error"
+                                    );
+                                }
+                                _ => {
+                                    if let Some(text) = value.get("text").and_then(|v| v.as_str()) {
+                                        if let Ok(mut slot) = content_clone.lock() {
+                                            *slot = text.to_string();
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -178,6 +195,40 @@ fn create_inner(
         )?;
     }
     let _ = token; // handler lives as long as the webview
+
+    // Navigation diagnostics: distinguishes page-load failure (virtual
+    // host mapping / file missing) from in-page JS failure (pageerror
+    // reports / missing ready signal).
+    let mut nav_token: i64 = 0;
+    unsafe {
+        webview.add_NavigationCompleted(
+            &NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
+                match args {
+                    Some(args) => {
+                        let mut success = windows60::Win32::Foundation::BOOL(0);
+                        unsafe {
+                            let _ = args.IsSuccess(&mut success);
+                        }
+                        let mut status = COREWEBVIEW2_WEB_ERROR_STATUS(0);
+                        unsafe {
+                            let _ = args.WebErrorStatus(&mut status);
+                        }
+                        tracing::info!(
+                            success = success.0 != 0,
+                            web_error_status = status.0,
+                            "editor: navigation completed"
+                        );
+                    }
+                    None => {
+                        tracing::info!("editor: navigation completed (no args)");
+                    }
+                }
+                Ok(())
+            })),
+            &mut nav_token,
+        )?;
+    }
+    let _ = nav_token;
 
     // Leak the COM smart pointers into raw storage (released in shutdown).
     let controller_raw = controller.as_raw() as usize;
