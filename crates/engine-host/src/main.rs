@@ -4840,7 +4840,7 @@ unsafe extern "system" fn editor_proc(
                         &*(lparam.0
                             as *const windows::Win32::UI::Controls::DRAWITEMSTRUCT)
                     };
-                    if dis.ctlID == IDC_LOADING as u32 {
+                    if dis.CtlID == IDC_LOADING as u32 {
                         use windows::Win32::Graphics::Gdi::{
                             Chord, Ellipse, FillRect, HBRUSH, HGDIOBJ, SelectObject,
                         };
