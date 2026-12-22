@@ -7,14 +7,10 @@
 <style>
   html, body, #container { margin: 0; height: 100%; width: 100%; background: #1e1e29; }
 </style>
-</head>
-<body>
-<div id="container"></div>
-<script src="https://fluidos.local/vs/loader.js"></script>
 <script>
-  // Report page errors to the host log (diagnostics): if Monaco never
-  // becomes ready and no pageerror arrives either, the failure is in
-  // script loading itself (loader/virtual-host), not page JS.
+  // Diagnostics channel to the host log. Defined BEFORE loader.js so
+  // even a loader load failure is reported. If neither a probe nor a
+  // pageerror arrives, this inline script itself did not run.
   function fluidosReport(obj) {
     try {
       if (window.chrome && window.chrome.webview) {
@@ -28,11 +24,24 @@
   window.addEventListener('unhandledrejection', function (e) {
     fluidosReport({ type: 'pageerror', message: 'unhandledrejection: ' + String(e.reason && e.reason.message ? e.reason.message : e.reason), source: '', lineno: 0 });
   });
+</script>
+</head>
+<body>
+<div id="container"></div>
+<script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'pageerror', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
+<script>
   // Dummy worker: Monaco works without real web workers for editing.
   var workerCode = 'self.onmessage = function() {};';
   var workerUrl = URL.createObjectURL(new Blob([workerCode], { type: 'text/javascript' }));
   window.MonacoEnvironment = {
-    getWorker: function () { return new Worker(workerUrl); }
+    getWorker: function () {
+      try {
+        return new Worker(workerUrl);
+      } catch (e) {
+        fluidosReport({ type: 'pageerror', message: 'getWorker failed: ' + e.message, source: '', lineno: 0 });
+        throw e;
+      }
+    }
   };
   require.config({ paths: { vs: 'https://fluidos.local/vs' } });
   require(['vs/editor/editor.main', 'vs/basic-languages/typescript/typescript'], function () {
@@ -70,7 +79,15 @@
       window.__fluidosPending = null;
       window.fluidosSetContent(p[0], p[1]);
     }
+  }, function (err) {
+    fluidosReport({
+      type: 'pageerror',
+      message: 'require failed: ' + String(err && err.message ? err.message : err),
+      source: (err && err.requireModules ? err.requireModules.join(',') : ''),
+      lineno: 0
+    });
   });
+  fluidosReport({ type: 'probe', hasRequire: typeof require, hasMonaco: typeof monaco });
 </script>
 </body>
 </html>

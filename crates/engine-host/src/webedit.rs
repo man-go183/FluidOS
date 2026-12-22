@@ -161,8 +161,18 @@ fn create_inner(
                     let mut message = windows60::core::PWSTR(std::ptr::null_mut());
                     if args.WebMessageAsJson(&mut message).is_ok() {
                         let message = CoTaskMemPWSTR::from(message);
-                        if let Ok(value) =
-                            serde_json::from_str::<serde_json::Value>(&message.to_string())
+                        // The page postMessages a JSON *string*, so
+                        // WebMessageAsJson yields a quoted JSON string;
+                        // unwrap one level before reading fields.
+                        let parsed = serde_json::from_str::<serde_json::Value>(&message.to_string());
+                        let value = match parsed {
+                            Ok(serde_json::Value::String(inner)) => {
+                                serde_json::from_str::<serde_json::Value>(&inner)
+                                    .unwrap_or(serde_json::Value::Null)
+                            }
+                            Ok(v) => v,
+                            Err(_) => serde_json::Value::Null,
+                        };
                         {
                             match value.get("type").and_then(|v| v.as_str()) {
                                 Some("ready") => {
@@ -176,6 +186,13 @@ fn create_inner(
                                         source = %value.get("source").and_then(|v| v.as_str()).unwrap_or(""),
                                         lineno = %value.get("lineno").and_then(|v| v.as_u64()).unwrap_or(0),
                                         "editor: page error"
+                                    );
+                                }
+                                Some("probe") => {
+                                    tracing::warn!(
+                                        has_require = %value.get("hasRequire").and_then(|v| v.as_str()).unwrap_or(""),
+                                        has_monaco = %value.get("hasMonaco").and_then(|v| v.as_str()).unwrap_or(""),
+                                        "editor: page probe (inline script ran, Monaco not yet loaded)"
                                     );
                                 }
                                 _ => {
