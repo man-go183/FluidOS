@@ -122,8 +122,9 @@ undocumented `IPolicyConfig` COM interface — deliberately not exposed).
 
 ## Permissions (capability toggles)
 
-All 18 toggles live in the launcher per experience and persist in
-`data/<experience>/permissions.json`. Mapping:
+All 18 capability toggles live in the launcher per experience and persist in
+`data/<experience>/permissions.json`, plus two header-row chips (see below).
+Mapping:
 
 | Toggle | APIs |
 |---|---|
@@ -145,6 +146,8 @@ All 18 toggles live in the launcher per experience and persist in
 | `brightness` | `brightness`, `setBrightness` |
 | `wifi` | `wifi`, `wifiConnect` |
 | `devices` | `printers`, `bluetoothDevices` |
+| Sandbox (per-experience chip) | launch token: ON = restricted Low-integrity sandbox (default); OFF = full-user token with Job limits (confirmation required; explicit per-experience choice wins over the Settings default) |
+| Write files (chip, default OFF) | `writeFile`, `registryWriteString` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
 
 ## Settings, profiling, sandbox (launcher)
 

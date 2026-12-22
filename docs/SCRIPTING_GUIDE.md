@@ -51,7 +51,11 @@ in the launcher and click the toggle chips under the list. Toggles persist
 per experience in `data/<experience>/permissions.json` and apply equally
 to folder and single-file experiences. Calling a gated API with its
 toggle off throws an error naming the capability — that's the signal to
-flip the toggle, not a bug.
+flip the toggle, not a bug. Two header-row chips sit beside Permissions:
+**Sandbox** (ON by default; OFF runs the experience unsandboxed with full
+user access — for your own trusted scripts, e.g. cross-app window focus)
+and **Write files** (OFF by default; while the sandbox is off, file and
+registry writes are blocked until it is on).
 
 ## Writing code
 

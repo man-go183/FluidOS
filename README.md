@@ -252,6 +252,11 @@ w.unregisterHotKey(hotkeyId);
 Capabilities (18 toggles): `battery`, `volume`, `media`, `clipboard`,
 `stats`, `notify`, `screenshot`, `shell`, `network`, `display`, `windows`,
 `processes`, `files`, `registry`, `hotkeys`, `brightness`, `wifi`, `devices`.
+Plus two chips on the Permissions header row: **Sandbox** (per experience,
+default ON; OFF launches unsandboxed with a full-user token — confirmation
+required, Job limits still applied) and **Write files** (default OFF; while
+the sandbox is off, `writeFile`/`registryWriteString` are blocked until
+Write is on; `storage.*` writes are unaffected in every mode).
 The harder families listed earlier as Build 4 scope (brightness, media
 sessions, Wi-Fi, controlling other apps, registry, hotkeys, file watching,
 toasts, screenshot regions, clipboard formats, printer/Bluetooth

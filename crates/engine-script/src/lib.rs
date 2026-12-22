@@ -840,6 +840,23 @@ fn require_permission(ctx: &Ctx, state: &ScriptState, capability: &str) -> Resul
     }
 }
 
+/// Write gate for sandbox-off launches: while FLUIDOS_SANDBOX=0
+/// (host sets it per launch), file/registry writes additionally
+/// require the launcher's Write toggle (default off). Sandboxed
+/// (or legacy direct-mode, env absent) writes are confined by the
+/// sandbox/scoped paths and unaffected. storage.* is exempt.
+fn require_write_allowed(ctx: &Ctx, state: &ScriptState) -> Result<(), Error> {
+    let sandbox_off = std::env::var("FLUIDOS_SANDBOX").as_deref() == Ok("0");
+    if sandbox_off && !load_grants(&state.grants_path).iter().any(|g| g == "write") {
+        Err(js_err(
+            ctx,
+            "writes are blocked while the sandbox is off - enable the Write toggle in the FluidOS launcher (or re-enable the sandbox)",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn send_virtual_key(vk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
@@ -3270,6 +3287,7 @@ fn make_system_object<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, rel: String, text: String| -> Result<bool, Error> {
                 require_permission(&ctx, &write_file_state, "files")?;
+                require_write_allowed(&ctx, &write_file_state)?;
                 let path = scoped_path(&write_file_state, &rel).map_err(|m| js_err(&ctx, &m))?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
@@ -3368,6 +3386,7 @@ fn make_system_object<'js>(
                   value: String|
                   -> Result<bool, Error> {
                 require_permission(&ctx, &registry_write_state, "registry")?;
+                require_write_allowed(&ctx, &registry_write_state)?;
                 registry_write_string(&root, &path, &name, &value)
                     .map(|_| true)
                     .map_err(|m| js_err(&ctx, &format!("registryWriteString failed: {m}")))

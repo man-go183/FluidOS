@@ -679,6 +679,12 @@ enum HitAction {
     Edit,
     /// Index into CAPABILITIES.
     Permission(usize),
+    /// Per-experience sandbox on/off (stored as "sandbox"/"sandbox-off"
+    /// entries in permissions.json; absent = Settings default).
+    ToggleSandbox,
+    /// Per-experience write opt-in ("write" entry; default off). Only
+    /// gates writes while the sandbox is OFF.
+    ToggleWrite,
     Refresh,
     NewExp,
     DeleteExp,
@@ -826,6 +832,40 @@ fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
     out
 }
 
+/// Effective sandbox mode for an experience: an explicit
+/// "sandbox-off"/"sandbox" toggle entry wins; absent both, the
+/// app-wide Settings default applies.
+fn effective_sandboxed(toggles: &[String], settings_default_restricted: bool) -> bool {
+    if toggles.iter().any(|g| g == "sandbox-off") {
+        false
+    } else if toggles.iter().any(|g| g == "sandbox") {
+        true
+    } else {
+        settings_default_restricted
+    }
+}
+
+/// Confirmation for turning the sandbox OFF (full-access launch).
+#[cfg(windows)]
+fn confirm_sandbox_off() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL,
+    };
+    unsafe {
+        MessageBoxW(
+            None::<windows::Win32::Foundation::HWND>,
+            windows_core::w!("Turn OFF the sandbox for this experience?\n\nIt will run with FULL access to your Windows account, like any app you run yourself.\nFile and registry writes stay blocked until you enable the Write toggle."),
+            windows_core::w!("FluidOS - sandbox off"),
+            MB_OKCANCEL | MB_ICONWARNING,
+        ) == IDOK
+    }
+}
+
+#[cfg(not(windows))]
+fn confirm_sandbox_off() -> bool {
+    true
+}
+
 impl Supervisor {
     fn running_by_name(&self, name: &str) -> Option<usize> {
         self.running.iter().position(|r| r.name == name)
@@ -844,6 +884,15 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    fn save_toggles(&self, entry_name: &str, toggles: &[String]) -> Option<()> {
+        let path = self.permissions_path(entry_name);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = serde_json::to_string(toggles).ok()?;
+        std::fs::write(&path, text).ok()
+    }
+
     fn toggle_permission(&mut self, entry: usize, cap_index: usize) {
         let Some(entry_data) = self.entries.get(entry).cloned() else {
             return;
@@ -859,13 +908,7 @@ impl Supervisor {
             toggles.push(capability.to_string());
             true
         };
-        let path = self.permissions_path(&entry_data.name);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let saved = serde_json::to_string(&toggles)
-            .ok()
-            .and_then(|text| std::fs::write(&path, text).ok());
+        let saved = self.save_toggles(&entry_data.name, &toggles);
         self.status = match saved {
             Some(()) => format!(
                 "{label} {} for {}",
@@ -874,6 +917,75 @@ impl Supervisor {
             ),
             None => format!("could not save permission toggle for {}", entry_data.name),
         };
+        self.dirty = true;
+    }
+
+    /// Flip the "write" pseudo-toggle. Only consulted while the
+    /// sandbox is OFF (see engine-script require_write_allowed);
+    /// sandboxed writes are confined by the sandbox itself.
+    fn toggle_write(&mut self, entry: usize) {
+        let Some(entry_data) = self.entries.get(entry).cloned() else {
+            return;
+        };
+        let mut toggles = self.load_toggles(&entry_data.name);
+        let now_on = if toggles.iter().any(|g| g == "write") {
+            toggles.retain(|g| g != "write");
+            false
+        } else {
+            toggles.push("write".to_string());
+            true
+        };
+        let saved = self.save_toggles(&entry_data.name, &toggles);
+        self.status = match saved {
+            Some(()) => format!(
+                "Write {} for {} (file/registry writes while sandbox is off)",
+                if now_on { "on" } else { "off" },
+                entry_data.name
+            ),
+            None => format!("could not save Write toggle for {}", entry_data.name),
+        };
+        self.dirty = true;
+    }
+
+    /// Flip the per-experience sandbox mode. Turning OFF asks for
+    /// explicit confirmation; the change applies on next launch
+    /// (the token is chosen at spawn time).
+    fn toggle_sandbox(&mut self, entry: usize) {
+        let Some(entry_data) = self.entries.get(entry).cloned() else {
+            return;
+        };
+        let mut toggles = self.load_toggles(&entry_data.name);
+        let now_sandboxed =
+            effective_sandboxed(&toggles, self.settings.wants_restricted_sandbox());
+        if now_sandboxed {
+            if !confirm_sandbox_off() {
+                self.status = "sandbox unchanged".to_string();
+                self.dirty = true;
+                return;
+            }
+            toggles.retain(|g| g != "sandbox");
+            if !toggles.iter().any(|g| g == "sandbox-off") {
+                toggles.push("sandbox-off".to_string());
+            }
+            let saved = self.save_toggles(&entry_data.name, &toggles);
+            self.status = match saved {
+                Some(()) => format!(
+                    "Sandbox OFF for {} (full access on next launch; writes blocked until Write is on)",
+                    entry_data.name
+                ),
+                None => format!("could not save sandbox toggle for {}", entry_data.name),
+            };
+        } else {
+            toggles.retain(|g| g != "sandbox-off");
+            if !toggles.iter().any(|g| g == "sandbox") {
+                toggles.push("sandbox".to_string());
+            }
+            let saved = self.save_toggles(&entry_data.name, &toggles);
+            self.status = match saved {
+                Some(()) => format!("Sandbox ON for {}", entry_data.name),
+                None => format!("could not save sandbox toggle for {}", entry_data.name),
+            };
+        }
         self.dirty = true;
     }
 
@@ -1013,8 +1125,15 @@ impl Supervisor {
         // never share an endpoint in either process.
         let down_pipe_name = format!("{pipe_name}-down");
         let token = make_ipc_token(self.counter);
-        let want_sandbox = self.settings.wants_restricted_sandbox()
+        let exp_toggles = self.load_toggles(&name);
+        let want_sandbox = effective_sandboxed(&exp_toggles, self.settings.wants_restricted_sandbox())
             && !matches!(std::env::var("FLUIDOS_SANDBOX").as_deref(), Ok("job"));
+        if !want_sandbox {
+            self.append_log(
+                &name,
+                "sandbox: OFF for this experience (full-user token; Job limits still applied; writes gated by the Write toggle)",
+            );
+        }
         let make_server = |n: &str| -> Option<usize> {
             if want_sandbox {
                 sandbox::create_pipe_server_sandboxed(n)
@@ -1092,6 +1211,7 @@ impl Supervisor {
             // child inherits ours and must still see the overrides.
             std::env::set_var("FLUIDOS_DATA_DIR", &self.data_root);
             std::env::set_var("FLUIDOS_RENDER_BACKEND", &render_backend);
+            std::env::set_var("FLUIDOS_SANDBOX", "1");
             let env_overrides = vec![
                 (
                     "FLUIDOS_DATA_DIR".to_string(),
@@ -1101,6 +1221,7 @@ impl Supervisor {
                     "FLUIDOS_RENDER_BACKEND".to_string(),
                     render_backend.to_string(),
                 ),
+                ("FLUIDOS_SANDBOX".to_string(), "1".to_string()),
             ];
             match sandbox::spawn_restricted(&exe, &runtime_args, &env_overrides, &exp_dir) {
                 Ok(spawn) => {
@@ -1138,6 +1259,7 @@ impl Supervisor {
                 .args(&runtime_args)
                 .env("FLUIDOS_DATA_DIR", &self.data_root)
                 .env("FLUIDOS_RENDER_BACKEND", render_backend)
+                .env("FLUIDOS_SANDBOX", "0")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             let mut child = match command.spawn() {
@@ -1577,6 +1699,8 @@ impl Supervisor {
                     match what {
                         HitAction::ToggleRun => self.toggle_entry(entry),
                         HitAction::Permission(cap) => self.toggle_permission(entry, cap),
+                        HitAction::ToggleSandbox => self.toggle_sandbox(entry),
+                        HitAction::ToggleWrite => self.toggle_write(entry),
                         HitAction::Edit => {
                             if let Some(entry_data) = self.entries.get(entry).cloned() {
                                 if entry_data.path.is_dir() {
@@ -2174,7 +2298,7 @@ impl Supervisor {
                     content: format!("Permissions - {}", entry.name),
                     x: 24.0,
                     y: 398.0,
-                    width: 712.0,
+                    width: 470.0,
                     height: 24.0,
                     size: 14.0,
                     color: COL_MUTED,
@@ -2216,6 +2340,51 @@ impl Supervisor {
                         y,
                         w: chip_w,
                         h: 28.0,
+                    });
+                }
+                // Sandbox + Write chips on the permissions header row.
+                // Sandbox OFF = next launch runs unsandboxed (full token,
+                // shown red); Write gates file/registry writes while the
+                // sandbox is off (default off). Neither changes any
+                // capability toggle above.
+                let sandbox_on =
+                    effective_sandboxed(&toggles, self.settings.wants_restricted_sandbox());
+                let write_on = toggles.iter().any(|g| g == "write");
+                for (label, on, action, x) in [
+                    ("Sandbox", sandbox_on, HitAction::ToggleSandbox, 506.0),
+                    ("Write files", write_on, HitAction::ToggleWrite, 624.0),
+                ] {
+                    let fill = if on {
+                        COL_TEAL
+                    } else if matches!(action, HitAction::ToggleSandbox) {
+                        Color::new(185, 28, 28, 255)
+                    } else {
+                        Color::new(51, 65, 85, 255)
+                    };
+                    commands.push(DrawCommand::FillRoundedRectangle {
+                        x,
+                        y: 394.0,
+                        width: 110.0,
+                        height: 26.0,
+                        radius: 8.0,
+                        color: fill,
+                    });
+                    commands.push(DrawCommand::Text {
+                        content: format!("{} {}", label, if on { "ON" } else { "OFF" }),
+                        x: x + 10.0,
+                        y: 399.0,
+                        width: 94.0,
+                        height: 18.0,
+                        size: 12.0,
+                        color: if on { COL_DARK_TEXT } else { COL_TEXT },
+                    });
+                    hits.push(Hit {
+                        entry: selected_index,
+                        action,
+                        x,
+                        y: 394.0,
+                        w: 110.0,
+                        h: 26.0,
                     });
                 }
             }
@@ -4391,5 +4560,18 @@ mod tests {
     fn sanitize_name_maps_unsafe_chars() {
         assert_eq!(sanitize_name("my exp!"), "my-exp-");
         assert_eq!(sanitize_name(""), "experience");
+    }
+
+    #[test]
+    fn effective_sandboxed_toggle_precedence() {
+        let owned = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Absent both entries: Settings default applies.
+        assert!(effective_sandboxed(&owned(&[]), true));
+        assert!(!effective_sandboxed(&owned(&[]), false));
+        // Explicit entries win over the default, either way.
+        assert!(!effective_sandboxed(&owned(&["sandbox-off"]), true));
+        assert!(effective_sandboxed(&owned(&["sandbox"]), false));
+        // Unrelated entries do not affect the decision.
+        assert!(effective_sandboxed(&owned(&["files", "write"]), true));
     }
 }
