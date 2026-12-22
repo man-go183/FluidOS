@@ -2212,8 +2212,22 @@ fn brightness_set_wmi(level: u32) -> Result<(), String> {
             )
             .map_err(|e| format!("WMI Put(Brightness): {e}"))?;
     }
-    let escaped = instance_name.replace('\\', "\\\\").replace('\'', "\\'");
-    let path = format!("WmiMonitorBrightnessMethods.InstanceName='{escaped}'");
+    // ExecMethod target: the instance's own __RELPATH is canonical.
+    // Hand-building ClassName.InstanceName='...' failed with
+    // 0x80041002 (instance name not recognized) on this provider —
+    // InstanceName backslashes/quoting don't survive path parsing.
+    // Fall back to the constructed path only if __RELPATH is absent.
+    let path = match wmi_instance_string(&methods_instance, "__RELPATH") {
+        Ok(relpath) => {
+            tracing::info!(path = %relpath, "wmi: ExecMethod target from __RELPATH");
+            relpath
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "wmi: __RELPATH read failed, using constructed path");
+            let escaped = instance_name.replace('\\', "\\\\").replace('\'', "\\'");
+            format!("WmiMonitorBrightnessMethods.InstanceName='{escaped}'")
+        }
+    };
     unsafe {
         services
             .ExecMethod(
