@@ -56,13 +56,6 @@
   #statusbar .spacer { flex: 1; }
   #statusbar button { padding: 7px 16px; }
 
-  /* Loading spinner (until Monaco is ready) */
-  #loadingWrap { position: absolute; inset: 0; background: #0d1114; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; z-index: 4; }
-  #loadingWrap.hidden { display: none; }
-  .spinner { width: 44px; height: 44px; border-radius: 50%; border: 4px solid #26313a; border-top-color: #14b8a6; animation: fluidos-spin 0.9s linear infinite; }
-  @keyframes fluidos-spin { to { transform: rotate(360deg); } }
-  #loadingText { font-size: 13px; color: #7d8b96; letter-spacing: .06em; }
-
   /* Confirmation prompt */
   #promptWrap { position: absolute; inset: 0; background: rgba(4,6,8,.62); display: none; align-items: center; justify-content: center; z-index: 5; }
   #promptWrap.visible { display: flex; }
@@ -139,11 +132,6 @@
       <button id="restartBtn">Save and Restart</button>
       <button id="deleteBtn" class="red">Delete</button>
     </div>
-  </div>
-
-  <div id="loadingWrap">
-    <div class="spinner"></div>
-    <div id="loadingText">Loading editor…</div>
   </div>
 
   <div id="promptWrap">
@@ -452,12 +440,9 @@
     }
     renderFiles();
     updateStatus();
-    document.getElementById('loadingWrap').classList.add('hidden');
     window.__fluidosReady = true;
     fluidosReport({ type: 'ready' });
   }, function (err) {
-    var lt = document.getElementById('loadingText');
-    if (lt) lt.textContent = 'Editor failed to load — see supervisor log';
     fluidosReport({
       type: 'loadFailed',
       message: 'require failed: ' + String(err && err.message ? err.message : err),

@@ -3236,6 +3236,8 @@ const IDC_NEWFILE: i32 = 108;
 const IDC_RENAMEFILE: i32 = 109;
 const IDC_DELETEFILE: i32 = 110;
 const IDC_CONSOLE: i32 = 111;
+const IDC_LOADING: i32 = 112;
+const IDC_LOADINGTEXT: i32 = 113;
 const TRAY_CALLBACK_MSG: u32 = 0x8001;
 const TRAY_ICON_ID: u32 = 77;
 
@@ -3258,6 +3260,15 @@ struct EditorState {
     console_sent: String,
     /// Reentrancy guard for draining page messages (sends pump).
     draining: bool,
+    /// Sidebar-black brush for the loading overlay fill.
+    brush_sidebar: usize,
+    /// Teal brush for the loading spinner ring.
+    brush_spinner: usize,
+    /// True from window creation until the web page signals ready
+    /// (or the RichEdit fallback takes over).
+    web_loading: bool,
+    /// Spinner ring rotation angle in degrees.
+    loading_angle: u32,
 }
 
 fn collect_files(root: &Path) -> Vec<PathBuf> {
@@ -3310,9 +3321,9 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
             GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
             GetWindowLongPtrW as GetLong, PostQuitMessage, RegisterClassW, SendMessageW,
-            SetTimer, SetWindowLongPtrW, SetWindowTextW,
+            SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
             TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HMENU, MSG, ShowWindow,
-            SW_HIDE, SW_SHOW, WINDOW_EX_STYLE,
+            SW_HIDE, SW_SHOW, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WINDOW_EX_STYLE,
             WINDOW_STYLE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_TABSTOP,
             WS_VSCROLL, WS_VISIBLE,
         };
@@ -3388,6 +3399,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
 
         let files = collect_files(&root);
         let edit_brush = CreateSolidBrush(COLORREF(0x0029_1D1E));
+        let sidebar_brush = CreateSolidBrush(COLORREF(0x001B_1610));
+        let spinner_brush = CreateSolidBrush(COLORREF(0x00A6_B814));
         let font = CreateFontW(
             -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, windows_core::w!("Segoe UI"),
         );
@@ -3405,6 +3418,10 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             web: None,
             console_sent: String::new(),
             draining: false,
+            brush_sidebar: sidebar_brush.0 as usize,
+            brush_spinner: spinner_brush.0 as usize,
+            web_loading: false,
+            loading_angle: 0,
         });
         // Box the state and stash its pointer NOW, before any code that
         // pumps messages (WebView2 creation below): a close during that
@@ -3560,6 +3577,42 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             None,
         );
 
+        // Loading overlay: owner-drawn spinner ring (full client) +
+        // label. Shown from window creation; raised above the
+        // WebView2 after creation; hidden on page ready / fallback.
+        let _ = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows_core::w!("STATIC"),
+            PCWSTR::null(),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0000000D), // SS_OWNERDRAW
+            0,
+            0,
+            944,
+            621,
+            hwnd,
+            HMENU(IDC_LOADING as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        );
+        let loading_label_text = wide("Loading editor…");
+        let loading_label = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            windows_core::w!("STATIC"),
+            PCWSTR(loading_label_text.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x00000001), // SS_CENTER
+            352,
+            348,
+            240,
+            24,
+            hwnd,
+            HMENU(IDC_LOADINGTEXT as *mut core::ffi::c_void),
+            hinstance,
+            None,
+        );
+        if let Ok(label) = loading_label {
+            let _ = SendMessageW(label, 0x0030, WPARAM(font.0 as usize), LPARAM(1));
+        }
+
         // WebView2/Monaco surface over the (hidden) native edit area.
         // Any failure leaves the RichEdit path fully intact.
         let monaco_dir = exe_dir().join("assets").join("monaco");
@@ -3574,9 +3627,11 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         );
         let want_web = prefer_web && editor_env != "richedit" && monaco_exists;
         if want_web {
+            state.web_loading = true;
+            let _ = SetTimer(hwnd, 2, 50, None);
             // Hide native chrome before creation so the window never
-            // flashes native controls; the page shows a loading
-            // spinner until Monaco is ready.
+            // flashes native controls; the native loading spinner
+            // covers the whole load until the page signals ready.
             editor_set_native_visible(hwnd, false);
             let mut client_rect = RECT::default();
             let _ = GetClientRect(hwnd, &mut client_rect);
@@ -3598,15 +3653,32 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
                     // only if WebView2 creation fails).
                     editor_set_native_visible(hwnd, false);
                     state.web = Some(editor);
+                    for id in [IDC_LOADING, IDC_LOADINGTEXT] {
+                        if let Ok(ctrl) = GetDlgItem(hwnd, id) {
+                            let _ = SetWindowPos(
+                                ctrl,
+                                HWND_TOP,
+                                0,
+                                0,
+                                0,
+                                0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                            );
+                        }
+                    }
                     tracing::info!(experience = %root.display(), "editor: WebView2 surface created");
                 }
                 Err(e) => {
+                    editor_hide_loading(hwnd, state);
                     editor_set_native_visible(hwnd, true);
                     tracing::warn!(error = %e, "editor: WebView2 unavailable, using RichEdit");
                 }
             }
         }
 
+        if !want_web {
+            editor_hide_loading(hwnd, state);
+        }
         if let (Ok(list), Ok(edit), Ok(status)) = (list_hwnd, edit_hwnd, status_hwnd) {
             let _ = SendMessageW(
                 list,
@@ -3687,6 +3759,19 @@ unsafe fn editor_state(hwnd: windows::Win32::Foundation::HWND) -> Option<&'stati
         None
     } else {
         Some(&mut *(ptr as *mut EditorState))
+    }
+}
+
+fn editor_hide_loading(hwnd: windows::Win32::Foundation::HWND, state: &mut EditorState) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, KillTimer, ShowWindow, SW_HIDE};
+    state.web_loading = false;
+    unsafe {
+        let _ = KillTimer(hwnd, 2);
+        for id in [IDC_LOADING, IDC_LOADINGTEXT] {
+            if let Ok(ctrl) = GetDlgItem(hwnd, id) {
+                let _ = ShowWindow(ctrl, SW_HIDE);
+            }
+        }
     }
 }
 
@@ -4300,6 +4385,7 @@ fn editor_fallback_to_native(
     let Some(web) = state.web.take() else {
         return;
     };
+    editor_hide_loading(hwnd, state);
     webedit::shutdown(web.controller_raw, web.webview_raw);
     editor_set_native_visible(hwnd, true);
     let current = state.current.clone();
@@ -4331,6 +4417,7 @@ fn editor_handle_web_message(
                 Some(current) => editor_load_file(hwnd, state, &current),
                 None => editor_send_files(state),
             }
+            editor_hide_loading(hwnd, state);
         }
         "content" => {
             if !state.loading {
@@ -4559,6 +4646,54 @@ unsafe extern "system" fn editor_proc(
             return LRESULT(0);
         }
         match msg {
+            0x002B => {
+                // WM_DRAWITEM: native loading spinner ring.
+                if let Some(state) = editor_state(hwnd) {
+                    let dis = unsafe {
+                        &*(lparam.0
+                            as *const windows::Win32::UI::WindowsAndMessaging::DRAWITEMSTRUCT)
+                    };
+                    if dis.ctlID == IDC_LOADING as u32 {
+                        use windows::Win32::Graphics::Gdi::{
+                            Chord, Ellipse, FillRect, HBRUSH, HGDIOBJ, SelectObject,
+                        };
+                        let dc = dis.hDC;
+                        let rc = dis.rcItem;
+                        let cx = (rc.left + rc.right) / 2;
+                        let cy = (rc.top + rc.bottom) / 2;
+                        let r = 23i32;
+                        unsafe {
+                            let _ = FillRect(
+                                dc,
+                                &rc,
+                                HBRUSH(state.brush_sidebar as *mut core::ffi::c_void),
+                            );
+                            let rad = |deg: f64| {
+                                let a = deg.to_radians();
+                                (
+                                    (cx as f64 + a.cos() * r as f64) as i32,
+                                    (cy as f64 + a.sin() * r as f64) as i32,
+                                )
+                            };
+                            let (x1, y1) = rad(state.loading_angle as f64);
+                            let (x2, y2) = rad(state.loading_angle as f64 + 270.0);
+                            let prev = SelectObject(
+                                dc,
+                                HGDIOBJ(state.brush_spinner as *mut core::ffi::c_void),
+                            );
+                            let _ = Chord(dc, cx - r, cy - r, cx + r, cy + r, x1, y1, x2, y2);
+                            let inner = r - 6;
+                            let _ = SelectObject(
+                                dc,
+                                HGDIOBJ(state.brush_sidebar as *mut core::ffi::c_void),
+                            );
+                            let _ = Ellipse(dc, cx - inner, cy - inner, cx + inner, cy + inner);
+                            let _ = SelectObject(dc, prev);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
             WM_COMMAND => {
                 let Some(state) = editor_state(hwnd) else {
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -4651,21 +4786,45 @@ unsafe extern "system" fn editor_proc(
                 let _ = SetBkColor(dc, COLORREF(0x0022_170F));
                 let _ = SetTextColor(dc, COLORREF(0x00B8_A898));
                 if let Some(state) = editor_state(hwnd) {
+                    let label = GetDlgItem(hwnd, IDC_LOADINGTEXT).unwrap_or_default();
+                    if !label.0.is_null() && label.0 == lparam.0 as *mut core::ffi::c_void {
+                        return LRESULT(state.brush_sidebar as isize);
+                    }
                     return LRESULT(state.brush_edit as isize);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             0x0005 => {
-                // WM_SIZE: resize the WebView2 surface to the code area.
+                // WM_SIZE: resize webview + loading overlay to client.
+                use windows::Win32::Foundation::RECT;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetClientRect, SetWindowPos, HWND_TOP, SWP_NOACTIVATE,
+                };
+                let mut rect = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rect);
+                let w = (rect.right - rect.left).max(1);
+                let h = (rect.bottom - rect.top).max(1);
                 if let Some(state) = editor_state(hwnd) {
                     if let Some(web) = state.web.as_ref() {
-                        use windows::Win32::Foundation::RECT;
-                        use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-                        let mut rect = RECT::default();
-                        let _ = GetClientRect(hwnd, &mut rect);
-                        let w = (rect.right - rect.left).max(1);
-                        let h = (rect.bottom - rect.top).max(1);
                         webedit::set_bounds(web.controller_raw, 0, 0, w, h);
+                    }
+                    if state.web_loading {
+                        let spin = GetDlgItem(hwnd, IDC_LOADING).unwrap_or_default();
+                        if !spin.0.is_null() {
+                            let _ = SetWindowPos(spin, HWND_TOP, 0, 0, w, h, SWP_NOACTIVATE);
+                        }
+                        let label = GetDlgItem(hwnd, IDC_LOADINGTEXT).unwrap_or_default();
+                        if !label.0.is_null() {
+                            let _ = SetWindowPos(
+                                label,
+                                HWND_TOP,
+                                (w - 240) / 2,
+                                h / 2 + 38,
+                                240,
+                                24,
+                                SWP_NOACTIVATE,
+                            );
+                        }
                     }
                 }
                 LRESULT(0)
@@ -4676,6 +4835,18 @@ unsafe extern "system" fn editor_proc(
                     if let Some(state) = editor_state(hwnd) {
                         editor_refresh_console(hwnd, state);
                         editor_drain_web_messages(hwnd, state);
+                    }
+                } else if wparam.0 == 2 {
+                    if let Some(state) = editor_state(hwnd) {
+                        if state.web_loading {
+                            state.loading_angle = (state.loading_angle + 12) % 360;
+                            let spin = GetDlgItem(hwnd, IDC_LOADING).unwrap_or_default();
+                            if !spin.0.is_null() {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::InvalidateRect(
+                                    spin, None, false,
+                                );
+                            }
+                        }
                     }
                 }
                 LRESULT(0)
