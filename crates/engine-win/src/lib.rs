@@ -1600,9 +1600,12 @@ mod platform {
             desc.Scaling = DXGI_SCALING_NONE;
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
             desc.AlphaMode = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            // DComp visuals only accept swap chains created for composition;
+            // a ForHwnd chain with PREMULTIPLIED alpha fails creation with
+            // DXGI_ERROR_INVALID_CALL (0x887A0001) on this path.
             let swapchain = dxgi_factory
-                .CreateSwapChainForHwnd(&d3d_device, state.hwnd, &desc, None, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>)
-                .map_err(|e| format!("CreateSwapChainForHwnd failed: {e}"))?;
+                .CreateSwapChainForComposition(&d3d_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>)
+                .map_err(|e| format!("CreateSwapChainForComposition failed: {e} (desc w={} h={} fmt={} count={} usage={} buffers={} scaling={} effect={} alpha={})", desc.Width, desc.Height, desc.Format.0, desc.SampleDesc.Count, desc.BufferUsage.0, desc.BufferCount, desc.Scaling.0, desc.SwapEffect.0, desc.AlphaMode.0))?;
             let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
