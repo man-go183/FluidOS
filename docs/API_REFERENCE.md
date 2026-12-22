@@ -147,7 +147,7 @@ Mapping:
 | `wifi` | `wifi`, `wifiConnect` |
 | `devices` | `printers`, `bluetoothDevices` |
 | Sandbox (per-experience chip) | launch token: ON = restricted Low-integrity sandbox (default); OFF = full-user token with Job limits (confirmation required; explicit per-experience choice wins over the Settings default) |
-| Write files (chip, default OFF) | `writeFile`, `registryWriteString` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
+| Write files (chip, shown only while sandbox is OFF; reset OFF on every sandbox ON→OFF transition) | `writeFile`, `registryWriteString` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
 
 ## Settings, profiling, sandbox (launcher)
 

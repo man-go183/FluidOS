@@ -254,8 +254,9 @@ Capabilities (18 toggles): `battery`, `volume`, `media`, `clipboard`,
 `processes`, `files`, `registry`, `hotkeys`, `brightness`, `wifi`, `devices`.
 Plus two chips on the Permissions header row: **Sandbox** (per experience,
 default ON; OFF launches unsandboxed with a full-user token — confirmation
-required, Job limits still applied) and **Write files** (default OFF; while
-the sandbox is off, `writeFile`/`registryWriteString` are blocked until
+required, Job limits still applied) and **Write files** (pill shown only
+while the sandbox is off, reset OFF every time the sandbox is turned off;
+while the sandbox is off, `writeFile`/`registryWriteString` are blocked until
 Write is on; `storage.*` writes are unaffected in every mode).
 The harder families listed earlier as Build 4 scope (brightness, media
 sessions, Wi-Fi, controlling other apps, registry, hotkeys, file watching,

@@ -964,6 +964,11 @@ impl Supervisor {
                 return;
             }
             toggles.retain(|g| g != "sandbox");
+            // Every ON->OFF transition resets Write to off: writes at
+            // full integrity need a fresh opt-in each time the sandbox
+            // is turned off (not per launch — once enabled while the
+            // sandbox stays off, "write" persists across runs).
+            toggles.retain(|g| g != "write");
             if !toggles.iter().any(|g| g == "sandbox-off") {
                 toggles.push("sandbox-off".to_string());
             }
@@ -2345,15 +2350,18 @@ impl Supervisor {
                 // Sandbox + Write chips on the permissions header row.
                 // Sandbox OFF = next launch runs unsandboxed (full token,
                 // shown red); Write gates file/registry writes while the
-                // sandbox is off (default off). Neither changes any
-                // capability toggle above.
+                // sandbox is off (default off). The Write pill only
+                // exists while the sandbox is off — sandboxed, writes
+                // are confined by the sandbox itself and the toggle
+                // would be inert. Neither changes any capability toggle.
                 let sandbox_on =
                     effective_sandboxed(&toggles, self.settings.wants_restricted_sandbox());
                 let write_on = toggles.iter().any(|g| g == "write");
-                for (label, on, action, x) in [
-                    ("Sandbox", sandbox_on, HitAction::ToggleSandbox, 506.0),
-                    ("Write files", write_on, HitAction::ToggleWrite, 624.0),
-                ] {
+                let mut pills = vec![("Sandbox", sandbox_on, HitAction::ToggleSandbox, 506.0)];
+                if !sandbox_on {
+                    pills.push(("Write files", write_on, HitAction::ToggleWrite, 624.0));
+                }
+                for (label, on, action, x) in pills {
                     let fill = if on {
                         COL_TEAL
                     } else if matches!(action, HitAction::ToggleSandbox) {
