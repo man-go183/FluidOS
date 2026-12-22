@@ -43,7 +43,10 @@
   #topbar button { padding: 6px 14px; background: transparent; color: #9fb2bf; }
   #container { flex: 1; min-height: 0; background: #1e1e1e; }
   #console { flex: none; height: 118px; border-top: 1px solid #26313a; background: #0a0e11; display: flex; flex-direction: column; }
-  .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; }
+  .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; cursor: pointer; user-select: none; }
+  #consoleChevron { margin-right: 6px; }
+  #console.collapsed { height: auto; }
+  #console.collapsed #consoleBody { display: none; }
   #consoleBody { padding: 0 14px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: #93a5b1; overflow: hidden; white-space: pre-wrap; word-break: break-all; }
 
   /* Bottom bar */
@@ -121,7 +124,7 @@
     <div id="topbar"><button id="cancelBtn">Cancel</button></div>
     <div id="container"></div>
     <div id="console">
-      <div class="console-head">CONSOLE — SUPERVISOR.LOG TAIL</div>
+      <div class="console-head" id="consoleHead"><span id="consoleChevron">▾</span>CONSOLE — SUPERVISOR.LOG TAIL</div>
       <div id="consoleBody"></div>
     </div>
     <div id="statusbar">
@@ -355,6 +358,13 @@
     }
   };
 
+  var consoleEl = document.getElementById('console');
+  var consoleChevronEl = document.getElementById('consoleChevron');
+  document.getElementById('consoleHead').addEventListener('click', function () {
+    var collapsed = consoleEl.classList.toggle('collapsed');
+    consoleChevronEl.textContent = collapsed ? '▸' : '▾';
+  });
+
   document.getElementById('saveBtn').addEventListener('click', function () {
     post({ type: 'save', text: editor ? editor.getValue() : '' });
   });
@@ -405,7 +415,7 @@
   // races the parallel editor.main load ("first mention" error). The
   // bundle's language contribution loads it lazily on first use.
   require.config({ paths: { vs: 'https://fluidos.local/vs' } });
-  require(['vs/editor/editor.main'], function () {
+  function bootEditor() {
     editor = monaco.editor.create(document.getElementById('container'), {
       value: '',
       language: 'javascript',
@@ -442,6 +452,23 @@
     updateStatus();
     window.__fluidosReady = true;
     fluidosReport({ type: 'ready' });
+  }
+  require(['vs/editor/editor.main'], function () {
+    // Load the JS/TS language contribution AFTER editor.main: its
+    // factory requires vs/editor/editor.api, so listing it in the
+    // parallel require above races ("first mention" error). Without
+    // it no tokenizer is registered and code renders plain white.
+    require(['vs/basic-languages/typescript/typescript'], function () {
+      bootEditor();
+    }, function (langErr) {
+      fluidosReport({
+        type: 'pageerror',
+        message: 'typescript language load failed: ' + String(langErr && langErr.message ? langErr.message : langErr),
+        source: '',
+        lineno: 0
+      });
+      bootEditor();
+    });
   }, function (err) {
     fluidosReport({
       type: 'loadFailed',
