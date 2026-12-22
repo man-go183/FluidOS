@@ -46,8 +46,8 @@ pub struct AppSettings {
     /// Editor theme: `"system"` (follow Windows light/dark),
     /// `"dark"` or `"light"` (manual override). Editor only;
     /// the launcher/experiences keep their own colors.
-    #[serde(default = "default_editor_theme")]
-    pub editor_theme: String,
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 fn default_language_mode() -> String {
@@ -62,7 +62,7 @@ fn default_sandbox_mode() -> String {
 fn default_editor_mode() -> String {
     "webview2".to_string()
 }
-fn default_editor_theme() -> String {
+fn default_theme() -> String {
     "system".to_string()
 }
 
@@ -75,7 +75,7 @@ impl Default for AppSettings {
             render_backend: default_render_backend(),
             sandbox: default_sandbox_mode(),
             editor: default_editor_mode(),
-            editor_theme: default_editor_theme(),
+            theme: default_theme(),
         }
     }
 }
@@ -142,12 +142,12 @@ impl AppSettings {
         !self.editor.eq_ignore_ascii_case("richedit")
     }
 
-    /// Normalized editor theme mode: "system" | "dark" | "light".
+    /// Normalized theme mode: "system" | "dark" | "light".
     /// Unknown/blank values fall back to "system".
-    pub fn editor_theme_mode(&self) -> &'static str {
-        if self.editor_theme.eq_ignore_ascii_case("dark") {
+    pub fn theme_mode(&self) -> &'static str {
+        if self.theme.eq_ignore_ascii_case("dark") {
             "dark"
-        } else if self.editor_theme.eq_ignore_ascii_case("light") {
+        } else if self.theme.eq_ignore_ascii_case("light") {
             "light"
         } else {
             "system"
@@ -157,7 +157,7 @@ impl AppSettings {
     /// Whether the editor should render dark, given the current
     /// Windows system dark/light state (used in "system" mode).
     pub fn editor_effective_dark(&self, system_dark: bool) -> bool {
-        match self.editor_theme_mode() {
+        match self.theme_mode() {
             "dark" => true,
             "light" => false,
             _ => system_dark,
@@ -206,7 +206,7 @@ pub fn ui_string(key: &str, _lang: &str) -> &'static str {
         "settings.editor" => "Code editor",
         "settings.editor.webview2" => "WebView2 + Monaco",
         "settings.editor.richedit" => "Native RichEdit (fallback)",
-        "settings.theme" => "Editor theme",
+        "settings.theme" => "Theme",
         "settings.theme.system" => "System (follow Windows)",
         "settings.theme.dark" => "Dark",
         "settings.theme.light" => "Light",
@@ -279,7 +279,7 @@ mod tests {
         assert!(settings.wants_webview2_editor());
         assert!(!settings.autostart);
         assert_eq!(settings.data_dir_override, None);
-        assert_eq!(settings.editor_theme_mode(), "system");
+        assert_eq!(settings.theme_mode(), "system");
         assert!(settings.editor_effective_dark(true));
         assert!(!settings.editor_effective_dark(false));
     }
@@ -287,14 +287,14 @@ mod tests {
     #[test]
     fn theme_mode_resolution() {
         let mut settings = AppSettings::default();
-        settings.editor_theme = "dark".to_string();
-        assert_eq!(settings.editor_theme_mode(), "dark");
+        settings.theme = "dark".to_string();
+        assert_eq!(settings.theme_mode(), "dark");
         assert!(settings.editor_effective_dark(false));
-        settings.editor_theme = "LIGHT".to_string();
-        assert_eq!(settings.editor_theme_mode(), "light");
+        settings.theme = "LIGHT".to_string();
+        assert_eq!(settings.theme_mode(), "light");
         assert!(!settings.editor_effective_dark(true));
-        settings.editor_theme = "nonsense".to_string();
-        assert_eq!(settings.editor_theme_mode(), "system");
+        settings.theme = "nonsense".to_string();
+        assert_eq!(settings.theme_mode(), "system");
     }
 
     #[test]
