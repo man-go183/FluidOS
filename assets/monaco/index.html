@@ -63,7 +63,8 @@
   #main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
   #topbar { flex: none; height: 42px; display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 0 12px; background: var(--panel); border-bottom: 1px solid var(--border); }
   #topbar button { padding: 6px 14px; background: transparent; color: var(--head); }
-  #themeBtn { min-width: 36px; }
+  #themeBtn { min-width: 36px; display: inline-flex; align-items: center; justify-content: center; }
+  #themeBtn svg { display: block; }
   #container { flex: 1; min-height: 0; background: var(--bg); }
   #console { flex: none; height: 118px; border-top: 1px solid var(--border); background: var(--console-bg); display: flex; flex-direction: column; }
   .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: var(--head); font-weight: 600; cursor: pointer; user-select: none; }
@@ -144,7 +145,7 @@
   </aside>
 
   <div id="main">
-    <div id="topbar"><button id="themeBtn" title="Theme: System (following Windows)">◐</button><button id="cancelBtn">Cancel</button></div>
+    <div id="topbar"><button id="themeBtn" title="Theme: System (following Windows)"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg></button><button id="cancelBtn">Cancel</button></div>
     <div id="container"></div>
     <div id="console">
       <div class="console-head" id="consoleHead"><span id="consoleChevron">▾</span>CONSOLE — SUPERVISOR.LOG TAIL</div>
@@ -175,6 +176,11 @@
 <script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'loadFailed', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
 <script>
   var PEN_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 17.25V21h3.75L17.819 9.93l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a1.003 1.003 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+  var THEME_SVGS = {
+    system: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none"/></svg>',
+    dark: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>',
+    light: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4.5"/><path d="M19.5 12h2.5M17.3 17.3l1.77 1.77M12 19.5v2.5M6.7 17.3l-1.77 1.77M4.5 12H2M6.7 6.7L4.93 4.93M12 4.5V2M17.3 6.7l1.77-1.77"/></svg>'
+  };
 
   var editor = null;
   var loading = false;
@@ -219,7 +225,7 @@
     try { monaco.editor.setTheme(effectiveTheme === 'light' ? 'vs' : 'vs-dark'); } catch (e) {}
     var b = document.getElementById('themeBtn');
     if (b) {
-      b.textContent = themeMode === 'light' ? '☀' : (themeMode === 'dark' ? '☾' : '◐');
+      b.innerHTML = THEME_SVGS[themeMode] || THEME_SVGS.system;
       b.title = 'Theme: ' + themeMode + (themeMode === 'system' ? ' (following Windows)' : '');
     }
   }
