@@ -1924,6 +1924,7 @@ impl Supervisor {
                             );
                         }
                         self.apply_launcher_titlebar_theme();
+                        push_theme_to_editors(self.settings.editor_theme_mode());
                         self.dirty = true;
                     }
                 }
