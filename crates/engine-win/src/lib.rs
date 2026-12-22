@@ -1580,34 +1580,30 @@ mod platform {
             desc.SampleDesc.Count = 1;
             desc.SampleDesc.Quality = 0;
             desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-            // Exhaustive diagnosis in ONE build: every axis that stayed
-            // constant across the earlier all-fail runs (scaling, buffer
-            // count, device BGRA_SUPPORT flag) is varied here together with
-            // effect/alpha, each attempt logged. First success wins and is
-            // recorded in full below. If all hardware attempts fail, a WARP
-            // probe separates "our parameters" from "this driver".
+            // Trimmed ladder (post-diagnosis): CreateSwapChainForComposition
+            // accepts ONLY flip-model effects with DXGI_SCALING_STRETCH
+            // (MS Learn), so bitblt effects/scaling-none/1-buffer cells were
+            // provably dead. Remaining axes: effect (flip-sequential first,
+            // flip-discard fallback), alpha (premultiplied, then
+            // unspecified), device (bgra first, then plain). Max 8 attempts,
+            // each logged; first success wins.
             let premult = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
             let unspec = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_UNSPECIFIED;
-            let effects: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE); 8] = [
+            let effects: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE); 4] = [
                 ("flip-sequential", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult),
-                ("flip-discard", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD, premult),
-                ("sequential", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, premult),
-                ("discard", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, premult),
                 ("flip-sequential-unspec", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, unspec),
+                ("flip-discard", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD, premult),
                 ("flip-discard-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD, unspec),
-                ("sequential-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_SEQUENTIAL, unspec),
-                ("discard-unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, unspec),
             ];
-            let scalings: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SCALING); 2] = [
+            let scalings: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SCALING); 1] = [
                 ("stretch", windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH),
-                ("none", windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE),
             ];
             let mut chosen: Option<(ID3D11Device, windows::Win32::Graphics::Dxgi::IDXGISwapChain1)> = None;
             let mut used_attempt = String::new();
             let mut used_device = "";
             let mut used_effect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
             let mut used_alpha = premult;
-            let mut used_scaling = windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE;
+            let mut used_scaling = windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH;
             let mut used_buffers: u32 = 2;
             let mut fail_count = 0u32;
             let mut last_err = String::new();
@@ -1662,7 +1658,7 @@ mod platform {
                 }
                 for (eff_name, effect, alpha) in effects {
                     for (sc_name, scaling) in scalings {
-                        for buffers in [2u32, 1u32] {
+                        for buffers in [2u32] {
                             if chosen.is_some() {
                                 break;
                             }
@@ -1694,49 +1690,6 @@ mod platform {
                     }
                     if chosen.is_some() {
                         break;
-                    }
-                }
-            }
-            if chosen.is_none() {
-                // WARP diagnostic only (result logged, never used for
-                // rendering): separates wrong parameters from a driver that
-                // rejects swap-chain creation outright.
-                let mut warp_opt: Option<ID3D11Device> = None;
-                let mut warp_ctx: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> = None;
-                let warp_created = windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
-                    None,
-                    windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
-                    windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
-                    windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0),
-                    Some(&[D3D_FEATURE_LEVEL_11_0]),
-                    D3D11_SDK_VERSION,
-                    Some(&mut warp_opt),
-                    None,
-                    Some(&mut warp_ctx),
-                );
-                match warp_created {
-                    Err(e) => tracing::warn!(error = %e, "DComp WARP probe device creation failed"),
-                    Ok(()) => {
-                        if let Some(warp_device) = warp_opt {
-                            let warp_attempts: [(&str, windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT, windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE, windows::Win32::Graphics::Dxgi::DXGI_SCALING, u32); 4] = [
-                                ("flip-sequential+none+b2+premult", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_NONE, 2),
-                                ("flip-sequential+stretch+b2+premult", DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
-                                ("discard+stretch+b2+premult", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, premult, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
-                                ("discard+stretch+b2+unspec", windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_DISCARD, unspec, windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH, 2),
-                            ];
-                            for (name, effect, alpha, scaling, buffers) in warp_attempts {
-                                desc.SwapEffect = effect;
-                                desc.AlphaMode = alpha;
-                                desc.Scaling = scaling;
-                                desc.BufferCount = buffers;
-                                match dxgi_factory.CreateSwapChainForComposition(&warp_device, &desc, None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>) {
-                                    Ok(_) => tracing::info!(attempt = name, "DComp WARP probe attempt succeeded (diagnostic only)"),
-                                    Err(e) => tracing::warn!(attempt = name, error = %e, "DComp WARP probe attempt failed"),
-                                }
-                            }
-                        } else {
-                            tracing::warn!("DComp WARP probe returned no device");
-                        }
                     }
                 }
             }

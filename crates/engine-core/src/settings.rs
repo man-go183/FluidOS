@@ -31,8 +31,9 @@ pub struct AppSettings {
     /// currently resolves to English (see `resolve_language`).
     #[serde(default = "default_language_mode")]
     pub language: String,
-    /// `"hwnd"` (proven Direct2D-on-HWND) or `"dcomp"`
-    /// (DirectComposition + DXGI swap chain) for experience windows.
+    /// `"dcomp"` (default; DirectComposition + DXGI swap chain, with
+    /// per-window fallback to HWND on creation failure) or `"hwnd"`
+    /// (Direct2D-on-HWND) for experience windows.
     #[serde(default = "default_render_backend")]
     pub render_backend: String,
     /// `"restricted"` (restricted token + low integrity + Job Object)
@@ -48,7 +49,7 @@ fn default_language_mode() -> String {
     "auto".to_string()
 }
 fn default_render_backend() -> String {
-    "hwnd".to_string()
+    "dcomp".to_string()
 }
 fn default_sandbox_mode() -> String {
     "restricted".to_string()
@@ -166,8 +167,8 @@ pub fn ui_string(key: &str, _lang: &str) -> &'static str {
         "settings.language.auto" => "Auto (follows Windows — English only today)",
         "settings.language.en" => "English",
         "settings.render" => "Experience rendering backend",
-        "settings.render.hwnd" => "HWND + Direct2D (default)",
-        "settings.render.dcomp" => "DirectComposition + DXGI swap chain",
+        "settings.render.hwnd" => "HWND + Direct2D",
+        "settings.render.dcomp" => "DirectComposition + DXGI swap chain (default)",
         "settings.sandbox" => "Experience sandbox",
         "settings.sandbox.restricted" => "Restricted token + low integrity + Job",
         "settings.sandbox.job" => "Job limits only",
@@ -236,9 +237,9 @@ mod tests {
     }
 
     #[test]
-    fn defaults_are_hwnd_restricted_webview2() {
+    fn defaults_are_dcomp_restricted_webview2() {
         let settings = AppSettings::default();
-        assert!(!settings.wants_dcomp());
+        assert!(settings.wants_dcomp());
         assert!(settings.wants_restricted_sandbox());
         assert!(settings.wants_webview2_editor());
         assert!(!settings.autostart);
