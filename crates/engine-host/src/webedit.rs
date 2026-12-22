@@ -205,7 +205,7 @@ fn create_inner(
             &NavigationCompletedEventHandler::create(Box::new(move |_sender, args| {
                 match args {
                     Some(args) => {
-                        let mut success = windows60::Win32::Foundation::BOOL(0);
+                        let mut success = windows60::core::BOOL(0);
                         unsafe {
                             let _ = args.IsSuccess(&mut success);
                         }
