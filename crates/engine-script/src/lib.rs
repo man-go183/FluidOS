@@ -1958,8 +1958,9 @@ fn run_powershell(script: &str) -> Result<String, String> {
 /// ERROR_NOT_ENOUGH_QUOTA; COM stays inside the child process.
 fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> {
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CLSCTX_ALL, COINIT_MULTITHREADED,
-        RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IMPERSONATE,
+        CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CLSCTX_ALL,
+        COINIT_MULTITHREADED, RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+        RPC_C_IMP_LEVEL_IMPERSONATE,
     };
     use windows::Win32::System::Wmi::{IWbemContext, IWbemLocator, WbemLocator};
     unsafe {
@@ -1969,7 +1970,7 @@ fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> 
         // Once per process; later calls would return RPC_E_TOO_LATE.
         static WMI_SECURITY: std::sync::Once = std::sync::Once::new();
         WMI_SECURITY.call_once(|| {
-            let _ = CoInitializeSecurity(
+            match CoInitializeSecurity(
                 windows::Win32::Security::PSECURITY_DESCRIPTOR(core::ptr::null_mut()),
                 -1,
                 None,
@@ -1979,11 +1980,17 @@ fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> 
                 None,
                 windows::Win32::System::Com::EOLE_AUTHENTICATION_CAPABILITIES(0),
                 None,
-            );
+            ) {
+                Ok(()) => tracing::info!("wmi: CoInitializeSecurity ok"),
+                Err(e) => tracing::warn!(
+                    code = e.code().0,
+                    "wmi: CoInitializeSecurity failed (too late if other COM ran first; per-proxy blanket below still applies)"
+                ),
+            }
         });
         let locator: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_ALL)
             .map_err(|e| format!("CoCreateInstance(WbemLocator): {e}"))?;
-        locator
+        let services = locator
             .ConnectServer(
                 &windows_core::BSTR::from("root\\WMI"),
                 &windows_core::BSTR::new(),
@@ -1993,7 +2000,27 @@ fn wmi_services() -> Result<windows::Win32::System::Wmi::IWbemServices, String> 
                 &windows_core::BSTR::new(),
                 Option::<&IWbemContext>::None,
             )
-            .map_err(|e| format!("WMI ConnectServer(root\\WMI): {e}"))
+            .map_err(|e| format!("WMI ConnectServer(root\\WMI): {e}"))?;
+        // Per-proxy blanket (works even when the process-wide
+        // CoInitializeSecurity above lost the race to earlier COM
+        // init): WINNT auth service (10), no authz service (0),
+        // packet-privacy auth level, impersonation. Without an
+        // impersonate-level blanket, ExecQuery Next on root\\WMI
+        // fails WBEM_E_ACCESS_DENIED (0x80041003) with empty results.
+        match CoSetProxyBlanket(
+            &services,
+            10,
+            0,
+            windows_core::PCWSTR::null(),
+            RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            windows::Win32::System::Com::EOLE_AUTHENTICATION_CAPABILITIES(0),
+        ) {
+            Ok(()) => tracing::info!("wmi: CoSetProxyBlanket ok"),
+            Err(e) => tracing::warn!(code = e.code().0, "wmi: CoSetProxyBlanket failed"),
+        }
+        Ok(services)
     }
 }
 
