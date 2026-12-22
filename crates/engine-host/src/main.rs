@@ -3254,6 +3254,10 @@ struct EditorState {
     rich: bool,
     /// WebView2/Monaco surface when the web editor is active.
     web: Option<webedit::WebEditor>,
+    /// Last console tail sent to the web page (dedupe timer sends).
+    console_sent: String,
+    /// Reentrancy guard for draining page messages (sends pump).
+    draining: bool,
 }
 
 fn collect_files(root: &Path) -> Vec<PathBuf> {
@@ -3292,7 +3296,7 @@ fn is_binary_file(path: &Path) -> bool {
 
 fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer_web: bool) {
     unsafe {
-        use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
         use windows::Win32::Graphics::Gdi::{CreateFontW, CreateSolidBrush, SetBkColor, SetTextColor};
         if prefer_web {
             // WebView2 needs an STA apartment on this thread.
@@ -3304,7 +3308,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-            GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+            GetClientRect, GetDlgItem, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
             GetWindowLongPtrW as GetLong, PostQuitMessage, RegisterClassW, SendMessageW,
             SetTimer, SetWindowLongPtrW, SetWindowTextW,
             TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HMENU, MSG, ShowWindow,
@@ -3399,6 +3403,8 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             data_root,
             rich: false,
             web: None,
+            console_sent: String::new(),
+            draining: false,
         });
         // Box the state and stash its pointer NOW, before any code that
         // pumps messages (WebView2 creation below): a close during that
@@ -3476,7 +3482,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         );
         let buttons = [
             (IDC_SAVE, "Save", 592),
-            (IDC_RUN, "Restart with saved files", 692),
+            (IDC_RUN, "Save and Restart", 692),
             (IDC_CLOSE, "Close", 852),
         ];
         for (id, label, x) in buttons {
@@ -3568,7 +3574,15 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         );
         let want_web = prefer_web && editor_env != "richedit" && monaco_exists;
         if want_web {
-            let web_result = webedit::try_create(hwnd.0 as usize, 252, 16, 640, 520, &monaco_dir);
+            // Hide native chrome before creation so the window never
+            // flashes native controls; the page shows a loading
+            // spinner until Monaco is ready.
+            editor_set_native_visible(hwnd, false);
+            let mut client_rect = RECT::default();
+            let _ = GetClientRect(hwnd, &mut client_rect);
+            let client_w = (client_rect.right - client_rect.left).max(1);
+            let client_h = (client_rect.bottom - client_rect.top).max(1);
+            let web_result = webedit::try_create(hwnd.0 as usize, 0, 0, client_w, client_h, &monaco_dir);
             // A close during the pumping creation above dispatched
             // WM_DESTROY on this thread: it already posted the closed
             // notification and freed the state box. Bail out without
@@ -3579,13 +3593,15 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             }
             match web_result {
                 Ok(editor) => {
-                    if let Ok(edit_h) = &edit_hwnd {
-                        let _ = ShowWindow(*edit_h, SW_HIDE);
-                    }
+                    // Web mode: the page renders the whole interior;
+                    // native controls stay hidden (they are restored
+                    // only if WebView2 creation fails).
+                    editor_set_native_visible(hwnd, false);
                     state.web = Some(editor);
                     tracing::info!(experience = %root.display(), "editor: WebView2 surface created");
                 }
                 Err(e) => {
+                    editor_set_native_visible(hwnd, true);
                     tracing::warn!(error = %e, "editor: WebView2 unavailable, using RichEdit");
                 }
             }
@@ -3630,7 +3646,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
                     LPARAM(label.as_ptr() as isize),
                 );
             }
-            let initial = wide("Pick a file on the left. Save writes it; Restart applies saved files.");
+            let initial = wide("Pick a file on the left. Save writes it; Save and Restart applies it.");
             let _ = SetWindowTextW(status, PCWSTR(initial.as_ptr()));
             // Open main.js (else the first file) immediately so the code
             // area is populated on a fresh editor instead of staying
@@ -3674,6 +3690,28 @@ unsafe fn editor_state(hwnd: windows::Win32::Foundation::HWND) -> Option<&'stati
     }
 }
 
+fn editor_set_native_visible(hwnd: windows::Win32::Foundation::HWND, visible: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, ShowWindow, SW_HIDE, SW_SHOW};
+    let cmd = if visible { SW_SHOW } else { SW_HIDE };
+    for id in [
+        IDC_FILELIST,
+        IDC_EDIT,
+        IDC_STATUS,
+        IDC_SAVE,
+        IDC_RUN,
+        IDC_CLOSE,
+        IDC_NAMEEDIT,
+        IDC_NEWFILE,
+        IDC_RENAMEFILE,
+        IDC_DELETEFILE,
+        IDC_CONSOLE,
+    ] {
+        if let Ok(ctrl) = GetDlgItem(hwnd, id) {
+            let _ = ShowWindow(ctrl, cmd);
+        }
+    }
+}
+
 fn editor_set_status(hwnd: windows::Win32::Foundation::HWND, text: &str) {
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SetWindowTextW};
     use windows_core::PCWSTR;
@@ -3682,6 +3720,14 @@ fn editor_set_status(hwnd: windows::Win32::Foundation::HWND, text: &str) {
         if !status.0.is_null() {
             let text_wide = wide(text);
             let _ = SetWindowTextW(status, PCWSTR(text_wide.as_ptr()));
+        }
+        // Mirror to the web interior when active (native control hidden).
+        let raw = editor_state(hwnd).and_then(|st| st.web.as_ref().map(|w| w.webview_raw));
+        if let Some(raw) = raw {
+            let _ = webedit::send_message(
+                raw,
+                &serde_json::json!({ "type": "status", "text": text }),
+            );
         }
     }
 }
@@ -3709,11 +3755,12 @@ fn editor_refresh_list(
             }
         }
     }
+    editor_send_files(state);
 }
 
 fn editor_refresh_console(
     hwnd: windows::Win32::Foundation::HWND,
-    state: &EditorState,
+    state: &mut EditorState,
 ) {
     use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SetWindowTextW};
     use windows_core::PCWSTR;
@@ -3733,13 +3780,17 @@ fn editor_refresh_console(
     let tail = strip_ansi(&raw_tail);
     unsafe {
         let console = GetDlgItem(hwnd, IDC_CONSOLE).unwrap_or_default();
-        if console.0.is_null() {
-            return;
-        }
-        if read_edit_text(console.0 as usize) != tail {
+        if !console.0.is_null() && read_edit_text(console.0 as usize) != tail {
             let text = wide(&tail);
             let _ = SetWindowTextW(console, PCWSTR(text.as_ptr()));
         }
+    }
+    if state.web.is_some() && state.console_sent != tail {
+        state.console_sent = tail.clone();
+        editor_web_send(
+            state,
+            serde_json::json!({ "type": "console", "text": tail }),
+        );
     }
 }
 
@@ -4005,6 +4056,353 @@ fn monaco_language(path: &Path) -> &'static str {
     }
 }
 
+fn editor_display_slash(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+fn editor_files_json(state: &EditorState) -> Vec<String> {
+    state
+        .files
+        .iter()
+        .map(|f| editor_display_slash(f))
+        .collect()
+}
+
+fn editor_web_send(state: &EditorState, value: serde_json::Value) {
+    if let Some(web) = state.web.as_ref() {
+        let _ = webedit::send_message(web.webview_raw, &value);
+    }
+}
+
+fn editor_send_files(state: &EditorState) {
+    editor_web_send(
+        state,
+        serde_json::json!({
+            "type": "files",
+            "files": editor_files_json(state),
+            "current": state.current.as_ref().map(|p| editor_display_slash(p)),
+        }),
+    );
+}
+
+fn editor_send_saved(state: &EditorState) {
+    editor_web_send(
+        state,
+        serde_json::json!({
+            "type": "saved",
+            "file": state.current.as_ref().map(|p| editor_display_slash(p)),
+        }),
+    );
+}
+
+/// Native-fallback confirmation (web mode prompts in-page instead).
+fn editor_confirm_native(
+    hwnd: windows::Win32::Foundation::HWND,
+    title: &str,
+    body: &str,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, IDOK, MB_ICONWARNING, MB_OKCANCEL,
+    };
+    let title_wide = wide(title);
+    let body_wide = wide(body);
+    unsafe {
+        MessageBoxW(
+            hwnd,
+            windows_core::PCWSTR(body_wide.as_ptr()),
+            windows_core::PCWSTR(title_wide.as_ptr()),
+            MB_OKCANCEL | MB_ICONWARNING,
+        ) == IDOK
+    }
+}
+
+fn editor_request_restart(state: &EditorState) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+    if let Ok(mut slot) = PENDING_EDITOR_RUN.lock() {
+        *slot = Some(state.root.clone());
+    }
+    if state.launcher_hwnd != 0 {
+        let launcher = HWND(state.launcher_hwnd as *mut core::ffi::c_void);
+        let _ = PostMessageW(
+            launcher,
+            APP_MESSAGE,
+            WPARAM(APP_CODE_EDITOR_RUN as usize),
+            LPARAM(0),
+        );
+    }
+}
+
+/// Write the currently open file. Text comes from the web page when
+/// it drives the save; otherwise the WebView2 slot / native edit text
+/// is used. Returns false (status already set) on any failure so
+/// callers like Save and Restart can abort.
+fn editor_save_current(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+    text: Option<String>,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetDlgItem, GetWindowTextLengthW, GetWindowTextW,
+    };
+    let Some(relative) = state.current.clone() else {
+        editor_set_status(hwnd, "Open a file first");
+        return false;
+    };
+    if is_binary_file(&relative) {
+        editor_set_status(
+            hwnd,
+            "Binary file — saving disabled (would overwrite the file)",
+        );
+        return false;
+    }
+    let text = match text {
+        Some(t) => t,
+        None => {
+            if let Some(web) = state.web.as_ref() {
+                web.content.lock().map(|s| s.clone()).unwrap_or_default()
+            } else {
+                unsafe {
+                    let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
+                    let len = GetWindowTextLengthW(edit).max(0) as usize;
+                    let mut buffer = vec![0u16; len + 1];
+                    let copied = GetWindowTextW(edit, &mut buffer);
+                    String::from_utf16_lossy(
+                        &buffer[..(copied.max(0) as usize).min(buffer.len())],
+                    )
+                }
+            }
+        }
+    };
+    match std::fs::write(state.root.join(&relative), text) {
+        Ok(()) => {
+            state.dirty = false;
+            editor_set_status(hwnd, &format!("Saved {}", relative.display()));
+            true
+        }
+        Err(e) => {
+            editor_set_status(hwnd, &format!("Save failed: {e}"));
+            false
+        }
+    }
+}
+
+fn editor_create_file(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+    name: &str,
+) {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name == ".." {
+        editor_set_status(hwnd, "Type a file name first (no folders)");
+        return;
+    }
+    let relative = PathBuf::from(name);
+    let full = state.root.join(&relative);
+    if full.exists() {
+        editor_set_status(hwnd, &format!("{name} already exists"));
+        return;
+    }
+    match std::fs::write(&full, "") {
+        Ok(()) => {
+            state.current = Some(relative.clone());
+            editor_refresh_list(hwnd, state);
+            editor_load_file(hwnd, state, &relative);
+            editor_set_status(hwnd, &format!("Created {name} — type code and Save"));
+        }
+        Err(e) => editor_set_status(hwnd, &format!("Create failed: {e}")),
+    }
+}
+
+/// Rename 'from' to the plain file name 'new_name' in the same folder.
+fn editor_rename_file(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+    from: &Path,
+    new_name: &str,
+) {
+    let new_name = new_name.trim();
+    if new_name.is_empty()
+        || new_name.contains('/')
+        || new_name.contains('\\')
+        || new_name == ".."
+    {
+        editor_set_status(hwnd, "Type a plain file name (no folders)");
+        return;
+    }
+    let relative = from
+        .parent()
+        .map(|parent| parent.join(new_name))
+        .unwrap_or_else(|| PathBuf::from(new_name));
+    if relative == from {
+        return;
+    }
+    let full = state.root.join(&relative);
+    if full.exists() {
+        editor_set_status(hwnd, &format!("{new_name} already exists"));
+        return;
+    }
+    match std::fs::rename(state.root.join(from), &full) {
+        Ok(()) => {
+            if state.current.as_deref() == Some(from) {
+                state.current = Some(relative.clone());
+            }
+            editor_refresh_list(hwnd, state);
+            editor_set_status(
+                hwnd,
+                &format!("Renamed {} to {}", from.display(), relative.display()),
+            );
+        }
+        Err(e) => editor_set_status(hwnd, &format!("Rename failed: {e}")),
+    }
+}
+
+/// Delete the currently open file (callers prompt first).
+fn editor_delete_current(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SetWindowTextW};
+    let Some(current) = state.current.clone() else {
+        editor_set_status(hwnd, "Open a file first");
+        return;
+    };
+    match std::fs::remove_file(state.root.join(&current)) {
+        Ok(()) => {
+            state.current = None;
+            state.dirty = false;
+            editor_refresh_list(hwnd, state);
+            unsafe {
+                let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
+                let empty = wide("");
+                let _ = SetWindowTextW(edit, windows_core::PCWSTR(empty.as_ptr()));
+            }
+            if let Some(web) = state.web.as_ref() {
+                let _ = webedit::set_content(web.webview_raw, "", "plaintext");
+            }
+            editor_set_status(hwnd, &format!("Deleted {}", current.display()));
+        }
+        Err(e) => editor_set_status(hwnd, &format!("Delete failed: {e}")),
+    }
+}
+
+fn editor_handle_web_message(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+    value: &serde_json::Value,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "ready" => {
+            // Page finished loading: (re)send open state in case the
+            // first send raced navigation.
+            match state.current.clone() {
+                Some(current) => editor_load_file(hwnd, state, &current),
+                None => editor_send_files(state),
+            }
+        }
+        "content" => {
+            if !state.loading {
+                state.dirty = true;
+            }
+        }
+        "save" => {
+            let text = value
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if editor_save_current(hwnd, state, text) {
+                editor_send_saved(state);
+            }
+        }
+        "saveAndRestart" => {
+            let text = value
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            if editor_save_current(hwnd, state, text) {
+                editor_send_saved(state);
+                editor_request_restart(state);
+                editor_set_status(hwnd, "Saved — restarting experience…");
+            }
+            // Save failed: status already explains; do not restart.
+        }
+        "delete" => editor_delete_current(hwnd, state),
+        "new" => {
+            let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            editor_create_file(hwnd, state, name);
+        }
+        "rename" => {
+            let from_name = value.get("from").and_then(|v| v.as_str()).unwrap_or("");
+            let to_name = value.get("to").and_then(|v| v.as_str()).unwrap_or("");
+            match state
+                .files
+                .iter()
+                .find(|f| editor_display_slash(f) == from_name)
+                .cloned()
+            {
+                Some(from) => editor_rename_file(hwnd, state, &from, to_name),
+                None => editor_set_status(hwnd, "File not found"),
+            }
+        }
+        "openFile" => {
+            let name = value.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            match state
+                .files
+                .iter()
+                .find(|f| editor_display_slash(f) == name)
+                .cloned()
+            {
+                Some(relative) => editor_load_file(hwnd, state, &relative),
+                None => editor_set_status(hwnd, "File not found"),
+            }
+        }
+        "cancel" => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        _ => {}
+    }
+}
+
+/// Drain queued page messages. Sends pump messages, so a drain can be
+/// re-entered from a nested pump; the draining flag defers nested
+/// calls to the outer loop (which re-checks the queue).
+fn editor_drain_web_messages(
+    hwnd: windows::Win32::Foundation::HWND,
+    state: &mut EditorState,
+) {
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    if state.draining {
+        return;
+    }
+    let pending = match state.web.as_ref() {
+        Some(web) => web.pending.clone(),
+        None => return,
+    };
+    state.draining = true;
+    let mut destroyed = false;
+    while !destroyed {
+        let batch: Vec<serde_json::Value> = match pending.lock() {
+            Ok(mut slot) => std::mem::take(&mut *slot),
+            Err(_) => break,
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for value in &batch {
+            editor_handle_web_message(hwnd, state, value);
+            if !unsafe { IsWindow(hwnd) }.as_bool() {
+                destroyed = true;
+                break;
+            }
+        }
+    }
+    if !destroyed {
+        state.draining = false;
+    }
+}
+
 fn editor_load_file(
     hwnd: windows::Win32::Foundation::HWND,
     state: &mut EditorState,
@@ -4019,19 +4417,41 @@ fn editor_load_file(
         state.loading = true;
         if state.web.is_some() {
             let web_raw = state.web.as_ref().map(|w| w.webview_raw).unwrap_or(0);
-            if is_binary_file(relative) {
+            let binary = is_binary_file(relative);
+            let (shown, language) = if binary {
                 let info = editor_image_info(&full);
-                let shown = format!(
-                    "[Binary file — editing disabled]\n\n{}\n\n{}",
-                    relative.display(),
-                    info
-                );
-                let _ = webedit::set_content(web_raw, &shown, "plaintext");
+                (
+                    format!(
+                        "[Binary file — editing disabled]\n\n{}\n\n{}",
+                        relative.display(),
+                        info
+                    ),
+                    "plaintext",
+                )
             } else {
-                let content = std::fs::read_to_string(&full)
-                    .unwrap_or_else(|_| "/* could not read file */".to_string());
-                let _ = webedit::set_content(web_raw, &content, monaco_language(relative));
+                (
+                    std::fs::read_to_string(&full)
+                        .unwrap_or_else(|_| "/* could not read file */".to_string()),
+                    monaco_language(relative),
+                )
+            };
+            if let Some(web) = state.web.as_ref() {
+                if let Ok(mut slot) = web.content.lock() {
+                    *slot = shown.clone();
+                }
             }
+            let _ = webedit::set_content(web_raw, &shown, language);
+            let _ = webedit::send_message(
+                web_raw,
+                &serde_json::json!({
+                    "type": "open",
+                    "file": editor_display_slash(relative),
+                    "files": editor_files_json(state),
+                    "language": language,
+                    "binary": binary,
+                    "content": shown,
+                }),
+            );
             state.loading = false;
             state.dirty = false;
             editor_set_status(hwnd, &format!("{} — saved", relative.display()));
@@ -4101,6 +4521,12 @@ unsafe extern "system" fn editor_proc(
     const WM_CTLCOLORLISTBOX: u32 = 0x0134;
     const WM_CTLCOLORSTATIC: u32 = 0x0138;
     unsafe {
+        if msg == webedit::WM_EDITOR_WEB {
+            if let Some(state) = editor_state(hwnd) {
+                editor_drain_web_messages(hwnd, state);
+            }
+            return LRESULT(0);
+        }
         match msg {
             WM_COMMAND => {
                 let Some(state) = editor_state(hwnd) else {
@@ -4124,42 +4550,14 @@ unsafe extern "system" fn editor_proc(
                             state.dirty = true;
                             editor_set_status(
                                 hwnd,
-                                "Unsaved changes — Save writes the file. Restart applies saved files.",
+                                "Unsaved changes — Save writes the file. Save and Restart applies saved files.",
                             );
                         }
                     }
                     IDC_NEWFILE => {
                         let name_edit = GetDlgItem(hwnd, IDC_NAMEEDIT).unwrap_or_default();
                         let name = read_edit_text(name_edit.0 as usize);
-                        let name = name.trim();
-                        if name.is_empty()
-                            || name.contains('/')
-                            || name.contains('\\')
-                            || name == ".."
-                        {
-                            editor_set_status(hwnd, "Type a file name first (no folders)");
-                        } else {
-                            let relative = PathBuf::from(name);
-                            let full = state.root.join(&relative);
-                            if full.exists() {
-                                editor_set_status(hwnd, &format!("{name} already exists"));
-                            } else {
-                                match std::fs::write(&full, "") {
-                                    Ok(()) => {
-                                        state.current = Some(relative.clone());
-                                        editor_refresh_list(hwnd, state);
-                                        editor_load_file(hwnd, state, &relative);
-                                        editor_set_status(
-                                            hwnd,
-                                            &format!("Created {name} — type code and Save"),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        editor_set_status(hwnd, &format!("Create failed: {e}"))
-                                    }
-                                }
-                            }
-                        }
+                        editor_create_file(hwnd, state, &name);
                     }
                     IDC_RENAMEFILE => {
                         let Some(current) = state.current.clone() else {
@@ -4168,115 +4566,41 @@ unsafe extern "system" fn editor_proc(
                         };
                         let name_edit = GetDlgItem(hwnd, IDC_NAMEEDIT).unwrap_or_default();
                         let name = read_edit_text(name_edit.0 as usize);
-                        let name = name.trim();
-                        if name.is_empty()
-                            || name.contains('/')
-                            || name.contains('\\')
-                            || name == ".."
-                        {
-                            editor_set_status(hwnd, "Type the new name in the name box");
-                        } else {
-                            let relative = PathBuf::from(name);
-                            let full = state.root.join(&relative);
-                            if full.exists() {
-                                editor_set_status(hwnd, &format!("{name} already exists"));
-                            } else {
-                                match std::fs::rename(state.root.join(&current), &full) {
-                                    Ok(()) => {
-                                        state.current = Some(relative.clone());
-                                        editor_refresh_list(hwnd, state);
-                                        editor_set_status(
-                                            hwnd,
-                                            &format!(
-                                                "Renamed {} to {}",
-                                                current.display(),
-                                                relative.display()
-                                            ),
-                                        );
-                                    }
-                                    Err(e) => {
-                                        editor_set_status(hwnd, &format!("Rename failed: {e}"))
-                                    }
-                                }
-                            }
-                        }
+                        editor_rename_file(hwnd, state, &current, &name);
                     }
                     IDC_DELETEFILE => {
                         let Some(current) = state.current.clone() else {
                             editor_set_status(hwnd, "Open a file first");
                             return LRESULT(0);
                         };
-                        match std::fs::remove_file(state.root.join(&current)) {
-                            Ok(()) => {
-                                state.current = None;
-                                editor_refresh_list(hwnd, state);
-                                let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
-                                let empty = wide("");
-                                let _ = SetWindowTextW(
-                                    edit,
-                                    windows_core::PCWSTR(empty.as_ptr()),
-                                );
-                                if let Some(web) = state.web.as_ref() {
-                                    let _ = webedit::set_content(web.webview_raw, "", "plaintext");
-                                }
-                                editor_set_status(
-                                    hwnd,
-                                    &format!("Deleted {}", current.display()),
-                                );
-                            }
-                            Err(e) => {
-                                editor_set_status(hwnd, &format!("Delete failed: {e}"))
-                            }
+                        let prompt = format!(
+                            "This permanently deletes {} from the experience folder. This can't be undone.\n\nClick OK to delete it.",
+                            current.display()
+                        );
+                        if editor_confirm_native(hwnd, "Delete file?", &prompt) {
+                            editor_delete_current(hwnd, state);
                         }
                     }
                     IDC_SAVE => {
-                        let Some(relative) = state.current.clone() else {
-                            return LRESULT(0);
-                        };
-                        if is_binary_file(&relative) {
-                            editor_set_status(hwnd, "Binary file — saving disabled (would overwrite the file)");
-                            return LRESULT(0);
-                        }
-                        let text = if let Some(web) = state.web.as_ref() {
-                            web.content
-                                .lock()
-                                .map(|s| s.clone())
-                                .unwrap_or_default()
-                        } else {
-                            let edit = GetDlgItem(hwnd, IDC_EDIT).unwrap_or_default();
-                            let len = GetWindowTextLengthW(edit).max(0) as usize;
-                            let mut buffer = vec![0u16; len + 1];
-                            let copied = GetWindowTextW(edit, &mut buffer);
-                            String::from_utf16_lossy(
-                                &buffer[..(copied.max(0) as usize).min(buffer.len())],
-                            )
-                        };
-                        let full = state.root.join(&relative);
-                        match std::fs::write(&full, text) {
-                            Ok(()) => {
-                                state.dirty = false;
-                                editor_set_status(
-                                    hwnd,
-                                    &format!("Saved {} — Restart applies saved files", relative.display()),
-                                );
-                            }
-                            Err(e) => editor_set_status(hwnd, &format!("Save failed: {e}")),
+                        if editor_save_current(hwnd, state, None) {
+                            editor_send_saved(state);
                         }
                     }
                     IDC_RUN => {
-                        if let Ok(mut slot) = PENDING_EDITOR_RUN.lock() {
-                            *slot = Some(state.root.clone());
+                        // Save and Restart: save first; abort (status
+                        // already set) when there is nothing to save,
+                        // the file is binary, or the write fails.
+                        if editor_save_current(hwnd, state, None) {
+                            editor_send_saved(state);
+                            editor_request_restart(state);
+                            editor_set_status(hwnd, "Saved — restarting experience…");
                         }
-                        if state.launcher_hwnd != 0 {
-                            let launcher = windows::Win32::Foundation::HWND(
-                                state.launcher_hwnd as *mut core::ffi::c_void,
-                            );
-                            let _ = PostMessageW(launcher, APP_MESSAGE, WPARAM(APP_CODE_EDITOR_RUN as usize), LPARAM(0));
-                        }
-                        editor_set_status(hwnd, "Restart requested with saved files");
                     }
                     IDC_CLOSE => {
-                        let _ = DestroyWindow(hwnd);
+                        // Route through WM_CLOSE so web mode runs the
+                        // page discard prompt and native mode asks
+                        // when there are unsaved changes.
+                        let _ = PostMessageW(hwnd, 0x0010, WPARAM(0), LPARAM(0));
                     }
                     _ => {}
                 }
@@ -4308,8 +4632,9 @@ unsafe extern "system" fn editor_proc(
                         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
                         let mut rect = RECT::default();
                         let _ = GetClientRect(hwnd, &mut rect);
-                        let w = (rect.right - rect.left - 268).max(10);
-                        webedit::set_bounds(web.controller_raw, 252, 16, w, 520);
+                        let w = (rect.right - rect.left).max(1);
+                        let h = (rect.bottom - rect.top).max(1);
+                        webedit::set_bounds(web.controller_raw, 0, 0, w, h);
                     }
                 }
                 LRESULT(0)
@@ -4319,13 +4644,51 @@ unsafe extern "system" fn editor_proc(
                 if wparam.0 == 1 {
                     if let Some(state) = editor_state(hwnd) {
                         editor_refresh_console(hwnd, state);
+                        editor_drain_web_messages(hwnd, state);
                     }
                 }
                 LRESULT(0)
             }
             0x0010 => {
                 // WM_CLOSE
-                let _ = DestroyWindow(hwnd);
+                match editor_state(hwnd) {
+                    Some(state) if state.web.is_some() => {
+                        // The page runs the same dirty-check discard
+                        // prompt as its Cancel button, then posts
+                        // cancel (or stays open).
+                        let raw = state.web.as_ref().map(|w| w.webview_raw);
+                        if let Some(raw) = raw {
+                            let _ = webedit::eval_js(
+                                raw,
+                                "if (window.fluidosCloseRequest) { window.fluidosCloseRequest(); }",
+                            );
+                        }
+                    }
+                    Some(state) => {
+                        if state.dirty {
+                            let file = state
+                                .current
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            let prompt = format!(
+                                "{file} has unsaved changes. Closing the editor will discard them.\n\nClick OK to discard and close."
+                            );
+                            if editor_confirm_native(
+                                hwnd,
+                                "Discard unsaved changes?",
+                                &prompt,
+                            ) {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                        } else {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                    }
+                    None => {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
                 LRESULT(0)
             }
             0x0002 => {

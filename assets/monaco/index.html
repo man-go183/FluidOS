@@ -5,7 +5,73 @@
 <title>FluidOS Editor</title>
 <link rel="stylesheet" href="vs/editor/editor.main.css">
 <style>
-  html, body, #container { margin: 0; height: 100%; width: 100%; background: #1e1e29; }
+  html, body { margin: 0; height: 100%; background: #0d1114; color: #dbe4ea; font-family: "Segoe UI", system-ui, sans-serif; overflow: hidden; }
+  #app { position: relative; display: flex; height: 100%; }
+
+  /* Sidebar */
+  #sidebar { width: 252px; flex: none; display: flex; flex-direction: column; background: #10161b; border-right: 1px solid #26313a; min-height: 0; }
+  .side-head { padding: 14px 16px 10px; font-size: 11px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; }
+  #files { flex: 1; overflow-y: auto; min-height: 0; }
+  .file { display: flex; align-items: center; gap: 9px; padding: 8px 16px; font-size: 14px; color: #c7d0d8; cursor: default; }
+  .file .ico { width: 16px; text-align: center; font-size: 12px; color: #5b6b76; flex: none; }
+  .file.active { background: #173a3f; color: #e6f4f1; box-shadow: inset 3px 0 0 #14b8a6; }
+  .file.active .ico { color: #14b8a6; }
+  .file .pen { margin-left: auto; color: #46545f; flex: none; display: flex; cursor: pointer; }
+  .file:hover .pen { color: #9fb2bf; }
+  .file.active .pen { color: #14b8a6; }
+  .file .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .file input.rename { flex: 1; min-width: 0; background: #0d1114; color: #e6edf2; border: 1px solid #14b8a6; border-radius: 4px; font: inherit; font-size: 14px; padding: 4px 8px; outline: none; }
+  .side-foot { padding: 12px; border-top: 1px solid #26313a; }
+  #newRow { display: none; gap: 8px; margin-bottom: 10px; }
+  #newRow.visible { display: flex; }
+  #newName { flex: 1; min-width: 0; background: #0d1114; color: #e6edf2; border: 1px solid #334654; border-radius: 6px; font: inherit; font-size: 13px; padding: 7px 10px; outline: none; }
+  #newName:focus { border-color: #14b8a6; }
+  #newBtn { width: 100%; }
+
+  button { font: inherit; font-size: 13px; color: #dbe4ea; background: #22303b; border: 1px solid #334654; border-radius: 6px; padding: 8px 12px; cursor: pointer; }
+  button:hover { background: #2a3d4b; }
+  button.primary { background: #0d9488; border-color: #0d9488; color: #eafffb; font-weight: 600; }
+  button.primary:hover { background: #14b8a6; }
+  button.red { background: #8c2b3e; border-color: #a83a50; color: #ffffff; }
+  button.red:hover { background: #a83a50; }
+  button.redghost { background: transparent; border-color: #a83a50; color: #e0657f; }
+  button.redghost:hover { background: rgba(168,58,80,.16); }
+
+  /* Main column */
+  #main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+  #topbar { flex: none; height: 42px; display: flex; align-items: center; justify-content: flex-end; padding: 0 12px; background: #10161b; border-bottom: 1px solid #26313a; }
+  #topbar button { padding: 6px 14px; background: transparent; color: #9fb2bf; }
+  #container { flex: 1; min-height: 0; background: #1e1e1e; }
+  #console { flex: none; height: 118px; border-top: 1px solid #26313a; background: #0a0e11; display: flex; flex-direction: column; }
+  .console-head { padding: 7px 14px 5px; font-size: 10px; letter-spacing: .14em; color: #7d8b96; font-weight: 600; }
+  #consoleBody { padding: 0 14px; font-family: "Cascadia Code", Consolas, monospace; font-size: 12px; line-height: 1.5; color: #93a5b1; overflow: hidden; white-space: pre-wrap; word-break: break-all; }
+
+  /* Bottom bar */
+  #statusbar { flex: none; height: 46px; display: flex; align-items: center; gap: 14px; padding: 0 14px; background: #10161b; border-top: 1px solid #26313a; }
+  #statusWrap { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #c7d0d8; min-width: 0; }
+  #dot { width: 8px; height: 8px; border-radius: 50%; background: #14b8a6; flex: none; }
+  #dot.unsaved { background: #e8b93e; }
+  #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #cursorText { font-size: 12px; color: #7d8b96; flex: none; }
+  #statusbar .spacer { flex: 1; }
+  #statusbar button { padding: 7px 16px; }
+
+  /* Loading spinner (until Monaco is ready) */
+  #loadingWrap { position: absolute; inset: 0; background: #0d1114; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; z-index: 4; }
+  #loadingWrap.hidden { display: none; }
+  .spinner { width: 44px; height: 44px; border-radius: 50%; border: 4px solid #26313a; border-top-color: #14b8a6; animation: fluidos-spin 0.9s linear infinite; }
+  @keyframes fluidos-spin { to { transform: rotate(360deg); } }
+  #loadingText { font-size: 13px; color: #7d8b96; letter-spacing: .06em; }
+
+  /* Confirmation prompt */
+  #promptWrap { position: absolute; inset: 0; background: rgba(4,6,8,.62); display: none; align-items: center; justify-content: center; z-index: 5; }
+  #promptWrap.visible { display: flex; }
+  .prompt { width: 430px; background: #141b21; border: 1px solid #334654; border-radius: 10px; box-shadow: 0 22px 70px rgba(0,0,0,.65); padding: 20px 22px 16px; }
+  .prompt h2 { margin: 0 0 8px; font-size: 16px; font-weight: 600; color: #eef3f6; }
+  .prompt p { margin: 0 0 16px; font-size: 13.5px; line-height: 1.55; color: #9fb2bf; }
+  .prompt code { font-family: "Cascadia Code", Consolas, monospace; color: #e6edf2; background: #0d1114; border: 1px solid #26313a; border-radius: 4px; padding: 1px 6px; font-size: 12.5px; }
+  .prompt-btns { display: flex; justify-content: flex-end; gap: 10px; }
+  .prompt-btns button { padding: 8px 18px; }
 </style>
 <script>
   // Diagnostics channel to the host log. Defined BEFORE loader.js so
@@ -24,23 +90,335 @@
   window.addEventListener('unhandledrejection', function (e) {
     fluidosReport({ type: 'pageerror', message: 'unhandledrejection: ' + String(e.reason && e.reason.message ? e.reason.message : e.reason), source: '', lineno: 0 });
   });
+
+  // Host -> page message entry point, defined before the UI exists:
+  // messages arriving early are buffered and replayed once the UI
+  // handler is registered. The host re-sends open state on 'ready'
+  // as well, so nothing depends on this buffer alone.
+  window.__fluidosPendingMsgs = [];
+  window.fluidosOnMessage = function (m) {
+    if (window.__fluidosHandleMessage) { window.__fluidosHandleMessage(m); }
+    else { window.__fluidosPendingMsgs.push(m); }
+  };
+  // Window close (OS X / Alt+F4) is routed here by the host so the
+  // same dirty-check prompt as the Cancel button runs. Before the UI
+  // is ready there is nothing unsaved to protect: close directly.
+  window.fluidosCloseRequest = function () {
+    if (window.__fluidosRequestClose) { window.__fluidosRequestClose(); }
+    else { fluidosReport({ type: 'cancel' }); }
+  };
 </script>
 </head>
 <body>
-<div id="container"></div>
+<div id="app">
+  <aside id="sidebar">
+    <div class="side-head">EXPERIENCE FILES</div>
+    <div id="files"></div>
+    <div class="side-foot">
+      <div id="newRow">
+        <input id="newName" type="text" placeholder="file name (no folders)" spellcheck="false">
+        <button id="newCreate">Create</button>
+        <button id="newCancel">✕</button>
+      </div>
+      <button id="newBtn">New</button>
+    </div>
+  </aside>
+
+  <div id="main">
+    <div id="topbar"><button id="cancelBtn">Cancel</button></div>
+    <div id="container"></div>
+    <div id="console">
+      <div class="console-head">CONSOLE — SUPERVISOR.LOG TAIL</div>
+      <div id="consoleBody"></div>
+    </div>
+    <div id="statusbar">
+      <div id="statusWrap"><span id="dot"></span><span id="statusText">No file open</span></div>
+      <div id="cursorText"></div>
+      <div class="spacer"></div>
+      <button id="saveBtn" class="primary">Save</button>
+      <button id="restartBtn">Save and Restart</button>
+      <button id="deleteBtn" class="red">Delete</button>
+    </div>
+  </div>
+
+  <div id="loadingWrap">
+    <div class="spinner"></div>
+    <div id="loadingText">Loading editor…</div>
+  </div>
+
+  <div id="promptWrap">
+    <div class="prompt">
+      <h2 id="promptTitle"></h2>
+      <p id="promptBody"></p>
+      <div class="prompt-btns">
+        <button id="promptNo">Cancel</button>
+        <button id="promptYes">Delete</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script src="https://fluidos.local/vs/loader.js" onerror="fluidosReport({ type: 'pageerror', message: 'loader.js failed to load', source: 'vs/loader.js', lineno: 0 })"></script>
 <script>
-  // Real web workers: vs/base/worker/workerMain.js is vendored, so
-  // Monaco's default worker creation (loader-relative) finds it. The
-  // former dummy no-op worker caused unhandledrejection noise at
-  // ready time (worker RPC promises rejecting) — now gone.
-  require.config({ paths: { vs: 'https://fluidos.local/vs' } });
+  var PEN_SVG = '<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 17.25V21h3.75L17.819 9.93l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34a1.003 1.003 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/></svg>';
+
+  var editor = null;
+  var loading = false;
+  var currentFile = null;
+  var fileList = [];
+  var dirty = false;
+  var statusOverride = null;
+  var promptOnYes = null;
+
+  var filesEl = document.getElementById('files');
+  var dotEl = document.getElementById('dot');
+  var statusTextEl = document.getElementById('statusText');
+  var cursorEl = document.getElementById('cursorText');
+  var consoleBodyEl = document.getElementById('consoleBody');
+  var promptWrapEl = document.getElementById('promptWrap');
+  var promptTitleEl = document.getElementById('promptTitle');
+  var promptBodyEl = document.getElementById('promptBody');
+  var promptNoEl = document.getElementById('promptNo');
+  var promptYesEl = document.getElementById('promptYes');
+
+  function post(obj) {
+    try { window.chrome.webview.postMessage(JSON.stringify(obj)); } catch (e) {}
+  }
+  function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+  function iconFor(rel) {
+    var m = /\.([A-Za-z0-9]+)$/.exec(rel);
+    if (!m) return 'FILE';
+    var ext = m[1].toUpperCase();
+    if (ext === 'JS' || ext === 'MJS') return 'JS';
+    if (ext === 'JSON') return '{}';
+    return ext.slice(0, 4);
+  }
+  function updateStatus() {
+    dotEl.className = dirty ? 'unsaved' : '';
+    if (statusOverride) { statusTextEl.textContent = statusOverride; }
+    else if (currentFile) { statusTextEl.textContent = currentFile + ' — ' + (dirty ? 'unsaved' : 'saved'); }
+    else { statusTextEl.textContent = 'No file open'; }
+  }
+  function setStatusOverride(text) { statusOverride = text; updateStatus(); }
+
+  function showPrompt(title, bodyHtml, noLabel, yesLabel, yesClass, onYes) {
+    promptTitleEl.textContent = title;
+    promptBodyEl.innerHTML = bodyHtml;
+    promptNoEl.textContent = noLabel;
+    promptYesEl.textContent = yesLabel;
+    promptYesEl.className = yesClass || '';
+    promptOnYes = onYes || null;
+    promptWrapEl.classList.add('visible');
+    promptNoEl.focus();
+  }
+  function hidePrompt() {
+    promptWrapEl.classList.remove('visible');
+    promptOnYes = null;
+  }
+  promptNoEl.addEventListener('click', hidePrompt);
+  promptYesEl.addEventListener('click', function () {
+    var cb = promptOnYes;
+    hidePrompt();
+    if (cb) cb();
+  });
+  document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && promptWrapEl.classList.contains('visible')) {
+      e.preventDefault();
+      hidePrompt();
+    }
+  });
+
+  function requestClose() {
+    if (dirty) {
+      showPrompt(
+        'Discard unsaved changes?',
+        '<code>' + escapeHtml(currentFile || '') + '</code> has unsaved changes. Closing the editor will discard them.',
+        'Keep editing', 'Discard & close', 'redghost',
+        function () { post({ type: 'cancel' }); }
+      );
+    } else {
+      post({ type: 'cancel' });
+    }
+  }
+  window.__fluidosRequestClose = requestClose;
+  document.getElementById('cancelBtn').addEventListener('click', requestClose);
+
+  function renderFiles() {
+    filesEl.innerHTML = '';
+    fileList.forEach(function (rel) {
+      var row = document.createElement('div');
+      row.className = 'file' + (rel === currentFile ? ' active' : '');
+      var ico = document.createElement('span');
+      ico.className = 'ico';
+      ico.textContent = iconFor(rel);
+      var name = document.createElement('span');
+      name.className = 'name';
+      name.textContent = rel;
+      var pen = document.createElement('span');
+      pen.className = 'pen';
+      pen.innerHTML = PEN_SVG;
+      pen.title = 'Rename';
+      pen.addEventListener('click', function (e) {
+        e.stopPropagation();
+        startRename(row, rel);
+      });
+      row.appendChild(ico);
+      row.appendChild(name);
+      row.appendChild(pen);
+      row.addEventListener('click', function () { openFile(rel); });
+      filesEl.appendChild(row);
+    });
+  }
+
+  function startRename(row, rel) {
+    if (row.querySelector('input.rename')) return;
+    var base = rel.split('/').pop();
+    row.innerHTML = '';
+    var input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'rename';
+    input.value = base;
+    input.spellcheck = false;
+    row.appendChild(input);
+    input.focus();
+    input.select();
+    var committed = false;
+    function commit() {
+      if (committed) return;
+      committed = true;
+      var name = input.value.trim();
+      if (name && name !== base) {
+        post({ type: 'rename', from: rel, to: name });
+      } else {
+        renderFiles();
+      }
+    }
+    input.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter') { commit(); }
+      else if (e.key === 'Escape') { committed = true; renderFiles(); }
+      e.stopPropagation();
+    });
+    input.addEventListener('click', function (e) { e.stopPropagation(); });
+    input.addEventListener('blur', commit);
+  }
+
+  function openFile(rel) {
+    if (rel === currentFile) return;
+    if (dirty) {
+      showPrompt(
+        'Discard unsaved changes?',
+        '<code>' + escapeHtml(currentFile || '') + '</code> has unsaved changes. Switching files will discard them.',
+        'Keep editing', 'Discard & switch', 'redghost',
+        function () { post({ type: 'openFile', name: rel }); }
+      );
+    } else {
+      post({ type: 'openFile', name: rel });
+    }
+  }
+
+  function setContentInternal(text, language) {
+    if (!editor) return;
+    loading = true;
+    try { monaco.editor.setModelLanguage(editor.getModel(), language || 'plaintext'); } catch (e) {}
+    editor.setValue(text || '');
+    loading = false;
+  }
+
+  window.fluidosSetContent = function (text, language) {
+    setContentInternal(text, language);
+  };
+
+  window.__fluidosHandleMessage = function (m) {
+    if (!m || typeof m !== 'object') return;
+    if (m.type === 'open') {
+      currentFile = m.file || null;
+      if (m.files) fileList = m.files;
+      dirty = false;
+      statusOverride = null;
+      if (editor) {
+        editor.updateOptions({ readOnly: !!m.binary });
+        if (typeof m.content === 'string') setContentInternal(m.content, m.language || 'plaintext');
+      }
+      renderFiles();
+      updateStatus();
+    } else if (m.type === 'files') {
+      fileList = m.files || [];
+      currentFile = m.current || null;
+      if (!m.current && editor) {
+        loading = true;
+        editor.setValue('');
+        loading = false;
+        dirty = false;
+        statusOverride = null;
+      }
+      renderFiles();
+      updateStatus();
+    } else if (m.type === 'status') {
+      setStatusOverride(m.text || '');
+    } else if (m.type === 'saved') {
+      dirty = false;
+      statusOverride = null;
+      if (m.file) currentFile = m.file;
+      updateStatus();
+    } else if (m.type === 'console') {
+      consoleBodyEl.textContent = m.text || '';
+    }
+  };
+
+  document.getElementById('saveBtn').addEventListener('click', function () {
+    post({ type: 'save', text: editor ? editor.getValue() : '' });
+  });
+  document.getElementById('restartBtn').addEventListener('click', function () {
+    post({ type: 'saveAndRestart', text: editor ? editor.getValue() : '' });
+  });
+  document.getElementById('deleteBtn').addEventListener('click', function () {
+    if (!currentFile) { setStatusOverride('Open a file first'); return; }
+    showPrompt(
+      'Delete ' + currentFile + '?',
+      'This permanently deletes <code>' + escapeHtml(currentFile) + '</code> from the experience folder. This can\'t be undone.',
+      'Cancel', 'Delete', 'red',
+      function () { post({ type: 'delete' }); }
+    );
+  });
+
+  var newRowEl = document.getElementById('newRow');
+  var newNameEl = document.getElementById('newName');
+  document.getElementById('newBtn').addEventListener('click', function () {
+    newRowEl.classList.add('visible');
+    newNameEl.focus();
+  });
+  function submitNew() {
+    var name = newNameEl.value.trim();
+    newNameEl.value = '';
+    newRowEl.classList.remove('visible');
+    if (name) post({ type: 'new', name: name });
+  }
+  document.getElementById('newCreate').addEventListener('click', submitNew);
+  document.getElementById('newCancel').addEventListener('click', function () {
+    newNameEl.value = '';
+    newRowEl.classList.remove('visible');
+  });
+  newNameEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') submitNew();
+    else if (e.key === 'Escape') { newNameEl.value = ''; newRowEl.classList.remove('visible'); }
+  });
+
+  window.addEventListener('keydown', function (e) {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      post({ type: 'save', text: editor ? editor.getValue() : '' });
+    }
+  });
+
   // NOTE: do NOT list vs/basic-languages/typescript/typescript here:
   // its factory synchronously requires vs/editor/editor.api, which
   // races the parallel editor.main load ("first mention" error). The
   // bundle's language contribution loads it lazily on first use.
+  require.config({ paths: { vs: 'https://fluidos.local/vs' } });
   require(['vs/editor/editor.main'], function () {
-    var editor = monaco.editor.create(document.getElementById('container'), {
+    editor = monaco.editor.create(document.getElementById('container'), {
       value: '',
       language: 'javascript',
       theme: 'vs-dark',
@@ -50,31 +428,36 @@
       minimap: { enabled: false },
       scrollBeyondLastLine: false
     });
-    var loading = false;
-    window.fluidosSetContent = function (text, language) {
-      loading = true;
-      try { monaco.editor.setModelLanguage(editor.getModel(), language || 'plaintext'); } catch (e) {}
-      editor.setValue(text || '');
-      loading = false;
-    };
     editor.onDidChangeModelContent(function () {
       if (loading) return;
-      window.chrome.webview.postMessage(JSON.stringify({ type: 'content', text: editor.getValue() }));
+      dirty = true;
+      statusOverride = null;
+      updateStatus();
+      post({ type: 'content', text: editor.getValue() });
     });
-    window.addEventListener('keydown', function (e) {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        window.chrome.webview.postMessage(JSON.stringify({ type: 'content', text: editor.getValue() }));
-      }
+    editor.onDidChangeCursorPosition(function (e) {
+      cursorEl.textContent = 'Ln ' + e.position.lineNumber + ', Col ' + e.position.column;
     });
-    window.__fluidosReady = true;
-    fluidosReport({ type: 'ready' });
+    window.fluidosSetContent = function (text, language) {
+      setContentInternal(text, language);
+    };
+    // Replay anything the host sent before the UI was ready.
+    var buffered = window.__fluidosPendingMsgs || [];
+    window.__fluidosPendingMsgs = [];
+    buffered.forEach(function (m) { window.__fluidosHandleMessage(m); });
     if (window.__fluidosPending) {
       var p = window.__fluidosPending;
       window.__fluidosPending = null;
-      window.fluidosSetContent(p[0], p[1]);
+      setContentInternal(p[0], p[1]);
     }
+    renderFiles();
+    updateStatus();
+    document.getElementById('loadingWrap').classList.add('hidden');
+    window.__fluidosReady = true;
+    fluidosReport({ type: 'ready' });
   }, function (err) {
+    var lt = document.getElementById('loadingText');
+    if (lt) lt.textContent = 'Editor failed to load — see supervisor log';
     fluidosReport({
       type: 'pageerror',
       message: 'require failed: ' + String(err && err.message ? err.message : err),

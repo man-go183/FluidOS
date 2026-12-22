@@ -51,6 +51,10 @@ impl From<HRESULT> for WvError {
 }
 type WvResult<T> = std::result::Result<T, WvError>;
 
+/// Window message posted to the editor window when the page sends
+/// a message (drained from `WebEditor::pending` in editor_proc).
+pub const WM_EDITOR_WEB: u32 = 0x8123;
+
 /// Live WebView2 editor. Raw COM pointers are stored as usize because
 /// `EditorState` lives in the host's message-loop thread and is only
 /// touched there; `shutdown` reconstructs and releases them.
@@ -59,6 +63,10 @@ pub struct WebEditor {
     pub webview_raw: usize,
     /// Latest document text pushed by Monaco on every edit.
     pub content: Arc<Mutex<String>>,
+    /// Every parsed page message, in arrival order, until the host
+    /// window drains it (WM_EDITOR_WEB). Lets the page drive file
+    /// operations instead of only syncing content.
+    pub pending: Arc<Mutex<Vec<serde_json::Value>>>,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -153,6 +161,9 @@ fn create_inner(
     // Monaco -> host content sync: every edit posts the full document.
     let content = Arc::new(Mutex::new(String::new()));
     let content_clone = content.clone();
+    let pending = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let pending_clone = pending.clone();
+    let parent_raw = parent_hwnd;
     let mut token: i64 = 0;
     unsafe {
         webview.add_WebMessageReceived(
@@ -174,6 +185,15 @@ fn create_inner(
                             Err(_) => serde_json::Value::Null,
                         };
                         {
+                            if let Ok(mut slot) = pending_clone.lock() {
+                                slot.push(value.clone());
+                            }
+                            let _ = windows60::Win32::UI::WindowsAndMessaging::PostMessageW(
+                                HWND60(parent_raw as *mut std::ffi::c_void),
+                                WM_EDITOR_WEB,
+                                windows60::Win32::Foundation::WPARAM(0),
+                                windows60::Win32::Foundation::LPARAM(0),
+                            );
                             match value.get("type").and_then(|v| v.as_str()) {
                                 Some("ready") => {
                                     tracing::info!(
@@ -258,6 +278,7 @@ fn create_inner(
         controller_raw,
         webview_raw,
         content,
+        pending,
     };
     eval_js_raw(
         editor.webview_raw,
@@ -309,6 +330,15 @@ pub fn set_content(webview_raw: usize, text: &str, language: &str) -> std::resul
         &format!(
             "if (window.fluidosSetContent) {{ window.fluidosSetContent({text_json}, {lang_json}); }} else {{ window.__fluidosPending = [{text_json}, {lang_json}]; }}"
         ),
+    )
+}
+
+/// Send a JSON message to the page handler (`window.fluidosOnMessage`).
+/// The page buffers messages that arrive before its UI is ready.
+pub fn send_message(webview_raw: usize, value: &serde_json::Value) -> std::result::Result<(), String> {
+    eval_js(
+        webview_raw,
+        &format!("if (window.fluidosOnMessage) {{ window.fluidosOnMessage({value}); }}"),
     )
 }
 
