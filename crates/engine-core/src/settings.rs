@@ -163,6 +163,7 @@ impl AppSettings {
             _ => system_dark,
         }
     }
+}
 
 /// Windows primary language id for English is 0x09 (LANG_ENGLISH);
 /// the low 10 bits carry the primary language.
