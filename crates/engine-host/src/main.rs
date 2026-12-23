@@ -2154,6 +2154,13 @@ impl Supervisor {
             self.dirty = false;
         }
         if self.theme_dirty {
+            // Caption last, one frame later: the caption repaint is
+            // synchronous while the body just drawn presents async
+            // (DComp commit at vsync). Applying the caption in the same
+            // instant makes the header visibly lead the body by a frame;
+            // a short pause lets the body present first so both land
+            // together.
+            std::thread::sleep(std::time::Duration::from_millis(33));
             self.apply_launcher_titlebar_theme();
             self.theme_dirty = false;
         }
@@ -4282,6 +4289,12 @@ fn editor_apply_theme(
             let _ = UpdateWindow(hwnd);
         }
     }
+    // Caption last, one frame later (see launcher theme_dirty): body
+    // surfaces (web message to WebView2/Monaco, RichEdit paint) present
+    // asynchronously, while apply_titlebar_theme repaints the DWM
+    // caption synchronously. Pausing briefly after issuing the body
+    // lets it present first so header and body land together.
+    std::thread::sleep(std::time::Duration::from_millis(33));
     apply_titlebar_theme(hwnd, dark);
 }
 
