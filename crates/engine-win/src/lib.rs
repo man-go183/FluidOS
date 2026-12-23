@@ -664,8 +664,9 @@ mod platform {
         InvalidateRect, PAINTSTRUCT, SetWindowRgn, UpdateWindow, WINDING,
     };
     use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
-        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE,
+        DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW,
+        DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -944,16 +945,38 @@ mod platform {
             BackdropKind::TransientWindow => DWMSBT_TRANSIENTWINDOW,
             BackdropKind::TabbedWindow => DWMSBT_TABBEDWINDOW,
         };
-        unsafe {
+        let attr_result = unsafe {
             DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_SYSTEMBACKDROP_TYPE,
                 &value as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
                 std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             )
-            .map_err(|e| err(format!("DwmSetWindowAttribute(system backdrop) failed: {e}")))?;
+        };
+        // Legacy blur-behind alongside: the system-backdrop attribute is
+        // Win11-only and ignored elsewhere; blur-behind (whole window,
+        // hRgnBlur = null) is the pre-Win11 mechanism. Kind::None disables.
+        let blur = DWM_BLURBEHIND {
+            dwFlags: DWM_BB_ENABLE,
+            fEnable: windows::Win32::Foundation::BOOL(if backdrop == BackdropKind::None { 0 } else { 1 }),
+            hRgnBlur: windows::Win32::Graphics::Gdi::HRGN::default(),
+            fTransitionOnMaximized: windows::Win32::Foundation::BOOL(0),
+        };
+        let blur_result = unsafe { DwmEnableBlurBehindWindow(hwnd, &blur) };
+        tracing::info!(
+            backdrop_attr_ok = attr_result.is_ok(),
+            backdrop_attr_err = ?attr_result.as_ref().err().map(|e| e.to_string()),
+            blur_behind_ok = blur_result.is_ok(),
+            "backdrop applied"
+        );
+        if attr_result.is_ok() || blur_result.is_ok() {
+            Ok(())
+        } else {
+            Err(err(format!(
+                "DwmSetWindowAttribute(system backdrop) failed: {:?}",
+                attr_result.err()
+            )))
         }
-        Ok(())
     }
 
     fn apply_alpha(hwnd: HWND, alpha: u8) -> CoreResult<()> {
