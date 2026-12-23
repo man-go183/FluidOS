@@ -83,7 +83,8 @@ const w = await Engine.createWindow({
   style: "titled",          // or "borderless"
   shape: "rounded", radius: 18,   // or "rect" | "ellipse"
   // custom polygon mask (normalized 0..=1 points): shape: "custom", points: [[0,0.15],[1,0.15],[1,0.85],[0,0.85]]
-  // straight-segment SVG path mask: shape: "svg", path: "M0 20 L100 0 L100 100 L0 100 Z", viewBox: [100, 100]
+  // straight-segment + curve SVG path mask: shape: "svg", path: "M0 20 L100 0 L100 100 L0 100 Z", viewBox: [100, 100]
+  //   (M L H V C Q S Z supported, curves flattened; A arcs rejected. Without viewBox the path is fitted to its bounding box.)
   alpha: 255, alwaysOnTop: false, clickThrough: false,
 });
 w.clear("#18242E");
@@ -95,8 +96,12 @@ w.image("assets/test.jpg", x, y, w, h, 1.0); // opacity optional
 w.setAlpha(150); w.setClickThrough(true); w.setAlwaysOnTop(true);
 w.setPosition(x, y); w.setSize(w, h); w.close();
 w.setShape("rounded", { radius: 12 }); // re-mask at runtime: rect|rounded|ellipse|custom|svg; resize keeps the shape
+w.setVisible(false); w.hide(); w.show();   // independent visibility (hidden window still exists; see lifecycle)
 w.getState();            // {id,x,y,width,height,alpha,clickThrough,alwaysOnTop} | null
 Engine.closeWindow(w); Engine.getWindowState(w);
+// Placement extras on createWindow: monitor: 1 (index into Engine.system.displays()
+// order) or "primary" — given x/y are relative to that monitor, omitted axes center.
+// Anchored popup: anchor: other.getState(), placement: "below"|"above"|"left"|"right", offsetX/offsetY gaps.
 Engine.log("...");       // also console.log/warn/error -> experience log
 Engine.onEvent((ev) => {});                 // ev: {type,windowId,x,y,button,keyCode,char}
 w.onMouseDown((ev) => {});                  // also onMouseUp/onMouseMove/onMouseDoubleClick/onKeyDown/onKeyUp/onEvent
@@ -419,12 +424,15 @@ permission chips.
      `Engine.onLastWindowClosed`, Headless chip, launcher `· headless`
      marker) — implemented and runtime-proven (see
      [lifecycle section](#experience-lifecycle-headless-stay-alive)).
-   - **Shapes expansion (partial, runtime-proven):** custom polygon masks
-     (`points`), straight-segment SVG path masks (`path` + optional
-     `viewBox`), and runtime `w.setShape(...)`. Remaining window-system
-     items from the review (blur/backdrop, popup/anchored positioning,
-     flexible interaction modes, dedicated multi-monitor placement) are
-     deferred to a later build.
+   - **Shapes expansion:** custom polygon masks (`points`), SVG path masks
+     (`path` + optional `viewBox`; M/L/H/V/C/Q/S/Z with curve flattening) and
+     runtime `w.setShape(...)` are runtime-proven; independent visibility
+     (`w.show()/hide()/setVisible()`), multi-monitor placement (`monitor`
+     index/"primary"), anchored popup placement (`anchor` rect +
+     `placement` + offsets) and SVG curve flattening are implemented in
+     this build, awaiting verification. Still deferred from the review's §B:
+     blur/backdrop effects and flexible interaction modes (each needs a
+     design decision), plus SVG arc (A) commands.
    - **Launcher UI rewrite (remaining Build 4 work):** the launcher theme
      live-switch repaint lag (editor side is fixed; launcher chrome briefly
      lags the caption on theme change) is addressed with the new launcher UI
