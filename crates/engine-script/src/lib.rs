@@ -255,6 +255,250 @@ fn get_opt<'js, T: FromJs<'js>>(opts: &Object<'js>, key: &str) -> Result<Option<
     opts.get(key).map_err(|e| e.to_string())
 }
 
+fn js_number(v: &Value) -> Option<f32> {
+    v.as_float()
+        .map(|f| f as f32)
+        .or_else(|| v.as_int().map(|i| i as f32))
+}
+
+/// `points: [[x, y], ...]` — normalized 0..=1 fractions of window size.
+fn shape_points_from_value(v: &Value) -> Result<Vec<(f32, f32)>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "points must be an array of [x, y] pairs".to_string())?;
+    let mut points = Vec::new();
+    for i in 0..arr.len() {
+        let pair: Value = arr.get(i).map_err(|e| e.to_string())?;
+        let pair_arr = pair
+            .as_array()
+            .ok_or_else(|| "each point must be a [x, y] pair".to_string())?;
+        if pair_arr.len() < 2 {
+            return Err("each point must be a [x, y] pair".to_string());
+        }
+        let x: Value = pair_arr.get(0).map_err(|e| e.to_string())?;
+        let y: Value = pair_arr.get(1).map_err(|e| e.to_string())?;
+        match (js_number(&x), js_number(&y)) {
+            (Some(x), Some(y)) => points.push((x, y)),
+            _ => return Err("point coordinates must be numbers".to_string()),
+        }
+    }
+    Ok(points)
+}
+
+fn shape_viewbox(opts: &Object) -> Result<Option<(f32, f32)>, String> {
+    match get_opt::<rquickjs::Array>(opts, "viewBox")? {
+        None => Ok(None),
+        Some(arr) => {
+            if arr.len() < 2 {
+                return Err("viewBox must be [width, height]".to_string());
+            }
+            let w: Value = arr.get(0).map_err(|e| e.to_string())?;
+            let h: Value = arr.get(1).map_err(|e| e.to_string())?;
+            match (js_number(&w), js_number(&h)) {
+                (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Ok(Some((w, h))),
+                _ => Err("viewBox must be [width, height] with positive numbers".to_string()),
+            }
+        }
+    }
+}
+
+fn svg_read_number(path: &str, bytes: &[u8], i: &mut usize) -> Result<f32, String> {
+    while *i < bytes.len() && (bytes[*i] == b',' || bytes[*i].is_ascii_whitespace()) {
+        *i += 1;
+    }
+    let start = *i;
+    if *i < bytes.len() && (bytes[*i] == b'-' || bytes[*i] == b'+') {
+        *i += 1;
+    }
+    let mut seen_digit = false;
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b.is_ascii_digit() {
+            seen_digit = true;
+            *i += 1;
+        } else if b == b'.' {
+            *i += 1;
+        } else if (b == b'e' || b == b'E') && seen_digit {
+            *i += 1;
+            if *i < bytes.len() && (bytes[*i] == b'-' || bytes[*i] == b'+') {
+                *i += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if !seen_digit {
+        return Err(format!("expected number at position {start} in SVG path"));
+    }
+    path[start..*i]
+        .parse::<f32>()
+        .map_err(|_| format!("bad number in SVG path at position {start}"))
+}
+
+/// Minimal SVG path-data parser: M/m L/l H/h V/v Z/z straight segments
+/// only (implicit repeats included). Points come back normalized —
+/// divided by `viewBox` when given, else fitted to their bounding box.
+fn parse_svg_path_points(
+    path: &str,
+    view_box: Option<(f32, f32)>,
+) -> Result<Vec<(f32, f32)>, String> {
+    let bytes = path.as_bytes();
+    let mut raw: Vec<(f32, f32)> = Vec::new();
+    let (mut cx, mut cy) = (0f32, 0f32);
+    let (mut sx, mut sy) = (0f32, 0f32);
+    let mut cmd: u8 = 0;
+    let mut moveto_pending = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b',' || bytes[i].is_ascii_whitespace()) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() {
+            i += 1;
+            match b {
+                b'M' | b'm' => {
+                    cmd = b;
+                    moveto_pending = true;
+                }
+                b'L' | b'l' | b'H' | b'h' | b'V' | b'v' => {
+                    cmd = b;
+                    moveto_pending = false;
+                }
+                b'Z' | b'z' => {
+                    raw.push((sx, sy));
+                    cx = sx;
+                    cy = sy;
+                    cmd = 0;
+                    continue;
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported SVG path command '{}' (supported: M L H V Z)",
+                        other as char
+                    ))
+                }
+            }
+            continue;
+        }
+        if cmd == 0 {
+            return Err("SVG path data must start with a command (M...)".to_string());
+        }
+        let eff = if moveto_pending {
+            cmd
+        } else {
+            match cmd {
+                b'M' => b'L',
+                b'm' => b'l',
+                other => other,
+            }
+        };
+        match eff {
+            b'M' | b'm' | b'L' | b'l' => {
+                let x = svg_read_number(path, bytes, &mut i)?;
+                let y = svg_read_number(path, bytes, &mut i)?;
+                let (x, y) = if eff == b'm' || eff == b'l' {
+                    (cx + x, cy + y)
+                } else {
+                    (x, y)
+                };
+                if eff == b'M' || eff == b'm' {
+                    sx = x;
+                    sy = y;
+                    moveto_pending = false;
+                }
+                cx = x;
+                cy = y;
+                raw.push((x, y));
+            }
+            b'H' | b'h' => {
+                let x = svg_read_number(path, bytes, &mut i)?;
+                cx = if eff == b'h' { cx + x } else { x };
+                raw.push((cx, cy));
+            }
+            b'V' | b'v' => {
+                let y = svg_read_number(path, bytes, &mut i)?;
+                cy = if eff == b'v' { cy + y } else { y };
+                raw.push((cx, cy));
+            }
+            _ => return Err("internal SVG path parser state error".to_string()),
+        }
+    }
+    if raw.is_empty() {
+        return Err("SVG path produced no points".to_string());
+    }
+    Ok(match view_box {
+        Some((w, h)) => raw.into_iter().map(|(x, y)| (x / w, y / h)).collect(),
+        None => {
+            let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+            let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+            for &(x, y) in &raw {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            let span_x = max_x - min_x;
+            let span_y = max_y - min_y;
+            raw.into_iter()
+                .map(|(x, y)| {
+                    (
+                        if span_x > 0.0 { (x - min_x) / span_x } else { 0.0 },
+                        if span_y > 0.0 { (y - min_y) / span_y } else { 0.0 },
+                    )
+                })
+                .collect()
+        }
+    })
+}
+
+/// Build a WindowShape from a shape name plus an optional JS options
+/// object ({radius}, {points}, {path, viewBox}). Used by createWindow
+/// options and by w.setShape().
+fn shape_from_js(shape: &str, opts: Option<&Object>) -> Result<WindowShape, String> {
+    let (name, inline_radius) = match shape.split_once(':') {
+        Some((name, rest)) => (name.to_string(), rest.parse::<f32>().ok()),
+        None => (shape.to_string(), None),
+    };
+    let radius_opt = match opts {
+        Some(o) => get_opt::<f32>(o, "radius")?,
+        None => None,
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "rect" | "rectangle" => Ok(WindowShape::Rectangle),
+        "ellipse" => Ok(WindowShape::Ellipse),
+        "rounded" => Ok(WindowShape::Rounded {
+            radius: inline_radius.or(radius_opt).unwrap_or(18.0),
+        }),
+        "custom" => {
+            let o = opts.ok_or_else(|| {
+                "shape 'custom' requires options with points: [[x,y],...] (0..=1 fractions)"
+                    .to_string()
+            })?;
+            let pts = get_opt::<Value>(o, "points")?.ok_or_else(|| {
+                "shape 'custom' requires points: [[x,y],...] (0..=1 fractions)".to_string()
+            })?;
+            Ok(WindowShape::Custom(shape_points_from_value(&pts)?))
+        }
+        "svg" => {
+            let o = opts
+                .ok_or_else(|| "shape 'svg' requires options with path: \"M...\"".to_string())?;
+            let path = get_opt::<String>(o, "path")?
+                .ok_or_else(|| "shape 'svg' requires path: \"M...\"".to_string())?;
+            Ok(WindowShape::Custom(parse_svg_path_points(
+                &path,
+                shape_viewbox(o)?,
+            )?))
+        }
+        other => Err(format!(
+            "unknown window shape '{other}' (rect|rounded|ellipse|custom|svg)"
+        )),
+    }
+}
+
 fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     let mut options = WindowOptions::default();
     if let Some(title) = get_opt::<String>(opts, "title")? {
@@ -282,23 +526,7 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
         };
     }
     if let Some(shape) = get_opt::<String>(opts, "shape")? {
-        let radius_opt = get_opt::<f32>(opts, "radius")?;
-        let (name, inline_radius) = match shape.split_once(':') {
-            Some((name, rest)) => (name.to_string(), rest.parse::<f32>().ok()),
-            None => (shape.clone(), None),
-        };
-        options.shape = match name.to_ascii_lowercase().as_str() {
-            "rect" | "rectangle" => WindowShape::Rectangle,
-            "ellipse" => WindowShape::Ellipse,
-            "rounded" => WindowShape::Rounded {
-                radius: inline_radius.or(radius_opt).unwrap_or(18.0),
-            },
-            other => {
-                return Err(format!(
-                    "unknown window shape '{other}' (rect|rounded|ellipse)"
-                ))
-            }
-        };
+        options.shape = shape_from_js(&shape, Some(opts))?;
     }
     if let Some(alpha) = get_opt::<i32>(opts, "alpha")? {
         options.alpha = alpha.clamp(0, 255) as u8;
@@ -548,6 +776,20 @@ fn make_window_handle<'js>(
             engine_win::set_size(id, w, h)
                 .map_err(|e| js_err(&ctx, &format!("setSize failed: {e}")))
         })?,
+    )?;
+    obj.set(
+        "setShape",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, shape: String, rest: Rest<Value<'js>>| -> Result<(), Error> {
+                let opts_value = rest.first().cloned();
+                let opts_obj = opts_value.as_ref().and_then(|v| v.as_object());
+                let built = shape_from_js(&shape, opts_obj.as_ref())
+                    .map_err(|m| js_err(&ctx, &m))?;
+                engine_win::set_window_shape(id, built)
+                    .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
+            },
+        )?,
     )?;
     obj.set(
         "close",
@@ -5068,5 +5310,24 @@ mod tests {
         assert!(scoped_path(&state, "../escape.txt").is_err());
         assert!(scoped_path(&state, "sub/../../escape.txt").is_err());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn svg_path_parses_straight_segments_and_normalizes() {
+        // Square via M/L/H/V/Z with a 100x100 viewBox.
+        let pts = parse_svg_path_points("M10 10 H90 V90 H10 Z", Some((100.0, 100.0))).unwrap();
+        assert_eq!(pts[0], (0.1, 0.1));
+        assert_eq!(pts[1], (0.9, 0.1));
+        assert_eq!(pts[2], (0.9, 0.9));
+        assert_eq!(pts[3], (0.1, 0.9));
+        assert_eq!(pts[4], (0.1, 0.1)); // Z closes to subpath start
+        // Relative moves + implicit lineto after M; bbox fit without viewBox.
+        let pts = parse_svg_path_points("m 50 50 50 0 0 50 -50 0", None).unwrap();
+        assert_eq!(pts[0], (0.0, 0.0));
+        assert_eq!(pts[1], (1.0, 0.0));
+        assert_eq!(pts[2], (1.0, 1.0));
+        assert_eq!(pts[3], (0.0, 1.0));
+        // Curves are rejected, not silently approximated.
+        assert!(parse_svg_path_points("M0 0 C10 10 20 20 30 30", None).is_err());
     }
 }
