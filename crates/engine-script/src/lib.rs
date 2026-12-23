@@ -784,7 +784,7 @@ fn make_window_handle<'js>(
             move |ctx: Ctx<'js>, shape: String, rest: Rest<Value<'js>>| -> Result<(), Error> {
                 let opts_value = rest.first().cloned();
                 let opts_obj = opts_value.as_ref().and_then(|v| v.as_object());
-                let built = shape_from_js(&shape, opts_obj.as_ref())
+                let built = shape_from_js(&shape, opts_obj)
                     .map_err(|m| js_err(&ctx, &m))?;
                 engine_win::set_window_shape(id, built)
                     .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
