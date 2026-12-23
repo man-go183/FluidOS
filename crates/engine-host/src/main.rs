@@ -4188,18 +4188,22 @@ fn windows_system_dark() -> bool {
 /// refresh matters: changing the DWM attribute alone does not
 /// repaint the caption until a resize/reopen forces it.
 fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOP, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        GetForegroundWindow, SendMessageW, SetWindowPos, HWND_TOP, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCACTIVATE,
     };
     let value: i32 = if dark { 1 } else { 0 };
     unsafe {
-        let _ = DwmSetWindowAttribute(
+        if let Err(e) = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const core::ffi::c_void,
             std::mem::size_of::<i32>() as u32,
-        );
+        ) {
+            tracing::warn!(dark, error = %e, "titlebar: DwmSetWindowAttribute failed");
+        }
         let _ = SetWindowPos(
             hwnd,
             HWND_TOP,
@@ -4207,8 +4211,17 @@ fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
             0,
             0,
             0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+        // The caption is drawn by DWM and does not repaint on attribute
+        // change (RedrawWindow/SetWindowPos don't reach it; only
+        // activation/restore does — SO 74667186). Toggle WM_NCACTIVATE
+        // away and back so DWM redraws the caption, ending in the
+        // window's real activation state.
+        let active = GetForegroundWindow().0 == hwnd.0;
+        let first = if active { 0 } else { 1 };
+        let _ = SendMessageW(hwnd, WM_NCACTIVATE, WPARAM(first), LPARAM(0));
+        let _ = SendMessageW(hwnd, WM_NCACTIVATE, WPARAM(1 - first), LPARAM(0));
     }
 }
 
