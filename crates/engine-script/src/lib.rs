@@ -1640,6 +1640,16 @@ fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn
     if !extra_headers.is_empty() {
         header_text.push_str(extra_headers);
     }
+    // WinHTTP requires a Content-Length matching dwTotalLength when a
+    // body buffer is passed to WinHttpSendRequest in one shot.
+    if !spec.body.is_empty()
+        && !spec
+            .headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+    {
+        header_text.push_str(&format!("Content-Length: {}\r\n", spec.body.len()));
+    }
     let headers_wide = wide(&header_text);
     unsafe {
         let session = WinHttpOpen(
@@ -1698,7 +1708,12 @@ fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn
         let headers_arg: Option<&[u16]> = if header_text.is_empty() {
             None
         } else {
-            Some(&headers_wide[..])
+            // Drop the wide() trailing NUL: the windows crate passes
+            // slice.len() as dwHeadersLength, and a NUL inside the
+            // header block makes WinHttpSendRequest fail with
+            // ERROR_INVALID_PARAMETER (0x80070057).
+            let n = headers_wide.len().saturating_sub(1);
+            Some(&headers_wide[..n])
         };
         let body_ptr: Option<*const core::ffi::c_void> = if spec.body.is_empty() {
             None
@@ -4228,6 +4243,15 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                 let spec = NetOpts {
                     method: "GET".to_string(),
                     ..NetOpts::default()
+                };
+                // http_open only speaks http/https; a websocket URL is
+                // the same upgrade over the matching secure/plain scheme.
+                let url = if let Some(r) = url.strip_prefix("wss://") {
+                    format!("https://{r}")
+                } else if let Some(r) = url.strip_prefix("ws://") {
+                    format!("http://{r}")
+                } else {
+                    url
                 };
                 let (conn, status) = http_open(&spec, &url, &extra)
                     .map_err(|m| js_err(&ctx, &format!("websocket failed: {m}")))?;
