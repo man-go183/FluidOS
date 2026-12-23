@@ -939,28 +939,32 @@ mod platform {
         }
     }
 
+    // Win10 acrylic: SetWindowCompositionAttribute (undocumented user32
+    // export, absent from the windows crate) with an accent policy.
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowCompositionAttribute(
+            hwnd: HWND,
+            data: *const WinCompAttrData,
+        ) -> windows::Win32::Foundation::BOOL;
+    }
+
+    #[repr(C)]
+    struct AccentPolicy {
+        accent_state: u32,
+        accent_flags: u32,
+        gradient_color: u32,
+        animation_id: u32,
+    }
+
+    #[repr(C)]
+    struct WinCompAttrData {
+        attribute: u32,
+        data: *const core::ffi::c_void,
+        size_of_data: u32,
+    }
+
     fn apply_backdrop(hwnd: HWND, backdrop: BackdropKind) -> CoreResult<()> {
-        // Win10 acrylic: SetWindowCompositionAttribute (undocumented user32
-        // export, absent from the windows crate) with an accent policy.
-        #[repr(C)]
-        struct AccentPolicy {
-            accent_state: u32,
-            accent_flags: u32,
-            gradient_color: u32,
-            animation_id: u32,
-        }
-        #[repr(C)]
-        struct WinCompAttrData {
-            attribute: u32,
-            data: *const core::ffi::c_void,
-            size_of_data: u32,
-        }
-        extern "system" {
-            fn SetWindowCompositionAttribute(
-                hwnd: HWND,
-                data: *const WinCompAttrData,
-            ) -> windows::Win32::Foundation::BOOL;
-        }
         let value: DWM_SYSTEMBACKDROP_TYPE = match backdrop {
             BackdropKind::Auto => DWMSBT_AUTO,
             BackdropKind::None => DWMSBT_NONE,
