@@ -4011,7 +4011,7 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
         let want_web = prefer_web && editor_env != "richedit" && monaco_exists;
         if want_web {
             state.web_loading = true;
-            let _ = SetTimer(hwnd, 2, 50, None);
+            let _ = SetTimer(hwnd, 2, 16, None);
             // Hide native chrome before creation so the window never
             // flashes native controls; the native loading spinner
             // covers the whole load until the page signals ready.
@@ -5514,7 +5514,7 @@ unsafe extern "system" fn editor_proc(
                 } else if wparam.0 == 2 {
                     if let Some(state) = editor_state(hwnd) {
                         if state.web_loading {
-                            state.loading_angle = (state.loading_angle + 12) % 360;
+                            state.loading_angle = (state.loading_angle + 4) % 360;
                             let spin = GetDlgItem(hwnd, IDC_LOADING).unwrap_or_default();
                             if !spin.0.is_null() {
                                 let _ = windows::Win32::Graphics::Gdi::InvalidateRect(
