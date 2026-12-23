@@ -957,7 +957,7 @@ mod platform {
             let Some(p) = GetProcAddress(lib, s!("SetWindowCompositionAttribute")) else {
                 return None;
             };
-            Some(std::mem::transmute_copy::<_, SetWindowCompositionAttributeFn>(p))
+            Some(std::mem::transmute_copy::<_, SetWindowCompositionAttributeFn>(&p))
         });
         match f {
             Some(f) => {
