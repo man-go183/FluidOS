@@ -1488,8 +1488,11 @@ mod platform {
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
                 if let Some(surface) = state.dcomp.as_deref() {
                     if let Some(blur) = &surface._blur {
-                        let _ = blur.SetStandardDeviation2(stddev);
-                        let _ = surface.device.Commit();
+                        // Both COM calls are unsafe fns in windows 0.58.
+                        unsafe {
+                            let _ = blur.SetStandardDeviation2(stddev);
+                            let _ = surface.device.Commit();
+                        }
                         applied = true;
                     }
                 }
