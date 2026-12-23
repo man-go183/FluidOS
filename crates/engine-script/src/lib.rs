@@ -23,7 +23,7 @@
 
 use engine_core::{CoreError, CoreResult};
 use engine_win::{
-    Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, WindowShape,
+    BackdropKind, Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, WindowShape,
     WindowStateInfo, WindowStyle,
 };
 use rquickjs::function::{Opt, Rest};
@@ -583,6 +583,19 @@ fn shape_from_js(shape: &str, opts: Option<&Object>) -> Result<WindowShape, Stri
     }
 }
 
+fn backdrop_kind_from_str(s: &str) -> Result<BackdropKind, String> {
+    match s.to_ascii_lowercase().as_str() {
+        "auto" => Ok(BackdropKind::Auto),
+        "none" => Ok(BackdropKind::None),
+        "mica" | "mainwindow" => Ok(BackdropKind::MainWindow),
+        "acrylic" | "transient" => Ok(BackdropKind::TransientWindow),
+        "tabbed" => Ok(BackdropKind::TabbedWindow),
+        other => Err(format!(
+            "unknown backdrop '{other}' (auto|none|mica|acrylic|tabbed)"
+        )),
+    }
+}
+
 fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     let mut options = WindowOptions::default();
     let mut had_x = false;
@@ -627,6 +640,9 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     }
     if let Some(visible) = get_opt::<bool>(opts, "visible")? {
         options.visible = visible;
+    }
+    if let Some(backdrop) = get_opt::<String>(opts, "backdrop")? {
+        options.backdrop = Some(backdrop_kind_from_str(&backdrop)?);
     }
     // Monitor placement: `monitor` is an index into
     // Engine.system.displays() order, or "primary". Given x/y are
@@ -979,6 +995,17 @@ fn make_window_handle<'js>(
             engine_win::set_visible(id, true)
                 .map_err(|e| js_err(&ctx, &format!("show failed: {e}")))
         })?,
+    )?;
+    obj.set(
+        "setBackdrop",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, kind: String| -> Result<(), Error> {
+                let backdrop = backdrop_kind_from_str(&kind).map_err(|m| js_err(&ctx, &m))?;
+                engine_win::set_backdrop(id, backdrop)
+                    .map_err(|e| js_err(&ctx, &format!("setBackdrop failed: {e}")))
+            },
+        )?,
     )?;
     obj.set(
         "hide",
