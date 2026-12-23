@@ -325,6 +325,40 @@ pub fn quit_requested() -> bool {
     }
 }
 
+/// Disable/enable quitting when the last visible window is destroyed.
+/// Runtime mode disables it so the JS lifecycle decision (stay alive
+/// headless vs exit) can be made on a tick after the last close.
+pub fn set_quit_on_last_window_close(enabled: bool) {
+    #[cfg(windows)]
+    {
+        platform::set_quit_on_last_window_close(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+    }
+}
+
+/// Ask the message loop to quit (call from the loop thread, e.g. a tick).
+pub fn request_quit() {
+    #[cfg(windows)]
+    {
+        platform::request_quit()
+    }
+}
+
+/// Number of currently existing visible windows (loop thread).
+pub fn visible_window_count() -> usize {
+    #[cfg(windows)]
+    {
+        platform::visible_window_count()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
 /// One retained element of a window, derived from its draw commands.
 /// This is the element model the UIA provider exposes: the window
 /// root plus one element per content-bearing command (text/image).
@@ -658,6 +692,28 @@ mod platform {
 
     pub fn quit_requested() -> bool {
         QUIT_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    static QUIT_ON_LAST_CLOSE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(true);
+
+    pub fn set_quit_on_last_window_close(enabled: bool) {
+        QUIT_ON_LAST_CLOSE.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn request_quit() {
+        unsafe {
+            PostQuitMessage(0);
+        }
+    }
+
+    pub fn visible_window_count() -> usize {
+        WINDOWS.with(|cell| {
+            cell.borrow()
+                .values()
+                .filter(|s| s.options.visible)
+                .count()
+        })
     }
 
     fn record_frame(elapsed: std::time::Duration) {
@@ -1457,7 +1513,11 @@ mod platform {
                 // event at all) still stays alive on its timers.
                 if remaining_visible == 0 {
                     QUIT_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-                    PostQuitMessage(0);
+                    // Runtime mode may leave the loop running: the JS
+                    // lifecycle tick decides stay-headless vs quit.
+                    if QUIT_ON_LAST_CLOSE.load(std::sync::atomic::Ordering::SeqCst) {
+                        PostQuitMessage(0);
+                    }
                 }
                 LRESULT(0)
             }
