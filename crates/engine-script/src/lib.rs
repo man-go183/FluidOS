@@ -644,6 +644,9 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     if let Some(backdrop) = get_opt::<String>(opts, "backdrop")? {
         options.backdrop = Some(backdrop_kind_from_str(&backdrop)?);
     }
+    if let Some(blur) = get_opt::<f32>(opts, "blur")? {
+        options.blur = blur.max(0.0);
+    }
     // Monitor placement: `monitor` is an index into
     // Engine.system.displays() order, or "primary". Given x/y are
     // relative to that monitor's origin; omitted axes are centered.
@@ -1003,6 +1006,16 @@ fn make_window_handle<'js>(
                 let backdrop = backdrop_kind_from_str(&kind).map_err(|m| js_err(&ctx, &m))?;
                 engine_win::set_backdrop(id, backdrop)
                     .map_err(|e| js_err(&ctx, &format!("setBackdrop failed: {e}")))
+            },
+        )?,
+    )?;
+    obj.set(
+        "setBlur",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, amount: f32| -> Result<(), Error> {
+                engine_win::set_window_blur(id, amount.max(0.0))
+                    .map_err(|e| js_err(&ctx, &format!("setBlur failed: {e}")))
             },
         )?,
     )?;
