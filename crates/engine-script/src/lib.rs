@@ -4225,8 +4225,12 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n",
                     websocket_key()
                 );
+                let mut timeout_ms: i32 = 15_000;
                 if let Some(v) = rest.first() {
                     if let Some(o) = v.as_object() {
+                        if let Ok(Some(t)) = get_opt::<i64>(o, "timeoutMs") {
+                            timeout_ms = t.clamp(0, 600_000) as i32;
+                        }
                         if let Ok(Some(protos)) = get_opt::<rquickjs::Array>(o, "protocols") {
                             let names: Vec<String> = (0..protos.len())
                                 .filter_map(|i| protos.get::<String>(i).ok())
@@ -4242,6 +4246,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                 }
                 let spec = NetOpts {
                     method: "GET".to_string(),
+                    timeout_ms,
                     ..NetOpts::default()
                 };
                 // http_open only speaks http/https; a websocket URL is
