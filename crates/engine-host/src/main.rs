@@ -326,6 +326,31 @@ fn manifest_name(folder: &Path) -> Option<String> {
     value.get("name")?.as_str().map(str::to_string)
 }
 
+/// Static scan: does the entry script call Engine.setAlive (the
+/// headless declaration)? Resolves folder entries like the runtime
+/// (manifest main/entry/script, default main.js).
+fn entry_script_declares_headless(path: &Path) -> bool {
+    let entry = if path.is_dir() {
+        let mut entry_name = "main.js".to_string();
+        if let Ok(text) = std::fs::read_to_string(path.join("experience.json")) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                for key in ["main", "entry", "script"] {
+                    if let Some(e) = value.get(key).and_then(|v| v.as_str()) {
+                        entry_name = e.to_string();
+                        break;
+                    }
+                }
+            }
+        }
+        path.join(entry_name)
+    } else {
+        path.to_path_buf()
+    };
+    std::fs::read_to_string(entry)
+        .map(|src| src.contains("Engine.setAlive"))
+        .unwrap_or(false)
+}
+
 // ---------------------------------------------------------------------------
 // Named-pipe helpers (windows crate, verified signatures)
 // ---------------------------------------------------------------------------
@@ -668,6 +693,9 @@ struct Running {
     js_last_ms: f64,
     js_max_ms: f64,
     last_profile: Instant,
+    /// Runtime reported it is staying alive headless (last window
+    /// closed, lifecycle callback voted stay).
+    headless: bool,
 }
 
 enum ChildEvent {
@@ -675,6 +703,8 @@ enum ChildEvent {
     Log(String, String),
     /// name, frame_ms, fps, js_last_ms, js_max_ms (from runtime STATS).
     Stats(String, f64, f64, f64, f64),
+    /// Runtime is staying alive headless after its last window closed.
+    Headless(String),
 }
 
 #[derive(Debug, Clone)]
@@ -826,7 +856,7 @@ const ROW_H: f32 = 58.0;
 /// engine-script's require_permission capability strings. The toggles
 /// (data/<experience>/permissions.json) are the single permission store:
 /// a capability runs only while its toggle is on for that experience.
-const CAPABILITIES: [(&str, &str); 18] = [
+const CAPABILITIES: [(&str, &str); 19] = [
     ("battery", "Battery"),
     ("volume", "Volume"),
     ("media", "Media keys"),
@@ -845,6 +875,7 @@ const CAPABILITIES: [(&str, &str); 18] = [
     ("brightness", "Brightness"),
     ("wifi", "Wi-Fi"),
     ("devices", "Devices"),
+    ("headless", "Headless"),
 ];
 
 /// Size-cap ladders (MiB) for the network limits: global Settings
@@ -993,6 +1024,28 @@ impl Supervisor {
         self.load_permissions_file(entry_name).0
     }
 
+    /// Explicit denies in permissions.json (object form "denies" array).
+    /// Used by the headless toggle: declared-but-denied must differ from
+    /// never-touched (which defaults on when the entry declares it).
+    fn load_denies(&self, entry_name: &str) -> Vec<String> {
+        let text = match std::fs::read_to_string(self.permissions_path(entry_name)) {
+            Ok(t) => t,
+            Err(_) => return Vec::new(),
+        };
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return Vec::new(),
+        };
+        v.get("denies")
+            .and_then(|d| d.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn load_limits(&self, entry_name: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
         self.load_permissions_file(entry_name).1
     }
@@ -1002,32 +1055,49 @@ impl Supervisor {
         entry_name: &str,
         toggles: &[String],
         limits: (Option<u64>, Option<u64>, Option<u64>),
+        denies: &[String],
     ) -> Option<()> {
         let path = self.permissions_path(entry_name);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = if limits.0.is_none() && limits.1.is_none() && limits.2.is_none() {
+        let no_limits = limits.0.is_none() && limits.1.is_none() && limits.2.is_none();
+        let text = if no_limits && denies.is_empty() {
             serde_json::to_string(toggles).ok()?
         } else {
-            let mut lim = serde_json::Map::new();
-            if let Some(v) = limits.0 {
-                lim.insert("fetch_mb".to_string(), serde_json::Value::from(v));
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "grants".to_string(),
+                serde_json::Value::from(toggles.to_vec()),
+            );
+            if !no_limits {
+                let mut lim = serde_json::Map::new();
+                if let Some(v) = limits.0 {
+                    lim.insert("fetch_mb".to_string(), serde_json::Value::from(v));
+                }
+                if let Some(v) = limits.1 {
+                    lim.insert("download_mb".to_string(), serde_json::Value::from(v));
+                }
+                if let Some(v) = limits.2 {
+                    lim.insert("stream_mb".to_string(), serde_json::Value::from(v));
+                }
+                obj.insert("limits".to_string(), serde_json::Value::Object(lim));
             }
-            if let Some(v) = limits.1 {
-                lim.insert("download_mb".to_string(), serde_json::Value::from(v));
+            if !denies.is_empty() {
+                obj.insert(
+                    "denies".to_string(),
+                    serde_json::Value::from(denies.to_vec()),
+                );
             }
-            if let Some(v) = limits.2 {
-                lim.insert("stream_mb".to_string(), serde_json::Value::from(v));
-            }
-            serde_json::to_string(&serde_json::json!({"grants": toggles, "limits": lim})).ok()?
+            serde_json::to_string(&serde_json::Value::Object(obj)).ok()?
         };
         std::fs::write(&path, text).ok()
     }
 
     fn save_toggles(&self, entry_name: &str, toggles: &[String]) -> Option<()> {
         let limits = self.load_limits(entry_name);
-        self.write_permissions_file(entry_name, toggles, limits)
+        let denies = self.load_denies(entry_name);
+        self.write_permissions_file(entry_name, toggles, limits, &denies)
     }
 
     fn save_limits(
@@ -1036,7 +1106,47 @@ impl Supervisor {
         limits: (Option<u64>, Option<u64>, Option<u64>),
     ) -> Option<()> {
         let toggles = self.load_toggles(entry_name);
-        self.write_permissions_file(entry_name, &toggles, limits)
+        let denies = self.load_denies(entry_name);
+        self.write_permissions_file(entry_name, &toggles, limits, &denies)
+    }
+
+    /// Effective headless state for the launcher chip: explicit deny
+    /// wins, then explicit grant, else the scan default (entry script
+    /// contains an Engine.setAlive call). Mirrors the runtime rule.
+    fn headless_effective_host(&self, entry: &ExpEntry) -> bool {
+        if self
+            .load_denies(&entry.name)
+            .iter()
+            .any(|d| d == "headless")
+        {
+            return false;
+        }
+        if self
+            .load_toggles(&entry.name)
+            .iter()
+            .any(|g| g == "headless")
+        {
+            return true;
+        }
+        entry_script_declares_headless(&entry.path)
+    }
+
+    fn save_headless_toggle(&self, entry_name: &str, on: bool) -> Option<()> {
+        let mut grants = self.load_toggles(entry_name);
+        let mut denies = self.load_denies(entry_name);
+        if on {
+            if !grants.iter().any(|g| g == "headless") {
+                grants.push("headless".to_string());
+            }
+            denies.retain(|d| d != "headless");
+        } else {
+            grants.retain(|g| g != "headless");
+            if !denies.iter().any(|d| d == "headless") {
+                denies.push("headless".to_string());
+            }
+        }
+        let limits = self.load_limits(entry_name);
+        self.write_permissions_file(entry_name, &grants, limits, &denies)
     }
 
     fn cycle_exp_limit(&mut self, entry: usize, kind: u8) {
@@ -1085,6 +1195,20 @@ impl Supervisor {
         let Some((capability, label)) = CAPABILITIES.get(cap_index).copied() else {
             return;
         };
+        if capability == "headless" {
+            let now_on = !self.headless_effective_host(&entry_data);
+            let saved = self.save_headless_toggle(&entry_data.name, now_on);
+            self.status = match saved {
+                Some(()) => format!(
+                    "{label} {} for {}",
+                    if now_on { "on" } else { "off" },
+                    entry_data.name
+                ),
+                None => format!("could not save permission toggle for {}", entry_data.name),
+            };
+            self.dirty = true;
+            return;
+        }
         let mut toggles = self.load_toggles(&entry_data.name);
         let now_on = if toggles.iter().any(|g| g == capability) {
             toggles.retain(|g| g != capability);
@@ -1541,6 +1665,8 @@ impl Supervisor {
                                     nums[3],
                                 ));
                             }
+                        } else if trimmed == "HEADLESS" {
+                            let _ = tx.send(ChildEvent::Headless(line_name.clone()));
                         } else if authed && trimmed.contains("PONG") {
                             if !logged_pong {
                                 tracing::info!(experience = %line_name, "runtime heartbeat received");
@@ -1570,6 +1696,7 @@ impl Supervisor {
             fps: 0.0,
             js_last_ms: 0.0,
             js_max_ms: 0.0,
+            headless: false,
             last_profile: Instant::now()
                 .checked_sub(Duration::from_millis(600))
                 .unwrap_or_else(Instant::now),
@@ -1808,6 +1935,15 @@ impl Supervisor {
                         r.js_last_ms = js_last;
                         if js_max > r.js_max_ms {
                             r.js_max_ms = js_max;
+                        }
+                    }
+                }
+                ChildEvent::Headless(name) => {
+                    if let Some(index) = self.running_by_name(&name) {
+                        if !self.running[index].headless {
+                            self.running[index].headless = true;
+                            tracing::info!(experience = %name, "runtime staying alive headless");
+                            changed = true;
                         }
                     }
                 }
@@ -2412,15 +2548,17 @@ impl Supervisor {
                 Some(ri) => {
                     let r = &self.running[ri];
                     let sandbox_tag = if r.sandboxed { " · sandbox" } else { "" };
+                    let headless_tag = if r.headless { " · headless" } else { "" };
                     if self.running[ri].last_pong.elapsed() > Duration::from_secs(12) {
                         ("Running — not responding".to_string(), pal.orange)
                     } else {
                         (
                             format!(
-                                "Running · CPU {:.0}% · {} MB{}",
+                                "Running · CPU {:.0}% · {} MB{}{}",
                                 r.cpu_percent,
                                 r.mem_working_bytes / (1024 * 1024),
-                                sandbox_tag
+                                sandbox_tag,
+                                headless_tag
                             ),
                             pal.teal,
                         )
@@ -2587,7 +2725,11 @@ impl Supervisor {
                     let row = (cap_index / cols) as f32;
                     let x = 24.0 + col * chip_pitch;
                     let y = 424.0 + row * 34.0;
-                    let on = toggles.iter().any(|g| g == capability);
+                    let on = if capability == "headless" {
+                        self.headless_effective_host(&entry)
+                    } else {
+                        toggles.iter().any(|g| g == capability)
+                    };
                     commands.push(DrawCommand::FillRoundedRectangle {
                         x,
                         y,
@@ -3532,13 +3674,18 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 // Backstop: last visible window closed -> exit even if
                 // WM_QUIT never reached the message loop (observed
                 // lingering windowless processes after window close).
+                // Exception: a decided stay-alive (headless) keeps the
+                // heartbeat (and process) going.
                 if engine_win::quit_requested() {
-                    // Terminate FIRST, no logging before it: when the
-                    // main thread is stuck in exit cleanup it holds
-                    // the stdout lock, so a tracing call here blocks
-                    // forever and the backstop never fires (proven by
-                    // retest: loop-exit logged, backstop never did).
-                    exit_process_zero();
+                    let (decided, stay) = engine_script::lifecycle_outcome();
+                    if decided && !stay {
+                        // Terminate FIRST, no logging before it: when the
+                        // main thread is stuck in exit cleanup it holds
+                        // the stdout lock, so a tracing call here blocks
+                        // forever and the backstop never fires (proven by
+                        // retest: loop-exit logged, backstop never did).
+                        exit_process_zero();
+                    }
                 }
                 let heartbeat_handle = HANDLE(up_usize as *mut core::ffi::c_void);
                 // Profiling: frame + JS dispatch timings ride along with
@@ -3551,6 +3698,9 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 );
                 let stats_ok = pipe_write(heartbeat_handle, stats.as_bytes());
                 let pong_ok = pipe_write(heartbeat_handle, b"PONG\n");
+                if engine_script::stay_alive() {
+                    let _ = pipe_write(heartbeat_handle, b"HEADLESS\n");
+                }
                 if first {
                     tracing::info!(stats_ok, pong_ok, "runtime first heartbeat writes");
                     first = false;
@@ -3561,6 +3711,11 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
             }
         });
     }
+
+    // The JS lifecycle tick decides stay-headless vs quit after the
+    // last visible window closes; the platform loop must not quit on
+    // its own in runtime mode.
+    engine_win::set_quit_on_last_window_close(false);
 
     match engine_script::run_dropped(&path) {
         Ok(()) => tracing::info!(experience = %name, "runtime experience started"),
