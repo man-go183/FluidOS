@@ -44,6 +44,21 @@ pub enum WindowShape {
     Custom(Vec<(f32, f32)>),
 }
 
+/// DWM system backdrop material (Win11 `DWMWA_SYSTEMBACKDROP_TYPE`).
+/// Only visible through transparent (alpha=0) pixels of the window
+/// content; older Windows ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropKind {
+    Auto,
+    None,
+    /// Mica (DWMSBT_MAINWINDOW).
+    MainWindow,
+    /// Acrylic (DWMSBT_TRANSIENTWINDOW).
+    TransientWindow,
+    /// Tabbed (DWMSBT_TABBEDWINDOW).
+    TabbedWindow,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowStyle {
     Titled,
@@ -64,6 +79,8 @@ pub struct WindowOptions {
     pub always_on_top: bool,
     pub click_through: bool,
     pub visible: bool,
+    /// Optional DWM system backdrop material, applied at creation.
+    pub backdrop: Option<BackdropKind>,
 }
 
 impl Default for WindowOptions {
@@ -80,6 +97,7 @@ impl Default for WindowOptions {
             always_on_top: false,
             click_through: false,
             visible: true,
+            backdrop: None,
         }
     }
 }
@@ -199,6 +217,20 @@ pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
     #[cfg(not(windows))]
     {
         let _ = (id, shape);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Set a window's DWM system backdrop material at runtime. Best-effort:
+/// unsupported Windows versions simply ignore it.
+pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_backdrop(id, backdrop)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, backdrop);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
 }
@@ -592,7 +624,8 @@ mod platform {
     use super::{
         elements_from_commands, Color, CoreError, CoreResult, DrawCommand, DropScriptHandler,
         FrameStats, TestReport, TickHandler, UiElement, UiElementKind, UiEvent, UiEventHandler,
-        UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo, WindowStyle,
+        BackdropKind, UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo,
+        WindowStyle,
     };
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
@@ -629,6 +662,10 @@ mod platform {
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateEllipticRgn, CreatePolygonRgn, CreateRoundRectRgn, EndPaint,
         InvalidateRect, PAINTSTRUCT, SetWindowRgn, UpdateWindow, WINDING,
+    };
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW,
+        DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE, DWM_SYSTEMBACKDROP_TYPE,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -899,6 +936,26 @@ mod platform {
         }
     }
 
+    fn apply_backdrop(hwnd: HWND, backdrop: BackdropKind) -> CoreResult<()> {
+        let value: DWM_SYSTEMBACKDROP_TYPE = match backdrop {
+            BackdropKind::Auto => DWMSBT_AUTO,
+            BackdropKind::None => DWMSBT_NONE,
+            BackdropKind::MainWindow => DWMSBT_MAINWINDOW,
+            BackdropKind::TransientWindow => DWMSBT_TRANSIENTWINDOW,
+            BackdropKind::TabbedWindow => DWMSBT_TABBEDWINDOW,
+        };
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE,
+                &value as *const DWM_SYSTEMBACKDROP_TYPE as *const core::ffi::c_void,
+                std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
+            )
+            .map_err(|e| err(format!("DwmSetWindowAttribute(system backdrop) failed: {e}")))?;
+        }
+        Ok(())
+    }
+
     fn apply_alpha(hwnd: HWND, alpha: u8) -> CoreResult<()> {
         unsafe {
             SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA)
@@ -1095,6 +1152,11 @@ mod platform {
 
             DragAcceptFiles(hwnd, true);
             apply_shape(hwnd, options, state_width(id), state_height(id));
+            if let Some(backdrop) = options.backdrop {
+                if let Err(e) = apply_backdrop(hwnd, backdrop) {
+                    tracing::warn!(window_id = id.0, "system backdrop not applied: {e}");
+                }
+            }
             if needs_layered {
                 apply_alpha(hwnd, options.alpha)?;
             }
@@ -1278,6 +1340,20 @@ mod platform {
             ..WindowOptions::default()
         };
         apply_shape(hwnd, &options, state_width(id), state_height(id));
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, true);
+        }
+        Ok(())
+    }
+
+    pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        apply_backdrop(hwnd, backdrop)?;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.backdrop = Some(backdrop);
+            }
+        });
         unsafe {
             let _ = InvalidateRect(hwnd, None, true);
         }
