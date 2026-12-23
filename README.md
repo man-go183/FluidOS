@@ -96,6 +96,7 @@ w.image("assets/test.jpg", x, y, w, h, 1.0); // opacity optional
 w.setAlpha(150); w.setClickThrough(true); w.setAlwaysOnTop(true);
 w.setPosition(x, y); w.setSize(w, h); w.close();
 w.setShape("rounded", { radius: 12 }); // re-mask at runtime: rect|rounded|ellipse|custom|svg; resize keeps the shape
+w.setBackdrop("acrylic"); // DWM system backdrop: auto|none|mica|acrylic|tabbed (visible through alpha=0 pixels; colors accept #AARRGGBB)
 w.setVisible(false); w.hide(); w.show();   // independent visibility (hidden window still exists; see lifecycle)
 w.getState();            // {id,x,y,width,height,alpha,clickThrough,alwaysOnTop} | null
 Engine.closeWindow(w); Engine.getWindowState(w);
@@ -430,9 +431,14 @@ permission chips.
      (`w.show()/hide()/setVisible()`), multi-monitor placement (`monitor`
      index/"primary"), anchored popup placement (`anchor` rect +
      `placement` + offsets) and SVG curve flattening are implemented in
-     this build, awaiting verification. Still deferred from the review's §B:
-     blur/backdrop effects and flexible interaction modes (each needs a
-     design decision), plus SVG arc (A) commands.
+     this build, awaiting verification. DWM backdrop (`backdrop` option /
+     `w.setBackdrop("mica"|"acrylic"|"tabbed"|"none"|"auto")` via
+     `DWMWA_SYSTEMBACKDROP_TYPE`, visible through `#AARRGGBB` transparent
+     pixels) is implemented behind a probe: whether it shows under our
+     region/layered window model is being verified empirically — if DWM
+     ignores it there, backdrop windows will need a non-region,
+     non-layered mode. Still deferred: flexible interaction modes (needs
+     definition) and SVG arc (A) commands.
    - **Launcher UI rewrite (remaining Build 4 work):** the launcher theme
      live-switch repaint lag (editor side is fixed; launcher chrome briefly
      lags the caption on theme change) is addressed with the new launcher UI
