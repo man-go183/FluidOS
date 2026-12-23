@@ -3979,7 +3979,10 @@ fn editor_thread(root: PathBuf, launcher_hwnd: usize, data_root: PathBuf, prefer
             WINDOW_EX_STYLE(0),
             windows_core::w!("STATIC"),
             PCWSTR(loading_label_text.as_ptr()),
-            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x00000001), // SS_CENTER
+            // Not WS_VISIBLE: the label is drawn by the spinner's own
+            // WM_DRAWITEM paint now (a separate child control here
+            // loses the z-order fight against the WebView2 surface).
+            WS_CHILD | WINDOW_STYLE(0x00000001), // SS_CENTER
             352,
             348,
             240,
@@ -5189,7 +5192,11 @@ unsafe extern "system" fn editor_proc(
                     };
                     if dis.CtlID == IDC_LOADING as u32 {
                         use windows::Win32::Graphics::Gdi::{
-                            FillRect, GetStockObject, Polygon, SelectObject, HBRUSH, HGDIOBJ, NULL_PEN,
+                            CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER,
+                            DT_SINGLELINE, DeleteDC, DeleteObject, DrawTextW, FillRect,
+                            GetStockObject, Polygon, SRCCOPY, SelectObject, SetBkMode,
+                            SetStretchBltMode, SetTextColor, StretchBlt, HBRUSH, HGDIOBJ,
+                            HALFTONE, NULL_PEN, TRANSPARENT,
                         };
                         use windows::Win32::Foundation::POINT;
                         let dc = dis.hDC;
@@ -5200,39 +5207,127 @@ unsafe extern "system" fn editor_proc(
                         let inner = r - 6;
                         // Ring segment as one filled polygon: outer arc sweeping
                         // 270 degrees from the current angle, then back along the
-                        // inner arc. (The old Chord + Ellipse hole-punch drew
-                        // default-pen outlines and never filled the middle.)
+                        // inner arc. GDI Polygon() has no anti-aliasing (hard
+                        // stair-step edges), so render at 4x into a memory
+                        // bitmap and StretchBlt it down with HALFTONE
+                        // smoothing to blend the edges.
                         let start = state.loading_angle as f64;
                         let steps = 45i32;
-                        let mut pts: Vec<POINT> = Vec::with_capacity((steps * 2 + 2) as usize);
-                        for i in 0..=steps {
-                            let a = (start + i as f64 * 6.0).to_radians();
-                            pts.push(POINT {
-                                x: (cx as f64 + a.cos() * r as f64) as i32,
-                                y: (cy as f64 + a.sin() * r as f64) as i32,
-                            });
-                        }
-                        for i in (0..=steps).rev() {
-                            let a = (start + i as f64 * 6.0).to_radians();
-                            pts.push(POINT {
-                                x: (cx as f64 + a.cos() * inner as f64) as i32,
-                                y: (cy as f64 + a.sin() * inner as f64) as i32,
-                            });
-                        }
+                        let ss = 4i32;
+                        let size = r * 2;
+                        let mem_w = size * ss;
+                        let sidebar = HBRUSH(state.brush_sidebar as *mut core::ffi::c_void);
+                        let spinner = HGDIOBJ(state.brush_spinner as *mut core::ffi::c_void);
                         unsafe {
-                            let _ = FillRect(
+                            let _ = FillRect(dc, &rc, sidebar);
+                        }
+                        let mem_dc = unsafe { CreateCompatibleDC(dc) };
+                        let mut drew = false;
+                        if !mem_dc.0.is_null() {
+                            unsafe {
+                                let bmp = CreateCompatibleBitmap(dc, mem_w, mem_w);
+                                if !bmp.0.is_null() {
+                                    let prev_bmp = SelectObject(mem_dc, HGDIOBJ(bmp.0));
+                                    let mem_rect = windows::Win32::Foundation::RECT {
+                                        left: 0,
+                                        top: 0,
+                                        right: mem_w,
+                                        bottom: mem_w,
+                                    };
+                                    let _ = FillRect(mem_dc, &mem_rect, sidebar);
+                                    let mc = r * ss;
+                                    let mi = inner * ss;
+                                    let mut pts: Vec<POINT> =
+                                        Vec::with_capacity((steps * 2 + 2) as usize);
+                                    for i in 0..=steps {
+                                        let a = (start + i as f64 * 6.0).to_radians();
+                                        pts.push(POINT {
+                                            x: (mc as f64 + a.cos() * mc as f64) as i32,
+                                            y: (mc as f64 + a.sin() * mc as f64) as i32,
+                                        });
+                                    }
+                                    for i in (0..=steps).rev() {
+                                        let a = (start + i as f64 * 6.0).to_radians();
+                                        pts.push(POINT {
+                                            x: (mc as f64 + a.cos() * mi as f64) as i32,
+                                            y: (mc as f64 + a.sin() * mi as f64) as i32,
+                                        });
+                                    }
+                                    let prev_brush = SelectObject(mem_dc, spinner);
+                                    let prev_pen = SelectObject(mem_dc, GetStockObject(NULL_PEN));
+                                    let _ = Polygon(mem_dc, &pts);
+                                    let _ = SelectObject(mem_dc, prev_pen);
+                                    let _ = SelectObject(mem_dc, prev_brush);
+                                    let _ = SetStretchBltMode(dc, HALFTONE);
+                                    let _ = StretchBlt(
+                                        dc, cx - r, cy - r, size, size, mem_dc, 0, 0, mem_w,
+                                        mem_w, SRCCOPY,
+                                    );
+                                    drew = true;
+                                    let _ = SelectObject(mem_dc, prev_bmp);
+                                    let _ = DeleteObject(HGDIOBJ(bmp.0));
+                                }
+                                let _ = DeleteDC(mem_dc);
+                            }
+                        }
+                        if !drew {
+                            // Fallback: direct aliased polygon on the screen DC.
+                            let mut pts: Vec<POINT> = Vec::with_capacity((steps * 2 + 2) as usize);
+                            for i in 0..=steps {
+                                let a = (start + i as f64 * 6.0).to_radians();
+                                pts.push(POINT {
+                                    x: (cx as f64 + a.cos() * r as f64) as i32,
+                                    y: (cy as f64 + a.sin() * r as f64) as i32,
+                                });
+                            }
+                            for i in (0..=steps).rev() {
+                                let a = (start + i as f64 * 6.0).to_radians();
+                                pts.push(POINT {
+                                    x: (cx as f64 + a.cos() * inner as f64) as i32,
+                                    y: (cy as f64 + a.sin() * inner as f64) as i32,
+                                });
+                            }
+                            unsafe {
+                                let prev_brush = SelectObject(dc, spinner);
+                                let prev_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+                                let _ = Polygon(dc, &pts);
+                                let _ = SelectObject(dc, prev_pen);
+                                let _ = SelectObject(dc, prev_brush);
+                            }
+                        }
+                        // "Loading editor…" label drawn in the same pass,
+                        // below the ring: a separate STATIC control here
+                        // loses the z-order fight against the WebView2
+                        // surface and never shows.
+                        unsafe {
+                            let _ = SetBkMode(dc, TRANSPARENT);
+                            let _ = SetTextColor(
                                 dc,
-                                &rc,
-                                HBRUSH(state.brush_sidebar as *mut core::ffi::c_void),
+                                windows::Win32::Foundation::COLORREF(if state.dark {
+                                    0x00B8_A898
+                                } else {
+                                    0x0055_5555
+                                }),
                             );
-                            let prev_brush = SelectObject(
+                            let prev_font = SelectObject(
                                 dc,
-                                HGDIOBJ(state.brush_spinner as *mut core::ffi::c_void),
+                                HGDIOBJ(state.font as *mut core::ffi::c_void),
                             );
-                            let prev_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-                            let _ = Polygon(dc, &pts);
-                            let _ = SelectObject(dc, prev_pen);
-                            let _ = SelectObject(dc, prev_brush);
+                            let mut label: Vec<u16> =
+                                "Loading editor…".encode_utf16().collect();
+                            let mut trect = windows::Win32::Foundation::RECT {
+                                left: cx - 160,
+                                top: cy + 30,
+                                right: cx + 160,
+                                bottom: cy + 52,
+                            };
+                            let _ = DrawTextW(
+                                dc,
+                                &mut label,
+                                &mut trect,
+                                DT_CENTER | DT_SINGLELINE,
+                            );
+                            let _ = SelectObject(dc, prev_font);
                         }
                     }
                 }
