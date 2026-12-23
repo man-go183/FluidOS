@@ -68,6 +68,8 @@ struct ScriptState {
     /// fragment-loop receives (a partial message stays in the thread);
     /// poll() just recv_timeout()s on the channel.
     ws_receivers: Arc<std::sync::Mutex<HashMap<u64, std::sync::Arc<std::sync::mpsc::Receiver<WsEvent>>>>>,
+    /// Resolved entry script path (for the setAlive scan).
+    entry_path: PathBuf,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -80,6 +82,25 @@ struct ScriptRuntime {
 
 thread_local! {
     static CURRENT: RefCell<Option<ScriptRuntime>> = const { RefCell::new(None) };
+}
+
+/// Lifecycle (headless) state, crate-level so the host heartbeat thread
+/// can read the outcome without touching the JS context. Set by the
+/// setAlive binding + the tick decision on the message-loop thread.
+static ALIVE_DECLARED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STAY_DECIDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static STAY_ALIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// (decision made, stay headless) for the host heartbeat backstop.
+pub fn lifecycle_outcome() -> (bool, bool) {
+    (
+        STAY_DECIDED.load(std::sync::atomic::Ordering::SeqCst),
+        STAY_ALIVE.load(std::sync::atomic::Ordering::SeqCst),
+    )
+}
+
+pub fn stay_alive() -> bool {
+    STAY_ALIVE.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// JS-side timers + event registry, installed before the user script runs.
@@ -139,6 +160,16 @@ globalThis.__fluidosNotifyFileChanged = function (info) {
       if (r && r.catch) r.catch((e) => console.error(e));
     } catch (e) { console.error(e); }
   }
+};
+globalThis.__fluidosLastWindowClosedCb = null;
+Engine.onLastWindowClosed = function (fn) {
+  globalThis.__fluidosLastWindowClosedCb = fn;
+};
+globalThis.__fluidosShouldStayAlive = function (declared, granted) {
+  if (!declared || !granted) return false;
+  const cb = globalThis.__fluidosLastWindowClosedCb;
+  if (!cb) return false;
+  try { return cb() === true; } catch (e) { console.error(e); return false; }
 };
 "#;
 
@@ -852,6 +883,44 @@ fn load_grants(path: &Path) -> Vec<String> {
         .iter()
         .filter_map(|x| x.as_str().map(|s| s.to_string()))
         .collect()
+}
+
+/// Effective headless permission: explicit deny wins, then explicit
+/// grant, else the scan default (entry contains an Engine.setAlive
+/// call). Mirrors the launcher chip's effective state.
+fn headless_effective(state: &ScriptState) -> bool {
+    if let Ok(text) = std::fs::read_to_string(&state.grants_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            let has = |key: &str, needle: &str| -> bool {
+                match key {
+                    "grants" => match &v {
+                        serde_json::Value::Array(a) => {
+                            a.iter().any(|x| x.as_str() == Some(needle))
+                        }
+                        _ => v
+                            .get("grants")
+                            .and_then(|g| g.as_array())
+                            .map(|a| a.iter().any(|x| x.as_str() == Some(needle)))
+                            .unwrap_or(false),
+                    },
+                    _ => v
+                        .get(key)
+                        .and_then(|g| g.as_array())
+                        .map(|a| a.iter().any(|x| x.as_str() == Some(needle)))
+                        .unwrap_or(false),
+                }
+            };
+            if has("denies", "headless") {
+                return false;
+            }
+            if has("grants", "headless") {
+                return true;
+            }
+        }
+    }
+    std::fs::read_to_string(&state.entry_path)
+        .map(|src| src.contains("Engine.setAlive"))
+        .unwrap_or(false)
 }
 
 /// Gate a system capability. The per-experience permission toggles
@@ -4062,6 +4131,10 @@ fn format_args<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>) -> String {
 }
 
 fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Error> {
+    // Fresh script: reset lifecycle (headless) state.
+    ALIVE_DECLARED.store(false, std::sync::atomic::Ordering::SeqCst);
+    STAY_DECIDED.store(false, std::sync::atomic::Ordering::SeqCst);
+    STAY_ALIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     let globals = ctx.globals();
 
     // console.* -> tracing (visible in the app console next to test logs).
@@ -4514,6 +4587,21 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
             },
         )?,
     )?;
+    // Lifecycle declaration: Engine.setAlive(true) declares the
+    // experience may stay alive headless after its last window closes
+    // (still gated by the launcher Headless toggle + the
+    // onLastWindowClosed callback returning true).
+    engine.set(
+        "setAlive",
+        Function::new(
+            ctx.clone(),
+            |_ctx: Ctx<'js>, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
+                let v = rest.first().and_then(|x| x.as_bool()).unwrap_or(false);
+                ALIVE_DECLARED.store(v, std::sync::atomic::Ordering::SeqCst);
+                v.into_js(&_ctx)
+            },
+        )?,
+    )?;
     engine.set(
         "log",
         Function::new(ctx.clone(), |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
@@ -4607,12 +4695,41 @@ fn dispatch_event(ev: UiEvent) {
 fn tick_js() {
     let started = std::time::Instant::now();
     arm_js_deadline();
-    let _ = with_current(|ctx, _rt| {
+    let _ = with_current(|ctx, rt| {
         if let Ok(func) = ctx.globals().get::<_, Function>("__fluidosTick") {
             if let Ok(result) = func.call::<_, Value>(()) {
                 finish_value(&result);
             }
             drain_jobs(&ctx);
+        }
+        // Lifecycle: the last visible window was destroyed (quit
+        // requested). Ask JS once whether to stay alive headless;
+        // otherwise quit the loop. Re-arms when a window exists again.
+        if engine_win::visible_window_count() > 0 {
+            STAY_DECIDED.store(false, std::sync::atomic::Ordering::SeqCst);
+            STAY_ALIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+        } else if engine_win::quit_requested()
+            && !STAY_DECIDED.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            let declared = ALIVE_DECLARED.load(std::sync::atomic::Ordering::SeqCst);
+            let granted = headless_effective(&rt.state);
+            let stay = declared
+                && granted
+                && match ctx.globals().get::<_, Function>("__fluidosShouldStayAlive") {
+                    Ok(f) => f
+                        .call::<_, Value>((declared, granted))
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    Err(_) => false,
+                };
+            STAY_ALIVE.store(stay, std::sync::atomic::Ordering::SeqCst);
+            STAY_DECIDED.store(true, std::sync::atomic::Ordering::SeqCst);
+            if stay {
+                tracing::info!(target: "js", "staying alive headless after last window closed");
+            } else {
+                engine_win::request_quit();
+            }
         }
         // File-watch notifications queued by watcher threads.
         let pending: Vec<String> = CURRENT.with(|cell| {
@@ -4779,6 +4896,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
         ws_receivers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        entry_path: entry.clone(),
     });
 
     // Close watcher handles owned by the previous script (if any) before
@@ -4943,6 +5061,7 @@ mod tests {
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
         ws_receivers: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        entry_path: folder.join("main.js"),
         };
         assert!(scoped_path(&state, "sub/file.txt").is_ok());
         assert!(scoped_path(&state, "file.txt").is_ok());
