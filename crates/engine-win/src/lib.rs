@@ -668,7 +668,7 @@ mod platform {
         ID3D11Device, D3D11_SDK_VERSION,
     };
     use windows::Win32::Graphics::DirectComposition::{
-        DCompositionCreateDevice, IDCompositionDevice, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
+        DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionDevice, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
         IDCompositionTarget, IDCompositionVisual,
     };
     use windows::Win32::Graphics::Dxgi::{
@@ -2047,8 +2047,17 @@ mod platform {
             let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
-            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
-                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
+            // Prefer creating Device3 directly: on some Win10 combos
+            // QueryInterface(Device -> Device3) returns E_NOINTERFACE
+            // even though DCompositionCreateDevice3 succeeds
+            // (supervisor-83 log). Downcast to the v1 device used below.
+            let device3_direct: Option<IDCompositionDevice3> =
+                DCompositionCreateDevice3(&dxgi_device).ok();
+            let device: IDCompositionDevice = match &device3_direct {
+                Some(d3) => d3.cast().map_err(|e| format!("Device3 downcast to IDCompositionDevice failed: {e}"))?,
+                None => DCompositionCreateDevice(&dxgi_device)
+                    .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?,
+            };
             let target = device
                 .CreateTargetForHwnd(state.hwnd, true)
                 .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
@@ -2065,8 +2074,12 @@ mod platform {
             // visual's content is the blur effect whose input is the
             // swapchain visual. Any failure (e.g. no Device3) presents
             // the swapchain visual directly, unblurred.
-            let (root_visual, blur) = match device.cast::<IDCompositionDevice3>() {
-                Ok(device3) => match device3.CreateGaussianBlurEffect() {
+            let device3_opt: Option<IDCompositionDevice3> = match &device3_direct {
+                Some(d3) => Some(d3.clone()),
+                None => device.cast::<IDCompositionDevice3>().ok(),
+            };
+            let (root_visual, blur) = match device3_opt {
+                Some(device3) => match device3.CreateGaussianBlurEffect() {
                     Ok(blur) => {
                         let _ = blur.SetStandardDeviation2(state.options.blur.max(0.0));
                         match blur.SetInput(0, &visual, 0) {
@@ -2094,8 +2107,8 @@ mod platform {
                         (visual.clone(), None)
                     }
                 },
-                Err(e) => {
-                    tracing::warn!(error = %e, "IDCompositionDevice3 cast failed; presenting unblurred");
+                None => {
+                    tracing::warn!("no IDCompositionDevice3 available (direct create and cast both failed); presenting unblurred");
                     (visual.clone(), None)
                 }
             };
