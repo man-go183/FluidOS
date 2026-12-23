@@ -57,6 +57,10 @@ struct ScriptState {
     /// raw WinHTTP handles (usize), closed on close()/replacement.
     sockets: Arc<std::sync::Mutex<HashMap<u64, (usize, usize, usize)>>>,
     socket_seq: std::sync::Mutex<u64>,
+    /// Partially received WebSocket messages by socket id: (bytes so
+    /// far, is_text). Kept between poll() calls so a receive timeout
+    /// mid-message resumes instead of discarding consumed fragments.
+    ws_partials: Arc<std::sync::Mutex<HashMap<u64, (Vec<u8>, bool)>>>,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -4375,8 +4379,14 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                                     timeout_ms.max(1) as i32,
                                 );
                             }
-                            let mut acc: Vec<u8> = Vec::new();
-                            let mut is_text = true;
+                            // Resume a message fragmented across earlier
+                            // poll() calls, if any.
+                            let (mut acc, mut is_text) = poll_state
+                                .ws_partials
+                                .lock()
+                                .unwrap()
+                                .remove(&id)
+                                .unwrap_or_default();
                             loop {
                                 let mut buf = vec![0u8; 65536];
                                 let mut read: u32 = 0;
@@ -4392,7 +4402,17 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                                     )
                                 };
                                 if rc == 12002 {
-                                    // ERROR_WINHTTP_TIMEOUT: no message yet.
+                                    // ERROR_WINHTTP_TIMEOUT: no (more) data yet.
+                                    // If fragments were already consumed into
+                                    // acc, keep them for the next poll()
+                                    // instead of discarding the message.
+                                    if !acc.is_empty() {
+                                        poll_state
+                                            .ws_partials
+                                            .lock()
+                                            .unwrap()
+                                            .insert(id, (acc, is_text));
+                                    }
                                     return Ok(Value::new_null(ctx));
                                 }
                                 if rc != 0 || btype.0 == 4 {
@@ -4446,11 +4466,13 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     )?,
                 )?;
                 let sockets_close = ws_state.sockets.clone();
+                let partials_close = ws_state.ws_partials.clone();
                 handle.set(
                     "close",
                     Function::new(
                         ctx.clone(),
                         move |_ctx: Ctx<'js>| -> Result<bool, Error> {
+                            let _ = partials_close.lock().unwrap().remove(&id);
                             Ok(close_websocket_entry(&sockets_close, id))
                         },
                     )?,
@@ -4736,6 +4758,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         hotkey_seq: std::sync::Mutex::new(0),
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
+        ws_partials: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
 
     // Close watcher handles owned by the previous script (if any) before
@@ -4899,6 +4922,7 @@ mod tests {
             hotkey_seq: std::sync::Mutex::new(0),
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
+        ws_partials: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         assert!(scoped_path(&state, "sub/file.txt").is_ok());
         assert!(scoped_path(&state, "file.txt").is_ok());
