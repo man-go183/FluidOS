@@ -335,9 +335,41 @@ fn svg_read_number(path: &str, bytes: &[u8], i: &mut usize) -> Result<f32, Strin
         .map_err(|_| format!("bad number in SVG path at position {start}"))
 }
 
-/// Minimal SVG path-data parser: M/m L/l H/h V/v Z/z straight segments
-/// only (implicit repeats included). Points come back normalized —
-/// divided by `viewBox` when given, else fitted to their bounding box.
+fn flatten_cubic(
+    out: &mut Vec<(f32, f32)>,
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+) {
+    const STEPS: usize = 24;
+    for s in 1..=STEPS {
+        let t = s as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        out.push((
+            u * u * u * p0.0 + 3.0 * u * u * t * p1.0 + 3.0 * u * t * t * p2.0 + t * t * t * p3.0,
+            u * u * u * p0.1 + 3.0 * u * u * t * p1.1 + 3.0 * u * t * t * p2.1 + t * t * t * p3.1,
+        ));
+    }
+}
+
+fn flatten_quad(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) {
+    const STEPS: usize = 16;
+    for s in 1..=STEPS {
+        let t = s as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        out.push((
+            u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
+            u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
+        ));
+    }
+}
+
+/// Minimal SVG path-data parser: M/m L/l H/h V/v C/c Q/q S/s Z/z.
+/// Curves are flattened to polyline segments (24 steps per cubic, 16
+/// per quadratic); arcs (A/a) are rejected. Points come back
+/// normalized — divided by `viewBox` when given, else fitted to their
+/// bounding box.
 fn parse_svg_path_points(
     path: &str,
     view_box: Option<(f32, f32)>,
@@ -346,6 +378,7 @@ fn parse_svg_path_points(
     let mut raw: Vec<(f32, f32)> = Vec::new();
     let (mut cx, mut cy) = (0f32, 0f32);
     let (mut sx, mut sy) = (0f32, 0f32);
+    let mut prev_cubic_ctrl: Option<(f32, f32)> = None;
     let mut cmd: u8 = 0;
     let mut moveto_pending = false;
     let mut i = 0usize;
@@ -364,7 +397,8 @@ fn parse_svg_path_points(
                     cmd = b;
                     moveto_pending = true;
                 }
-                b'L' | b'l' | b'H' | b'h' | b'V' | b'v' => {
+                b'L' | b'l' | b'H' | b'h' | b'V' | b'v' | b'C' | b'c' | b'Q' | b'q' | b'S'
+                | b's' => {
                     cmd = b;
                     moveto_pending = false;
                 }
@@ -377,7 +411,7 @@ fn parse_svg_path_points(
                 }
                 other => {
                     return Err(format!(
-                        "unsupported SVG path command '{}' (supported: M L H V Z)",
+                        "unsupported SVG path command '{}' (supported: M L H V C Q S Z)",
                         other as char
                     ))
                 }
@@ -412,17 +446,67 @@ fn parse_svg_path_points(
                 }
                 cx = x;
                 cy = y;
+                prev_cubic_ctrl = None;
                 raw.push((x, y));
             }
             b'H' | b'h' => {
                 let x = svg_read_number(path, bytes, &mut i)?;
                 cx = if eff == b'h' { cx + x } else { x };
+                prev_cubic_ctrl = None;
                 raw.push((cx, cy));
             }
             b'V' | b'v' => {
                 let y = svg_read_number(path, bytes, &mut i)?;
                 cy = if eff == b'v' { cy + y } else { y };
+                prev_cubic_ctrl = None;
                 raw.push((cx, cy));
+            }
+            b'C' | b'c' => {
+                let rel = eff == b'c';
+                let mut n = [0f32; 6];
+                for v in n.iter_mut() {
+                    *v = svg_read_number(path, bytes, &mut i)?;
+                }
+                let adj = |v: f32, base: f32| if rel { base + v } else { v };
+                let p1 = (adj(n[0], cx), adj(n[1], cy));
+                let p2 = (adj(n[2], cx), adj(n[3], cy));
+                let p3 = (adj(n[4], cx), adj(n[5], cy));
+                flatten_cubic(&mut raw, (cx, cy), p1, p2, p3);
+                prev_cubic_ctrl = Some(p2);
+                cx = p3.0;
+                cy = p3.1;
+            }
+            b'S' | b's' => {
+                let rel = eff == b's';
+                let mut n = [0f32; 4];
+                for v in n.iter_mut() {
+                    *v = svg_read_number(path, bytes, &mut i)?;
+                }
+                let adj = |v: f32, base: f32| if rel { base + v } else { v };
+                let p1 = match prev_cubic_ctrl {
+                    Some((px, py)) => (2.0 * cx - px, 2.0 * cy - py),
+                    None => (cx, cy),
+                };
+                let p2 = (adj(n[0], cx), adj(n[1], cy));
+                let p3 = (adj(n[2], cx), adj(n[3], cy));
+                flatten_cubic(&mut raw, (cx, cy), p1, p2, p3);
+                prev_cubic_ctrl = Some(p2);
+                cx = p3.0;
+                cy = p3.1;
+            }
+            b'Q' | b'q' => {
+                let rel = eff == b'q';
+                let mut n = [0f32; 4];
+                for v in n.iter_mut() {
+                    *v = svg_read_number(path, bytes, &mut i)?;
+                }
+                let adj = |v: f32, base: f32| if rel { base + v } else { v };
+                let p1 = (adj(n[0], cx), adj(n[1], cy));
+                let p2 = (adj(n[2], cx), adj(n[3], cy));
+                flatten_quad(&mut raw, (cx, cy), p1, p2);
+                prev_cubic_ctrl = None;
+                cx = p2.0;
+                cy = p2.1;
             }
             _ => return Err("internal SVG path parser state error".to_string()),
         }
@@ -501,6 +585,8 @@ fn shape_from_js(shape: &str, opts: Option<&Object>) -> Result<WindowShape, Stri
 
 fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     let mut options = WindowOptions::default();
+    let mut had_x = false;
+    let mut had_y = false;
     if let Some(title) = get_opt::<String>(opts, "title")? {
         if !title.is_empty() {
             options.title = title;
@@ -508,9 +594,11 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     }
     if let Some(x) = get_opt::<i32>(opts, "x")? {
         options.x = x;
+        had_x = true;
     }
     if let Some(y) = get_opt::<i32>(opts, "y")? {
         options.y = y;
+        had_y = true;
     }
     if let Some(width) = get_opt::<i32>(opts, "width")? {
         options.width = width;
@@ -539,6 +627,90 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     }
     if let Some(visible) = get_opt::<bool>(opts, "visible")? {
         options.visible = visible;
+    }
+    // Monitor placement: `monitor` is an index into
+    // Engine.system.displays() order, or "primary". Given x/y are
+    // relative to that monitor's origin; omitted axes are centered.
+    if let Some(monitor_value) = get_opt::<Value>(opts, "monitor")? {
+        #[cfg(windows)]
+        {
+            let list = displays_info()?;
+            let idx: i64 = if let Some(i) = monitor_value.as_int() {
+                i as i64
+            } else if let Some(s) = monitor_value
+                .as_string()
+                .and_then(|s| s.to_string_lossy().ok())
+                .map(|c| c.into_owned())
+            {
+                if s.eq_ignore_ascii_case("primary") {
+                    list.iter()
+                        .position(|d| d.primary)
+                        .map(|p| p as i64)
+                        .unwrap_or(0)
+                } else {
+                    return Err("monitor must be an index or \"primary\"".to_string());
+                }
+            } else {
+                return Err("monitor must be an index or \"primary\"".to_string());
+            };
+            if idx < 0 || idx as usize >= list.len() {
+                return Err(format!(
+                    "monitor index {idx} out of range ({} attached)",
+                    list.len()
+                ));
+            }
+            let d = &list[idx as usize];
+            options.x = if had_x {
+                d.x + options.x
+            } else {
+                d.x + ((d.width - options.width) / 2).max(0)
+            };
+            options.y = if had_y {
+                d.y + options.y
+            } else {
+                d.y + ((d.height - options.height) / 2).max(0)
+            };
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = &monitor_value;
+        }
+    }
+    // Anchored popup placement: `anchor` is a rect {x,y,width,height}
+    // (e.g. another window's getState()), `placement` one of
+    // below|above|left|right (default below) plus optional
+    // offsetX/offsetY gaps. Wins over x/y/monitor when present.
+    if let Some(anchor) = get_opt::<Object>(opts, "anchor")? {
+        let ax = get_opt::<i32>(&anchor, "x")?.unwrap_or(0);
+        let ay = get_opt::<i32>(&anchor, "y")?.unwrap_or(0);
+        let aw = get_opt::<i32>(&anchor, "width")?.unwrap_or(0);
+        let ah = get_opt::<i32>(&anchor, "height")?.unwrap_or(0);
+        let off_x = get_opt::<i32>(opts, "offsetX")?.unwrap_or(0);
+        let off_y = get_opt::<i32>(opts, "offsetY")?.unwrap_or(0);
+        let placement = get_opt::<String>(opts, "placement")?.unwrap_or_else(|| "below".to_string());
+        match placement.to_ascii_lowercase().as_str() {
+            "below" => {
+                options.x = ax + off_x;
+                options.y = ay + ah + off_y;
+            }
+            "above" => {
+                options.x = ax + off_x;
+                options.y = ay - options.height + off_y;
+            }
+            "right" => {
+                options.x = ax + aw + off_x;
+                options.y = ay + off_y;
+            }
+            "left" => {
+                options.x = ax - options.width + off_x;
+                options.y = ay + off_y;
+            }
+            other => {
+                return Err(format!(
+                    "unknown placement '{other}' (below|above|left|right)"
+                ))
+            }
+        }
     }
     Ok(options)
 }
@@ -790,6 +962,30 @@ fn make_window_handle<'js>(
                     .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
             },
         )?,
+    )?;
+    obj.set(
+        "setVisible",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, visible: bool| -> Result<(), Error> {
+                engine_win::set_visible(id, visible)
+                    .map_err(|e| js_err(&ctx, &format!("setVisible failed: {e}")))
+            },
+        )?,
+    )?;
+    obj.set(
+        "show",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
+            engine_win::set_visible(id, true)
+                .map_err(|e| js_err(&ctx, &format!("show failed: {e}")))
+        })?,
+    )?;
+    obj.set(
+        "hide",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
+            engine_win::set_visible(id, false)
+                .map_err(|e| js_err(&ctx, &format!("hide failed: {e}")))
+        })?,
     )?;
     obj.set(
         "close",
@@ -5327,7 +5523,16 @@ mod tests {
         assert_eq!(pts[1], (1.0, 0.0));
         assert_eq!(pts[2], (1.0, 1.0));
         assert_eq!(pts[3], (0.0, 1.0));
-        // Curves are rejected, not silently approximated.
-        assert!(parse_svg_path_points("M0 0 C10 10 20 20 30 30", None).is_err());
+        // Cubic curves flatten to segments; bbox-fit endpoints are (0,0)->(1,0).
+        let pts = parse_svg_path_points("M0 0 C25 100 75 100 100 0", None).unwrap();
+        assert!(pts.len() > 10, "cubic should flatten to many points, got {}", pts.len());
+        assert_eq!(pts[0], (0.0, 0.0));
+        assert_eq!(*pts.last().unwrap(), (1.0, 0.0));
+        // Quadratic curves flatten too.
+        let pts = parse_svg_path_points("M0 0 Q50 100 100 0", Some((100.0, 100.0))).unwrap();
+        assert!(pts.len() > 8);
+        assert_eq!(*pts.last().unwrap(), (1.0, 0.0));
+        // Arcs remain unsupported (clear error, no silent approximation).
+        assert!(parse_svg_path_points("M0 0 A10 10 0 0 1 50 50", None).is_err());
     }
 }
