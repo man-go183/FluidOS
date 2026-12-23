@@ -40,6 +40,13 @@ fn err(message: String) -> CoreError {
 }
 
 /// Per-experience state captured by the JS closures.
+/// Events from a socket's receiver thread to poll().
+enum WsEvent {
+    Msg(bool, Vec<u8>),
+    Close,
+    OverLimit,
+}
+
 struct ScriptState {
     name: String,
     base_dir: PathBuf,
@@ -57,10 +64,10 @@ struct ScriptState {
     /// raw WinHTTP handles (usize), closed on close()/replacement.
     sockets: Arc<std::sync::Mutex<HashMap<u64, (usize, usize, usize)>>>,
     socket_seq: std::sync::Mutex<u64>,
-    /// Partially received WebSocket messages by socket id: (bytes so
-    /// far, is_text). Kept between poll() calls so a receive timeout
-    /// mid-message resumes instead of discarding consumed fragments.
-    ws_partials: Arc<std::sync::Mutex<HashMap<u64, (Vec<u8>, bool)>>>,
+    /// Per-socket receiver-thread channels. The thread owns the blocking
+    /// fragment-loop receives (a partial message stays in the thread);
+    /// poll() just recv_timeout()s on the channel.
+    ws_receivers: Arc<std::sync::Mutex<HashMap<u64, std::sync::Arc<std::sync::mpsc::Receiver<WsEvent>>>>>,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -4308,6 +4315,74 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     .lock()
                     .unwrap()
                     .insert(id, (conn.session as usize, conn.connect as usize, socket as usize));
+                // Receiver thread: owns the blocking fragment-loop
+                // receives for this socket. WinHTTP timeouts cannot be
+                // relied on post-upgrade (bound at request creation), so
+                // poll() timeout is enforced with recv_timeout instead.
+                // A partial message simply stays in this thread's acc.
+                let (ws_tx, ws_rx) = std::sync::mpsc::sync_channel::<WsEvent>(1);
+                ws_state
+                    .ws_receivers
+                    .lock()
+                    .unwrap()
+                    .insert(id, std::sync::Arc::new(ws_rx));
+                let ws_cap = effective_net_limits(&ws_state).buffer;
+                let raw_socket = socket as usize;
+                std::thread::spawn(move || loop {
+                    let mut acc: Vec<u8> = Vec::new();
+                    let mut is_text = true;
+                    loop {
+                        let mut buf = vec![0u8; 65536];
+                        let mut read: u32 = 0;
+                        let mut btype = windows::Win32::Networking::WinHttp::WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
+                        let rc = unsafe {
+                            windows::Win32::Networking::WinHttp::WinHttpWebSocketReceive(
+                                raw_socket as *const core::ffi::c_void,
+                                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                                buf.len() as u32,
+                                &mut read,
+                                &mut btype,
+                            )
+                        };
+                        if rc == 12002 {
+                            continue; // session timeout: keep waiting
+                        }
+                        if rc != 0 || btype.0 == 4 {
+                            let _ = ws_tx.send(WsEvent::Close);
+                            return;
+                        }
+                        let complete = match btype.0 {
+                            0 => {
+                                is_text = false;
+                                true
+                            }
+                            2 => {
+                                is_text = true;
+                                true
+                            }
+                            1 => {
+                                is_text = false;
+                                false
+                            }
+                            3 => {
+                                is_text = true;
+                                false
+                            }
+                            _ => false,
+                        };
+                        acc.extend_from_slice(&buf[..read as usize]);
+                        if acc.len() as u64 > ws_cap {
+                            let _ = ws_tx.send(WsEvent::OverLimit);
+                            return;
+                        }
+                        if complete {
+                            break;
+                        }
+                    }
+                    if ws_tx.send(WsEvent::Msg(is_text, acc)).is_err() {
+                        return; // receiver gone (socket closed)
+                    }
+                });
                 let handle = Object::new(ctx.clone())?;
                 let sockets_send = ws_state.sockets.clone();
                 handle.set(
@@ -4351,7 +4426,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     )?,
                 )?;
                 let sockets_poll = ws_state.sockets.clone();
-                let poll_state = ws_state.clone();
+                let receivers_poll = ws_state.ws_receivers.clone();
                 handle.set(
                     "poll",
                     Function::new(
@@ -4363,115 +4438,61 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                                 .unwrap_or(1000)
                                 .clamp(0, 600_000);
                             let entry = sockets_poll.lock().unwrap().get(&id).copied();
-                            let Some((session, _connect, raw)) = entry else {
+                            let Some((_session, _connect, _raw)) = entry else {
                                 return Err(js_err(&ctx, "websocket is closed"));
                             };
-                            let limits = effective_net_limits(&poll_state);
-                            unsafe {
-                                // WinHttpSetTimeouts takes the SESSION handle
-                                // (passing the socket handle fails silently).
-                                let _ = windows::Win32::Networking::WinHttp::WinHttpSetTimeouts(
-                                    session as *mut core::ffi::c_void,
-                                    0,
-                                    0,
-                                    0,
-                                    timeout_ms.max(1) as i32,
-                                );
-                            }
-                            // Resume a message fragmented across earlier
-                            // poll() calls, if any.
-                            let (mut acc, mut is_text) = poll_state
-                                .ws_partials
-                                .lock()
-                                .unwrap()
-                                .remove(&id)
-                                .unwrap_or_default();
-                            loop {
-                                let mut buf = vec![0u8; 65536];
-                                let mut read: u32 = 0;
-                                let mut btype =
-                                    windows::Win32::Networking::WinHttp::WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
-                                let rc = unsafe {
-                                    windows::Win32::Networking::WinHttp::WinHttpWebSocketReceive(
-                                        raw as *const core::ffi::c_void,
-                                        buf.as_mut_ptr() as *mut core::ffi::c_void,
-                                        buf.len() as u32,
-                                        &mut read,
-                                        &mut btype,
-                                    )
-                                };
-                                if rc == 12002 {
-                                    // ERROR_WINHTTP_TIMEOUT: no (more) data yet.
-                                    // If fragments were already consumed into
-                                    // acc, keep them for the next poll()
-                                    // instead of discarding the message.
-                                    if !acc.is_empty() {
-                                        poll_state
-                                            .ws_partials
-                                            .lock()
-                                            .unwrap()
-                                            .insert(id, (acc, is_text));
-                                    }
-                                    return Ok(Value::new_null(ctx));
-                                }
-                                if rc != 0 || btype.0 == 4 {
-                                    close_websocket_entry(&sockets_poll, id);
+                            let receiver = receivers_poll.lock().unwrap().get(&id).cloned();
+                            let Some(receiver) = receiver else {
+                                return Err(js_err(&ctx, "websocket is closed"));
+                            };
+                            let cleanup = || {
+                                let _ = receivers_poll.lock().unwrap().remove(&id);
+                                close_websocket_entry(&sockets_poll, id);
+                            };
+                            match receiver.recv_timeout(std::time::Duration::from_millis(
+                                timeout_ms as u64,
+                            )) {
+                                Ok(WsEvent::Msg(is_text, bytes)) => {
                                     let info = Object::new(ctx.clone())?;
-                                    info.set("type", "close")?;
-                                    return info.into_js(&ctx);
+                                    if is_text {
+                                        info.set("type", "text")?;
+                                        info.set("text", String::from_utf8_lossy(&bytes).into_owned())?;
+                                    } else {
+                                        info.set("type", "binary")?;
+                                        let arr = rquickjs::TypedArray::<u8>::new(ctx.clone(), bytes)?;
+                                        info.set("bytes", arr)?;
+                                    }
+                                    info.into_js(&ctx)
                                 }
-                                let complete = match btype.0 {
-                                    2 => {
-                                        is_text = true;
-                                        true
-                                    }
-                                    3 => {
-                                        is_text = true;
-                                        false
-                                    }
-                                    0 => {
-                                        is_text = false;
-                                        true
-                                    }
-                                    1 => {
-                                        is_text = false;
-                                        false
-                                    }
-                                    _ => false,
-                                };
-                                acc.extend_from_slice(&buf[..read as usize]);
-                                if acc.len() as u64 > limits.buffer {
-                                    close_websocket_entry(&sockets_poll, id);
-                                    return Err(js_err(
+                                Ok(WsEvent::OverLimit) => {
+                                    cleanup();
+                                    Err(js_err(
                                         &ctx,
                                         "websocket message exceeds the fetch memory limit for this experience",
-                                    ));
+                                    ))
                                 }
-                                if complete {
-                                    break;
+                                Ok(WsEvent::Close)
+                                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                    cleanup();
+                                    let info = Object::new(ctx.clone())?;
+                                    info.set("type", "close")?;
+                                    info.into_js(&ctx)
+                                }
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    Ok(Value::new_null(ctx))
                                 }
                             }
-                            let info = Object::new(ctx.clone())?;
-                            if is_text {
-                                info.set("type", "text")?;
-                                info.set("text", String::from_utf8_lossy(&acc).into_owned())?;
-                            } else {
-                                info.set("type", "binary")?;
-                                let bytes = rquickjs::TypedArray::<u8>::new(ctx.clone(), acc)?;
-                                info.set("bytes", bytes)?;
-                            }
-                            info.into_js(&ctx)
                         },
                     )?,
                 )?;
                 let sockets_close = ws_state.sockets.clone();
-                let partials_close = ws_state.ws_partials.clone();
+                let receivers_close = ws_state.ws_receivers.clone();
                 handle.set(
                     "close",
                     Function::new(
                         ctx.clone(),
                         move |_ctx: Ctx<'js>| -> Result<bool, Error> {
-                            let _ = partials_close.lock().unwrap().remove(&id);
+                            let _ = receivers_close.lock().unwrap().remove(&id);
                             Ok(close_websocket_entry(&sockets_close, id))
                         },
                     )?,
@@ -4757,7 +4778,7 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         hotkey_seq: std::sync::Mutex::new(0),
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
-        ws_partials: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        ws_receivers: Arc::new(std::sync::Mutex::new(HashMap::new())),
     });
 
     // Close watcher handles owned by the previous script (if any) before
@@ -4921,7 +4942,7 @@ mod tests {
             hotkey_seq: std::sync::Mutex::new(0),
         sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         socket_seq: std::sync::Mutex::new(0),
-        ws_partials: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        ws_receivers: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         assert!(scoped_path(&state, "sub/file.txt").is_ok());
         assert!(scoped_path(&state, "file.txt").is_ok());
