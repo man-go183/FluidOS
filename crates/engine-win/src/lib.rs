@@ -940,6 +940,27 @@ mod platform {
     }
 
     fn apply_backdrop(hwnd: HWND, backdrop: BackdropKind) -> CoreResult<()> {
+        // Win10 acrylic: SetWindowCompositionAttribute (undocumented user32
+        // export, absent from the windows crate) with an accent policy.
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+        #[repr(C)]
+        struct WinCompAttrData {
+            attribute: u32,
+            data: *const core::ffi::c_void,
+            size_of_data: u32,
+        }
+        extern "system" {
+            fn SetWindowCompositionAttribute(
+                hwnd: HWND,
+                data: *const WinCompAttrData,
+            ) -> windows::Win32::Foundation::BOOL;
+        }
         let value: DWM_SYSTEMBACKDROP_TYPE = match backdrop {
             BackdropKind::Auto => DWMSBT_AUTO,
             BackdropKind::None => DWMSBT_NONE,
@@ -978,6 +999,22 @@ mod platform {
             hRgnBlur: windows::Win32::Graphics::Gdi::HRGN::default(),
             fTransitionOnMaximized: windows::Win32::Foundation::BOOL(0),
         };
+        // Accent acrylic (Win10): state 4 = ACCENT_ENABLE_ACRYLICBLURBEHIND,
+        // flags 2, gradient_color = AARRGGBB tint (0x99 alpha black).
+        // Kind::None disables (state 0).
+        let accent = AccentPolicy {
+            accent_state: if backdrop == BackdropKind::None { 0 } else { 4 },
+            accent_flags: if backdrop == BackdropKind::None { 0 } else { 2 },
+            gradient_color: if backdrop == BackdropKind::None { 0 } else { 0x99000000 },
+            animation_id: 0,
+        };
+        let accent_data = WinCompAttrData {
+            attribute: 19, // WCA_ACCENT_POLICY
+            data: &accent as *const AccentPolicy as *const core::ffi::c_void,
+            size_of_data: std::mem::size_of::<AccentPolicy>() as u32,
+        };
+        let accent_ok = unsafe { SetWindowCompositionAttribute(hwnd, &accent_data) }
+            != windows::Win32::Foundation::BOOL(0);
         let blur_result = unsafe { DwmEnableBlurBehindWindow(hwnd, &blur) };
         tracing::info!(
             backdrop_attr_ok = attr_result.is_ok(),
@@ -985,13 +1022,14 @@ mod platform {
             glass_frame_ok = glass_result.is_ok(),
             glass_frame_err = ?glass_result.as_ref().err().map(|e| e.to_string()),
             blur_behind_ok = blur_result.is_ok(),
+            accent_ok = accent_ok,
             "backdrop applied"
         );
-        if attr_result.is_ok() || blur_result.is_ok() {
+        if attr_result.is_ok() || blur_result.is_ok() || accent_ok {
             Ok(())
         } else {
             Err(err(format!(
-                "DwmSetWindowAttribute(system backdrop) failed: {:?}",
+                "DwmSetWindowAttribute(system backdrop) failed: {:?}", 
                 attr_result.err()
             )))
         }
