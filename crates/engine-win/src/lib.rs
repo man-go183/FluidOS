@@ -1451,9 +1451,11 @@ mod platform {
 
     pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
+        let mut current_backdrop = None;
         WINDOWS.with(|cell| {
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
                 state.options.shape = shape.clone();
+                current_backdrop = state.options.backdrop;
             }
         });
         let options = WindowOptions {
@@ -1461,6 +1463,15 @@ mod platform {
             ..WindowOptions::default()
         };
         apply_shape(hwnd, &options, state_width(id), state_height(id));
+        // Region changes can knock out the DWM backdrop (rounded+acrylic
+        // went uniform white while rect worked; creation applies shape
+        // THEN backdrop — mirror that order here so a runtime shape
+        // change doesn't silently drop the backdrop).
+        if let Some(backdrop) = current_backdrop {
+            if let Err(e) = apply_backdrop(hwnd, backdrop) {
+                tracing::warn!(error = %e, "re-applying backdrop after shape change failed");
+            }
+        }
         unsafe {
             let _ = InvalidateRect(hwnd, None, true);
         }
