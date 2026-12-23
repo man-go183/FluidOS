@@ -753,6 +753,10 @@ struct Supervisor {
     hits: Vec<Hit>,
     status: String,
     dirty: bool,
+    /// A theme change happened this event: apply the caption theme
+    /// only AFTER the body redraw below, so header and body flip in
+    /// the same presented frame instead of caption-first.
+    theme_dirty: bool,
     counter: u64,
     open_editors: Vec<PathBuf>,
     settings: AppSettings,
@@ -2004,7 +2008,7 @@ impl Supervisor {
                                 );
                             }
                             push_theme_to_editors(self.settings.theme_mode());
-                            self.apply_launcher_titlebar_theme();
+                            self.theme_dirty = true;
                             self.dirty = true;
                         }
                         HitAction::CycleFetchCap => {
@@ -2089,7 +2093,7 @@ impl Supervisor {
                                 self.settings.theme
                             );
                         }
-                        self.apply_launcher_titlebar_theme();
+                        self.theme_dirty = true;
                         push_theme_to_editors(self.settings.theme_mode());
                         self.dirty = true;
                     }
@@ -2139,7 +2143,7 @@ impl Supervisor {
                 // Windows light/dark toggled: in System mode the
                 // launcher (palette + title bar) follows live.
                 if self.settings.theme_mode() == "system" {
-                    self.apply_launcher_titlebar_theme();
+                    self.theme_dirty = true;
                     self.dirty = true;
                 }
             }
@@ -2148,6 +2152,10 @@ impl Supervisor {
         if self.dirty {
             self.draw();
             self.dirty = false;
+        }
+        if self.theme_dirty {
+            self.apply_launcher_titlebar_theme();
+            self.theme_dirty = false;
         }
     }
 
@@ -3249,6 +3257,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             hits: Vec::new(),
             status: String::new(),
             dirty: true,
+            theme_dirty: false,
             counter: 0,
             open_editors: Vec::new(),
             settings,
@@ -4243,14 +4252,17 @@ fn editor_apply_theme(
 ) {
     let changed = state.dark != dark;
     state.dark = dark;
-    apply_titlebar_theme(hwnd, dark);
+    // Body first, caption last: the titlebar repaint is synchronous
+    // while the body (web message / RichEdit paint) is deferred, so
+    // flipping the caption first makes header and body land in
+    // different frames. Send/paint the body, then the caption.
     editor_send_theme(state);
     if changed && state.rich {
         // RichEdit fallback: recreate brushes and repaint so the
         // native editor follows the theme live too.
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ, InvalidateRect};
-        use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW};
+        use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW, UpdateWindow};
         let mk = |c: u32| unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(c)).0 as usize };
         let old = [state.brush_edit, state.brush_sidebar, state.brush_spinner];
         state.brush_edit = mk(if dark { 0x0029_1D1E } else { 0x00FF_FFFF });
@@ -4264,8 +4276,13 @@ fn editor_apply_theme(
                 let _ = SendMessageW(edit, 1091, WPARAM(0), LPARAM(if dark { 0x001D_1E29 } else { 0x00FF_FFFF }));
             }
             let _ = InvalidateRect(hwnd, None, true);
+            // Synchronous paint now, while we're still in the toggle
+            // handler, so the body flips in the same frame as the
+            // caption applied below.
+            let _ = UpdateWindow(hwnd);
         }
     }
+    apply_titlebar_theme(hwnd, dark);
 }
 
 fn editor_hide_loading(hwnd: windows::Win32::Foundation::HWND, state: &mut EditorState) {
