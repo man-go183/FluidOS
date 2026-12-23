@@ -43,11 +43,22 @@ pub struct AppSettings {
     /// `"webview2"` (Monaco in WebView2) or `"richedit"` (native).
     #[serde(default = "default_editor_mode")]
     pub editor: String,
-    /// Editor theme: `"system"` (follow Windows light/dark),
-    /// `"dark"` or `"light"` (manual override). Editor only;
-    /// the launcher/experiences keep their own colors.
+    /// App theme: `"system"` (follow Windows light/dark), `"dark"` or
+    /// `"light"` (manual override). Drives the launcher and editor
+    /// chrome; experiences keep their own colors.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Global ceiling (MiB) for one buffered `Engine.fetch` response
+    /// held in memory. Per-experience caps sit at or below this.
+    #[serde(default = "default_fetch_mb")]
+    pub fetch_mb: u64,
+    /// Global ceiling (MiB) for one stream-to-disk download file.
+    #[serde(default = "default_download_mb")]
+    pub download_mb: u64,
+    /// Global ceiling (MiB) for total bytes in one streamed
+    /// (chunked-callback) response.
+    #[serde(default = "default_stream_mb")]
+    pub stream_mb: u64,
 }
 
 fn default_language_mode() -> String {
@@ -65,6 +76,15 @@ fn default_editor_mode() -> String {
 fn default_theme() -> String {
     "system".to_string()
 }
+fn default_fetch_mb() -> u64 {
+    10
+}
+fn default_download_mb() -> u64 {
+    1024
+}
+fn default_stream_mb() -> u64 {
+    1024
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -76,6 +96,9 @@ impl Default for AppSettings {
             sandbox: default_sandbox_mode(),
             editor: default_editor_mode(),
             theme: default_theme(),
+            fetch_mb: default_fetch_mb(),
+            download_mb: default_download_mb(),
+            stream_mb: default_stream_mb(),
         }
     }
 }
@@ -210,6 +233,9 @@ pub fn ui_string(key: &str, _lang: &str) -> &'static str {
         "settings.theme.system" => "System (follow Windows)",
         "settings.theme.dark" => "Dark",
         "settings.theme.light" => "Light",
+        "settings.fetch_cap" => "Max fetch (memory)",
+        "settings.download_cap" => "Max download (disk)",
+        "settings.stream_cap" => "Max stream total",
         "settings.diagnostics" => "Export diagnostics bundle",
         "settings.log_tail" => "Export log tail",
         "settings.restart_note" => "Backend/sandbox/editor changes apply to experiences and editors started afterwards. Data folder applies on next FluidOS start.",
