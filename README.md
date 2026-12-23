@@ -81,6 +81,8 @@ const w = await Engine.createWindow({
   title: "Notes", x: 80, y: 80, width: 720, height: 440,
   style: "titled",          // or "borderless"
   shape: "rounded", radius: 18,   // or "rect" | "ellipse"
+  // custom polygon mask (normalized 0..=1 points): shape: "custom", points: [[0,0.15],[1,0.15],[1,0.85],[0,0.85]]
+  // straight-segment SVG path mask: shape: "svg", path: "M0 20 L100 0 L100 100 L0 100 Z", viewBox: [100, 100]
   alpha: 255, alwaysOnTop: false, clickThrough: false,
 });
 w.clear("#18242E");
@@ -91,6 +93,7 @@ w.text("Hello", x, y, 24, "#FFFFFF");        // size, color; width optional 6th 
 w.image("assets/test.jpg", x, y, w, h, 1.0); // opacity optional
 w.setAlpha(150); w.setClickThrough(true); w.setAlwaysOnTop(true);
 w.setPosition(x, y); w.setSize(w, h); w.close();
+w.setShape("rounded", { radius: 12 }); // re-mask at runtime: rect|rounded|ellipse|custom|svg; resize keeps the shape
 w.getState();            // {id,x,y,width,height,alpha,clickThrough,alwaysOnTop} | null
 Engine.closeWindow(w); Engine.getWindowState(w);
 Engine.log("...");       // also console.log/warn/error -> experience log
@@ -413,6 +416,12 @@ permission chips.
      `Engine.onLastWindowClosed`, Headless chip, launcher `· headless`
      marker) — implemented, awaiting first build + runtime test (see
      [lifecycle section](#experience-lifecycle-headless-stay-alive)).
+   - **Shapes expansion (partial, this build):** custom polygon masks
+     (`points`), straight-segment SVG path masks (`path` + optional
+     `viewBox`), and runtime `w.setShape(...)`. Remaining window-system
+     items from the review (blur/backdrop, popup/anchored positioning,
+     flexible interaction modes, dedicated multi-monitor placement) are
+     deferred to a later build.
    - **Launcher UI rewrite (remaining Build 4 work):** panel scan-*filtering*
      (show only requested chips + always Sandbox + show-all fallback) and the
      launcher theme live-switch repaint lag (editor side is fixed; launcher
