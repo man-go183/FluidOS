@@ -1856,7 +1856,7 @@ fn value_bytes(ctx: &Ctx, value: &Value) -> Result<Vec<u8>, String> {
     if let Ok(ta) = rquickjs::TypedArray::<u8>::from_value(value.clone()) {
         return Ok(unsafe { ta.as_slice() }.to_vec());
     }
-    if let Some(ab) = value.as_array_buffer() {
+    if let Some(ab) = rquickjs::ArrayBuffer::from_value(value.clone()) {
         if let Some(raw) = ab.as_raw() {
             return Ok(unsafe { raw.as_ref() }.to_vec());
         }
@@ -4214,7 +4214,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     if let Some(o) = v.as_object() {
                         if let Ok(Some(protos)) = get_opt::<rquickjs::Array>(o, "protocols") {
                             let names: Vec<String> = (0..protos.len())
-                                .filter_map(|i| protos.get::<_, String>(i).ok())
+                                .filter_map(|i| protos.get::<String>(i).ok())
                                 .collect();
                             if !names.is_empty() {
                                 extra.push_str(&format!(
@@ -4307,7 +4307,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                     Function::new(
                         ctx.clone(),
                         move |ctx: Ctx<'js>, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
-                            let timeout_ms: i64 = rest
+                            let timeout_ms: i32 = rest
                                 .first()
                                 .and_then(|v| v.as_int())
                                 .unwrap_or(1000)
