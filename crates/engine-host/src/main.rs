@@ -716,6 +716,12 @@ enum HitAction {
     CycleSandbox,
     CycleEditor,
     CycleTheme,
+    CycleFetchCap,
+    CycleDownloadCap,
+    CycleStreamCap,
+    CycleExpFetchCap,
+    CycleExpDownloadCap,
+    CycleExpStreamCap,
     SaveSettings,
     ExportDiagnostics,
     ExportLogTail,
@@ -837,6 +843,23 @@ const CAPABILITIES: [(&str, &str); 18] = [
     ("devices", "Devices"),
 ];
 
+/// Size-cap ladders (MiB) for the network limits: global Settings
+/// ceilings and per-experience operative caps share the ladders.
+const FETCH_MB_LADDER: [u64; 4] = [1, 5, 10, 25];
+const DOWNLOAD_MB_LADDER: [u64; 5] = [100, 500, 1024, 5120, 20480];
+
+fn next_ladder(cur: u64, ladder: &[u64]) -> u64 {
+    ladder.iter().copied().find(|v| *v > cur).unwrap_or(ladder[0])
+}
+
+fn fmt_mb(mb: u64) -> String {
+    if mb >= 1024 && mb % 1024 == 0 {
+        format!("{} GB", mb / 1024)
+    } else {
+        format!("{mb} MB")
+    }
+}
+
 /// Recursively copy a dropped experience folder into Experiences/<name>/.
 /// A top-level `data` directory is skipped: runtime data always lives in
 /// <exe>/data/<experience>/, never inside the experience folder.
@@ -928,20 +951,127 @@ impl Supervisor {
             .join("permissions.json")
     }
 
-    fn load_toggles(&self, entry_name: &str) -> Vec<String> {
-        std::fs::read_to_string(self.permissions_path(entry_name))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+    /// Read permissions.json in either format: legacy array of
+    /// grant strings, or object {"grants":[...],"limits":{...}}.
+    fn load_permissions_file(
+        &self,
+        entry_name: &str,
+    ) -> (Vec<String>, (Option<u64>, Option<u64>, Option<u64>)) {
+        let text = match std::fs::read_to_string(self.permissions_path(entry_name)) {
+            Ok(t) => t,
+            Err(_) => return (Vec::new(), (None, None, None)),
+        };
+        let v: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => return (Vec::new(), (None, None, None)),
+        };
+        let grants = match &v {
+            serde_json::Value::Array(a) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect(),
+            serde_json::Value::Object(_) => v
+                .get("grants")
+                .and_then(|g| g.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let lim = |k: &str| v.get("limits").and_then(|l| l.get(k)).and_then(|n| n.as_u64());
+        (grants, (lim("fetch_mb"), lim("download_mb"), lim("stream_mb")))
     }
 
-    fn save_toggles(&self, entry_name: &str, toggles: &[String]) -> Option<()> {
+    fn load_toggles(&self, entry_name: &str) -> Vec<String> {
+        self.load_permissions_file(entry_name).0
+    }
+
+    fn load_limits(&self, entry_name: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+        self.load_permissions_file(entry_name).1
+    }
+
+    fn write_permissions_file(
+        &self,
+        entry_name: &str,
+        toggles: &[String],
+        limits: (Option<u64>, Option<u64>, Option<u64>),
+    ) -> Option<()> {
         let path = self.permissions_path(entry_name);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = serde_json::to_string(toggles).ok()?;
+        let text = if limits.0.is_none() && limits.1.is_none() && limits.2.is_none() {
+            serde_json::to_string(toggles).ok()?
+        } else {
+            let mut lim = serde_json::Map::new();
+            if let Some(v) = limits.0 {
+                lim.insert("fetch_mb".to_string(), serde_json::Value::from(v));
+            }
+            if let Some(v) = limits.1 {
+                lim.insert("download_mb".to_string(), serde_json::Value::from(v));
+            }
+            if let Some(v) = limits.2 {
+                lim.insert("stream_mb".to_string(), serde_json::Value::from(v));
+            }
+            serde_json::to_string(&serde_json::json!({"grants": toggles, "limits": lim})).ok()?
+        };
         std::fs::write(&path, text).ok()
+    }
+
+    fn save_toggles(&self, entry_name: &str, toggles: &[String]) -> Option<()> {
+        let limits = self.load_limits(entry_name);
+        self.write_permissions_file(entry_name, toggles, limits)
+    }
+
+    fn save_limits(
+        &self,
+        entry_name: &str,
+        limits: (Option<u64>, Option<u64>, Option<u64>),
+    ) -> Option<()> {
+        let toggles = self.load_toggles(entry_name);
+        self.write_permissions_file(entry_name, &toggles, limits)
+    }
+
+    fn cycle_exp_limit(&mut self, entry: usize, kind: u8) {
+        let Some(entry_data) = self.entries.get(entry).cloned() else {
+            return;
+        };
+        let (mut f, mut d, mut s) = self.load_limits(&entry_data.name);
+        let (label, value, ceiling) = match kind {
+            0 => {
+                let v = next_ladder(f.unwrap_or(10), &FETCH_MB_LADDER);
+                f = Some(v);
+                ("Fetch mem", v, self.settings.fetch_mb)
+            }
+            1 => {
+                let v = next_ladder(d.unwrap_or(1024), &DOWNLOAD_MB_LADDER);
+                d = Some(v);
+                ("Download", v, self.settings.download_mb)
+            }
+            _ => {
+                let v = next_ladder(s.unwrap_or(1024), &DOWNLOAD_MB_LADDER);
+                s = Some(v);
+                ("Stream total", v, self.settings.stream_mb)
+            }
+        };
+        match self.save_limits(&entry_data.name, (f, d, s)) {
+            Some(()) => {
+                self.status = format!(
+                    "{} limit {} for {} (global ceiling {})",
+                    label,
+                    fmt_mb(value),
+                    entry_data.name,
+                    fmt_mb(ceiling),
+                )
+            }
+            None => {
+                self.status = format!("could not save size limit for {}", entry_data.name)
+            }
+        }
+        self.dirty = true;
     }
 
     fn toggle_permission(&mut self, entry: usize, cap_index: usize) {
@@ -1755,6 +1885,9 @@ impl Supervisor {
                     match what {
                         HitAction::ToggleRun => self.toggle_entry(entry),
                         HitAction::Permission(cap) => self.toggle_permission(entry, cap),
+                        HitAction::CycleExpFetchCap => self.cycle_exp_limit(entry, 0),
+                        HitAction::CycleExpDownloadCap => self.cycle_exp_limit(entry, 1),
+                        HitAction::CycleExpStreamCap => self.cycle_exp_limit(entry, 2),
                         HitAction::ToggleSandbox => self.toggle_sandbox(entry),
                         HitAction::ToggleWrite => self.toggle_write(entry),
                         HitAction::Edit => {
@@ -1872,6 +2005,39 @@ impl Supervisor {
                             }
                             push_theme_to_editors(self.settings.theme_mode());
                             self.apply_launcher_titlebar_theme();
+                            self.dirty = true;
+                        }
+                        HitAction::CycleFetchCap => {
+                            self.settings.fetch_mb =
+                                next_ladder(self.settings.fetch_mb, &FETCH_MB_LADDER);
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "max fetch (memory): {} (per-experience caps clamp to this)",
+                                    fmt_mb(self.settings.fetch_mb),
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleDownloadCap => {
+                            self.settings.download_mb =
+                                next_ladder(self.settings.download_mb, &DOWNLOAD_MB_LADDER);
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "max download (disk): {} (per-experience caps clamp to this)",
+                                    fmt_mb(self.settings.download_mb),
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleStreamCap => {
+                            self.settings.stream_mb =
+                                next_ladder(self.settings.stream_mb, &DOWNLOAD_MB_LADDER);
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "max stream total: {} (per-experience caps clamp to this)",
+                                    fmt_mb(self.settings.stream_mb),
+                                );
+                            }
                             self.dirty = true;
                         }
                         HitAction::SaveSettings => {
@@ -2437,6 +2603,58 @@ impl Supervisor {
                         h: 28.0,
                     });
                 }
+                // Network size-limit chips (per-experience caps;
+                // the runtime clamps them to the global ceilings).
+                {
+                    let (lf, ld, ls) = self.load_limits(&entry.name);
+                    let limit_chips = [
+                        (
+                            format!("Fetch mem: {}", fmt_mb(lf.unwrap_or(10))),
+                            HitAction::CycleExpFetchCap,
+                            24.0,
+                            225.0,
+                        ),
+                        (
+                            format!("Download: {}", fmt_mb(ld.unwrap_or(1024))),
+                            HitAction::CycleExpDownloadCap,
+                            257.0,
+                            225.0,
+                        ),
+                        (
+                            format!("Stream total: {}", fmt_mb(ls.unwrap_or(1024))),
+                            HitAction::CycleExpStreamCap,
+                            490.0,
+                            246.0,
+                        ),
+                    ];
+                    for (label, action, x, w) in limit_chips {
+                        commands.push(DrawCommand::FillRoundedRectangle {
+                            x,
+                            y: 528.0,
+                            width: w,
+                            height: 28.0,
+                            radius: 8.0,
+                            color: pal.slate,
+                        });
+                        commands.push(DrawCommand::Text {
+                            content: label,
+                            x: x + 12.0,
+                            y: 533.0,
+                            width: w - 16.0,
+                            height: 20.0,
+                            size: 13.0,
+                            color: pal.text,
+                        });
+                        hits.push(Hit {
+                            entry: selected_index,
+                            action,
+                            x,
+                            y: 528.0,
+                            w,
+                            h: 28.0,
+                        });
+                    }
+                }
                 // Sandbox + Write chips on the permissions header row.
                 // Sandbox OFF = next launch runs unsandboxed (full token,
                 // shown red); Write gates file/registry writes while the
@@ -2494,7 +2712,7 @@ impl Supervisor {
             content: "Pasted JavaScript — Run executes it; Save as installs it under the search-box name:"
                 .to_string(),
             x: 24.0,
-            y: 532.0,
+            y: 564.0,
             width: 712.0,
             height: 20.0,
             size: 12.0,
@@ -2506,7 +2724,7 @@ impl Supervisor {
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
                 x,
-                y: 552.0,
+                y: 584.0,
                 width: 84.0,
                 height: 24.0,
                 radius: 8.0,
@@ -2515,7 +2733,7 @@ impl Supervisor {
             commands.push(DrawCommand::Text {
                 content: label.to_string(),
                 x: x + 10.0,
-                y: 556.0,
+                y: 588.0,
                 width: 64.0,
                 height: 18.0,
                 size: 12.0,
@@ -2525,7 +2743,7 @@ impl Supervisor {
                 entry: usize::MAX,
                 action,
                 x,
-                y: 552.0,
+                y: 584.0,
                 w: 84.0,
                 h: 24.0,
             });
@@ -2535,7 +2753,7 @@ impl Supervisor {
         commands.push(DrawCommand::Text {
             content: self.status.clone(),
             x: 24.0,
-            y: 600.0,
+            y: 672.0,
             width: 712.0,
             height: 24.0,
             size: 12.0,
@@ -2545,7 +2763,7 @@ impl Supervisor {
             content: "Drop installs an experience. Ctrl+Alt+Space toggles this window; closing hides to the tray."
                 .to_string(),
             x: 24.0,
-            y: 624.0,
+            y: 696.0,
             width: 712.0,
             height: 24.0,
             size: 12.0,
@@ -2959,21 +3177,33 @@ impl Supervisor {
             &theme_value,
             self.settings.theme_mode() != "light", HitAction::CycleTheme);
 
+        Self::chip(pal, commands, hits, 24.0, 462.0, 712.0,
+            ui_string("settings.fetch_cap", "en"),
+            &fmt_mb(self.settings.fetch_mb), true, HitAction::CycleFetchCap);
+
+        Self::chip(pal, commands, hits, 24.0, 498.0, 712.0,
+            ui_string("settings.download_cap", "en"),
+            &fmt_mb(self.settings.download_mb), true, HitAction::CycleDownloadCap);
+
+        Self::chip(pal, commands, hits, 24.0, 534.0, 712.0,
+            ui_string("settings.stream_cap", "en"),
+            &fmt_mb(self.settings.stream_mb), true, HitAction::CycleStreamCap);
+
         for (label, x, action) in [
             (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
             (ui_string("settings.log_tail", "en"), 256.0, HitAction::ExportLogTail),
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
-                x, y: 470.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
+                x, y: 578.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
             });
-            Self::push_text(commands, label.to_string(), x + 12.0, 475.0, 200.0, 13.0, pal.text);
-            hits.push(Hit { entry: usize::MAX, action, x, y: 470.0, w: 220.0, h: 28.0 });
+            Self::push_text(commands, label.to_string(), x + 12.0, 583.0, 200.0, 13.0, pal.text);
+            hits.push(Hit { entry: usize::MAX, action, x, y: 578.0, w: 220.0, h: 28.0 });
         }
 
-        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 514.0, 712.0, 11.0, pal.muted);
+        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 622.0, 712.0, 11.0, pal.muted);
         Self::push_text(commands, 
             format!("Settings file: {}", self.settings_path.display()),
-            24.0, 536.0, 712.0, 11.0, pal.muted,
+            24.0, 644.0, 712.0, 11.0, pal.muted,
         );
     }
 }
@@ -3062,7 +3292,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
         x: 120,
         y: 80,
         width: 760,
-        height: 660,
+        height: 740,
         visible: !autostart_hidden,
         ..WindowOptions::default()
     };
@@ -3078,7 +3308,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
     // Native EDIT children on the launcher (search box + paste-JS box).
     // The engine has no text-input widget, so these are plain child
     // controls polled on tick. Positions match draw(): search at
-    // (84,52,300x24) beside the "Search" label; paste at (24,552,520x24).
+    // (84,52,300x24) beside the "Search" label; paste at (24,584,520x24).
     #[cfg(windows)]
     if let Some(launcher_hwnd) = engine_win::hwnd_of(launcher) {
         unsafe {
@@ -3137,7 +3367,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
                 }
             };
             let search_hwnd = make_edit(84, 52, 300, 24, 0);
-            let paste_hwnd = make_edit(24, 552, 520, 24, ES_MULTILINE);
+            let paste_hwnd = make_edit(24, 584, 520, 24, ES_MULTILINE);
             let _ = paste_hwnd; // WS_VSCROLL unused: single-row paste box
             // Settings-view data-folder field (hidden until Settings opens).
             let settings_hwnd = make_edit(24, 172, 600, 24, ES_AUTOHSCROLL);
