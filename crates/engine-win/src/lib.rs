@@ -33,11 +33,15 @@ impl Color {
     pub const WHITE: Self = Self::new(255, 255, 255, 255);
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WindowShape {
     Rectangle,
     Rounded { radius: f32 },
     Ellipse,
+    /// Custom polygon mask. Points are normalized fractions (0..=1 of the
+    /// window width/height), scaled to pixels when the region is applied —
+    /// so the mask follows resizes. Fewer than 3 points means rectangle.
+    Custom(Vec<(f32, f32)>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +185,20 @@ pub fn set_alpha(id: WindowId, alpha: u8) -> CoreResult<()> {
     #[cfg(not(windows))]
     {
         let _ = (id, alpha);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Replace a window's shape/mask at runtime (re-applies immediately and on
+/// later resizes). Custom points are normalized 0..=1 fractions.
+pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_window_shape(id, shape)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, shape);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
 }
@@ -581,7 +599,7 @@ mod platform {
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::core::{w, PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, RECT, WPARAM, HWND};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM, HWND};
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE,
         D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
@@ -609,8 +627,8 @@ mod platform {
     };
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateEllipticRgn, CreateRoundRectRgn, EndPaint, InvalidateRect,
-        PAINTSTRUCT, SetWindowRgn, UpdateWindow,
+        BeginPaint, CreateEllipticRgn, CreatePolygonRgn, CreateRoundRectRgn, EndPaint,
+        InvalidateRect, PAINTSTRUCT, SetWindowRgn, UpdateWindow, WINDING,
     };
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
@@ -842,12 +860,12 @@ mod platform {
 
     fn apply_shape(hwnd: HWND, options: &WindowOptions, width: u32, height: u32) {
         unsafe {
-            match options.shape {
+            match &options.shape {
                 WindowShape::Rectangle => {
                     SetWindowRgn(hwnd, None, true);
                 }
                 WindowShape::Rounded { radius } => {
-                    let diameter = ((radius * 2.0).ceil() as i32).max(1);
+                    let diameter = (((*radius) * 2.0).ceil() as i32).max(1);
                     let region = CreateRoundRectRgn(
                         0,
                         0,
@@ -861,6 +879,21 @@ mod platform {
                 WindowShape::Ellipse => {
                     let region = CreateEllipticRgn(0, 0, width as i32 + 1, height as i32 + 1);
                     SetWindowRgn(hwnd, region, true);
+                }
+                WindowShape::Custom(points) => {
+                    if points.len() >= 3 {
+                        let pts: Vec<POINT> = points
+                            .iter()
+                            .map(|(fx, fy)| POINT {
+                                x: (fx * width as f32).round() as i32,
+                                y: (fy * height as f32).round() as i32,
+                            })
+                            .collect();
+                        let region = CreatePolygonRgn(&pts, WINDING);
+                        SetWindowRgn(hwnd, region, true);
+                    } else {
+                        SetWindowRgn(hwnd, None, true);
+                    }
                 }
             }
         }
@@ -1230,6 +1263,24 @@ mod platform {
                 state.options.alpha = alpha;
             }
         });
+        Ok(())
+    }
+
+    pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.shape = shape.clone();
+            }
+        });
+        let options = WindowOptions {
+            shape,
+            ..WindowOptions::default()
+        };
+        apply_shape(hwnd, &options, state_width(id), state_height(id));
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, true);
+        }
         Ok(())
     }
 
