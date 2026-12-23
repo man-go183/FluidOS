@@ -3,8 +3,9 @@
 Rust + Win32 native engine. **Builds 1–3 are proven working** (native layer →
 QuickJS scripting → supervisor/launcher/editor product shell). The most recent
 additions are the **network extension** (`fetch`/`fetchStream`/`download`/
-WebSocket, runtime-proven) and **experience lifecycle** (headless stay-alive,
-implemented — first build/test of that change is the next Actions run). The
+WebSocket, runtime-proven), **experience lifecycle** (headless stay-alive,
+runtime-proven), and the **shapes expansion** (custom polygon + SVG path
+masks, runtime `setShape()`; runtime-proven). The
 full architecture was fixed up front, so later builds fill in inside the same
 crates instead of forcing recodes. Remaining known/scheduled work is listed
 under [Planned builds](#planned-builds).
@@ -187,8 +188,8 @@ Rules:
   and the launcher row shows a `· headless` marker. Stop remains available
   for every running experience. There are no idle timeouts — the heartbeat
   is the liveness proof.
-- Status: implemented in the latest commit; awaiting its first Actions
-  build + runtime test. (The **panel scan-*filtering*** idea — showing only
+- Status: runtime-proven (last window closes, callback votes stay, JS
+  timers keep running headless). (The **panel scan-*filtering*** idea — showing only
   the chips an experience's code actually requests, plus Sandbox, with a
   show-all fallback — is designed but **not implemented**; it lands with the
   Build 4 launcher UI.)
@@ -414,9 +415,9 @@ permission chips.
      `FLUIDOS_EDITOR=richedit`.
    - **Experience lifecycle / headless** (`Engine.setAlive` +
      `Engine.onLastWindowClosed`, Headless chip, launcher `· headless`
-     marker) — implemented, awaiting first build + runtime test (see
+     marker) — implemented and runtime-proven (see
      [lifecycle section](#experience-lifecycle-headless-stay-alive)).
-   - **Shapes expansion (partial, this build):** custom polygon masks
+   - **Shapes expansion (partial, runtime-proven):** custom polygon masks
      (`points`), straight-segment SVG path masks (`path` + optional
      `viewBox`), and runtime `w.setShape(...)`. Remaining window-system
      items from the review (blur/backdrop, popup/anchored positioning,
