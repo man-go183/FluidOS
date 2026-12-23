@@ -1813,6 +1813,13 @@ mod platform {
             let target_props = D2D1_RENDER_TARGET_PROPERTIES {
                 dpiX: 96.0,
                 dpiY: 96.0,
+                // Premultiplied alpha like the DComp target: the default
+                // alpha mode presents opaque (clear alpha ignored, so
+                // transparency and backdrop can never show through).
+                pixelFormat: windows::Win32::Graphics::Direct2D::Common::D2D1_PIXEL_FORMAT {
+                    format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: windows::Win32::Graphics::Direct2D::Common::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
                 ..Default::default()
             };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
