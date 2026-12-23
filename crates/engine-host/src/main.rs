@@ -2872,9 +2872,9 @@ impl Supervisor {
                 let requested = self.requested_capabilities(&entry);
                 let filtering = !self.show_all_caps;
                 commands.push(DrawCommand::FillRoundedRectangle {
-                    x: 504.0,
+                    x: 330.0,
                     y: 396.0,
-                    width: 168.0,
+                    width: 166.0,
                     height: 24.0,
                     radius: 8.0,
                     color: pal.slate,
@@ -2885,7 +2885,7 @@ impl Supervisor {
                     } else {
                         "Requested only".to_string()
                     },
-                    x: 516.0,
+                    x: 342.0,
                     y: 401.0,
                     width: 150.0,
                     height: 18.0,
@@ -2895,9 +2895,9 @@ impl Supervisor {
                 hits.push(Hit {
                     entry: selected_index,
                     action: HitAction::ToggleShowAllCaps,
-                    x: 504.0,
+                    x: 330.0,
                     y: 396.0,
-                    w: 168.0,
+                    w: 166.0,
                     h: 24.0,
                 });
                 let mut disp_index = 0usize;
