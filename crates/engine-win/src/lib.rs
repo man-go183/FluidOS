@@ -81,6 +81,9 @@ pub struct WindowOptions {
     pub visible: bool,
     /// Optional DWM system backdrop material, applied at creation.
     pub backdrop: Option<BackdropKind>,
+    /// DirectComposition Gaussian blur stddev applied to this window's
+    /// content (0 = sharp). DComp backend only; ignored on HWND fallback.
+    pub blur: f32,
 }
 
 impl Default for WindowOptions {
@@ -98,6 +101,7 @@ impl Default for WindowOptions {
             click_through: false,
             visible: true,
             backdrop: None,
+            blur: 0.0,
         }
     }
 }
@@ -231,6 +235,19 @@ pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
     #[cfg(not(windows))]
     {
         let _ = (id, backdrop);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Set a DComp window's Gaussian blur stddev (0 = sharp). DComp only.
+pub fn set_window_blur(id: WindowId, stddev: f32) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_window_blur(id, stddev)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, stddev);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
 }
@@ -651,7 +668,8 @@ mod platform {
         ID3D11Device, D3D11_SDK_VERSION,
     };
     use windows::Win32::Graphics::DirectComposition::{
-        DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+        DCompositionCreateDevice, IDCompositionDevice, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
+        IDCompositionTarget, IDCompositionVisual,
     };
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -732,6 +750,8 @@ mod platform {
         device: IDCompositionDevice,
         _target: IDCompositionTarget,
         _visual: IDCompositionVisual,
+        _root_visual: IDCompositionVisual,
+        _blur: Option<IDCompositionGaussianBlurEffect>,
         swapchain: IDXGISwapChain1,
         d2d_factory: ID2D1Factory,
     }
@@ -1461,6 +1481,27 @@ mod platform {
         Ok(())
     }
 
+    pub fn set_window_blur(id: WindowId, stddev: f32) -> CoreResult<()> {
+        let stddev = stddev.max(0.0);
+        let mut applied = false;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                if let Some(surface) = state.dcomp.as_deref() {
+                    if let Some(blur) = &surface._blur {
+                        let _ = blur.SetStandardDeviation2(stddev);
+                        let _ = surface.device.Commit();
+                        applied = true;
+                    }
+                }
+            }
+        });
+        if applied {
+            Ok(())
+        } else {
+            Err(err("setBlur: no DirectComposition blur effect on this window (HWND backend or DComp unavailable)".to_string()))
+        }
+    }
+
     pub fn run_message_loop() -> CoreResult<()> {
         unsafe {
             let mut message = MSG::default();
@@ -2017,8 +2058,46 @@ mod platform {
             visual
                 .SetContent(&content)
                 .map_err(|e| format!("visual SetContent failed: {e}"))?;
+            // Optional DirectComposition Gaussian blur effect: the root
+            // visual's content is the blur effect whose input is the
+            // swapchain visual. Any failure (e.g. no Device3) presents
+            // the swapchain visual directly, unblurred.
+            let (root_visual, blur) = match device.cast::<IDCompositionDevice3>() {
+                Ok(device3) => match device3.CreateGaussianBlurEffect() {
+                    Ok(blur) => {
+                        let _ = blur.SetStandardDeviation2(state.options.blur.max(0.0));
+                        match blur.SetInput(0, &visual, 0) {
+                            Ok(()) => match device.CreateVisual() {
+                                Ok(root) => match root.SetContent(&blur) {
+                                    Ok(()) => (root, Some(blur)),
+                                    Err(e) => {
+                                        tracing::warn!(error = %e, "DComp blur root SetContent failed; presenting unblurred");
+                                        (visual.clone(), None)
+                                    }
+                                },
+                                Err(e) => {
+                                    tracing::warn!(error = %e, "DComp blur root CreateVisual failed; presenting unblurred");
+                                    (visual.clone(), None)
+                                }
+                            },
+                            Err(e) => {
+                                tracing::warn!(error = %e, "DComp blur SetInput failed; presenting unblurred");
+                                (visual.clone(), None)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DComp CreateGaussianBlurEffect failed; presenting unblurred");
+                        (visual.clone(), None)
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "IDCompositionDevice3 cast failed; presenting unblurred");
+                    (visual.clone(), None)
+                }
+            };
             target
-                .SetRoot(&visual)
+                .SetRoot(&root_visual)
                 .map_err(|e| format!("target SetRoot failed: {e}"))?;
             device.Commit().map_err(|e| format!("DComp Commit failed: {e}"))?;
             let d2d_factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -2029,6 +2108,8 @@ mod platform {
                 device,
                 _target: target,
                 _visual: visual,
+                _root_visual: root_visual,
+                _blur: blur,
                 swapchain,
                 d2d_factory,
             });
