@@ -189,10 +189,12 @@ Rules:
   for every running experience. There are no idle timeouts — the heartbeat
   is the liveness proof.
 - Status: runtime-proven (last window closes, callback votes stay, JS
-  timers keep running headless). (The **panel scan-*filtering*** idea — showing only
-  the chips an experience's code actually requests, plus Sandbox, with a
-  show-all fallback — is designed but **not implemented**; it lands with the
-  Build 4 launcher UI.)
+  timers keep running headless). The **panel scan-filter** is implemented:
+  the launcher statically scans the entry script for requested gated APIs
+  and by default shows only those chips (plus the always-visible Sandbox
+  chip), with a "Show all chips" toggle as the fallback for
+  dynamically-dispatched APIs. (The scan is a display filter only —
+  runtime gating is the enforcement.)
 
 ## Network API (`Engine.*`, toggle: network)
 
@@ -423,11 +425,14 @@ permission chips.
      items from the review (blur/backdrop, popup/anchored positioning,
      flexible interaction modes, dedicated multi-monitor placement) are
      deferred to a later build.
-   - **Launcher UI rewrite (remaining Build 4 work):** panel scan-*filtering*
-     (show only requested chips + always Sandbox + show-all fallback) and the
-     launcher theme live-switch repaint lag (editor side is fixed; launcher
-     chrome briefly lags the caption on theme change) are addressed with the
-     new launcher UI rather than patched in the current one.
+   - **Launcher UI rewrite (remaining Build 4 work):** the launcher theme
+     live-switch repaint lag (editor side is fixed; launcher chrome briefly
+     lags the caption on theme change) is addressed with the new launcher UI
+     rather than patched in the current one. (Panel scan-filtering shipped
+     ahead of the rewrite — see the lifecycle section.)
+   - **Panel scan-filter (implemented):** entry-script scan shows only
+     requested permission chips by default, Sandbox always visible, with a
+     show-all fallback toggle.
    - Optional extras: default audio-output device switching (needs an
      undocumented COM interface). Still not done: AppContainer tokens
      (above), device switching, and the distribution work (untouched by
