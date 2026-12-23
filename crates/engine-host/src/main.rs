@@ -326,11 +326,10 @@ fn manifest_name(folder: &Path) -> Option<String> {
     value.get("name")?.as_str().map(str::to_string)
 }
 
-/// Static scan: does the entry script call Engine.setAlive (the
-/// headless declaration)? Resolves folder entries like the runtime
-/// (manifest main/entry/script, default main.js).
-fn entry_script_declares_headless(path: &Path) -> bool {
-    let entry = if path.is_dir() {
+/// Resolve an experience path (folder or single file) to its entry
+/// script (manifest main/entry/script for folders, default main.js).
+fn entry_script_path(path: &Path) -> PathBuf {
+    if path.is_dir() {
         let mut entry_name = "main.js".to_string();
         if let Ok(text) = std::fs::read_to_string(path.join("experience.json")) {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -345,10 +344,124 @@ fn entry_script_declares_headless(path: &Path) -> bool {
         path.join(entry_name)
     } else {
         path.to_path_buf()
-    };
-    std::fs::read_to_string(entry)
+    }
+}
+
+/// Static scan: does the entry script call Engine.setAlive (the
+/// headless declaration)?
+fn entry_script_declares_headless(path: &Path) -> bool {
+    std::fs::read_to_string(entry_script_path(path))
         .map(|src| src.contains("Engine.setAlive"))
         .unwrap_or(false)
+}
+
+/// True if `needle` occurs in `src` not immediately followed by an
+/// identifier character (so "system.screen" doesn't match
+/// "system.screenshot", "Engine.fetch" doesn't match "Engine.fetchX").
+fn text_contains_call(src: &str, needle: &str) -> bool {
+    src.match_indices(needle).any(|(i, _)| {
+        match src.as_bytes().get(i + needle.len()) {
+            None => true,
+            Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_' || b == b'$'),
+        }
+    })
+}
+
+/// Static scan of an entry script for requested gated APIs. Returns
+/// capability keys whose APIs appear in the source. Display filter
+/// only — runtime gating stays the enforcement, and the panel's
+/// show-all fallback covers dynamically-dispatched calls the scan
+/// cannot see. Cached by (path, mtime) in the Supervisor.
+fn scan_requested_capabilities(script_path: &Path) -> Vec<String> {
+    let Ok(src) = std::fs::read_to_string(script_path) else {
+        return Vec::new();
+    };
+    let mut caps: Vec<&'static str> = Vec::new();
+    let mut add = |cap: &'static str| {
+        if !caps.contains(&cap) {
+            caps.push(cap);
+        }
+    };
+    for (needle, cap) in [
+        ("Engine.fetch", "network"),
+        ("Engine.fetchStream", "network"),
+        ("Engine.download", "network"),
+        ("Engine.webSocket", "network"),
+        ("Engine.setAlive", "headless"),
+        ("registerHotKey", "hotkeys"),
+        ("unregisterHotKey", "hotkeys"),
+    ] {
+        if text_contains_call(&src, needle) {
+            add(cap);
+        }
+    }
+    const SYSTEM_METHODS: &[(&str, &str)] = &[
+        ("battery", "battery"),
+        ("volume", "volume"),
+        ("setVolume", "volume"),
+        ("volumeUp", "volume"),
+        ("volumeDown", "volume"),
+        ("mute", "volume"),
+        ("outputDevices", "volume"),
+        ("inputDevices", "volume"),
+        ("defaultOutput", "volume"),
+        ("mediaPlayPause", "media"),
+        ("mediaNext", "media"),
+        ("mediaPrevious", "media"),
+        ("mediaStop", "media"),
+        ("playAudio", "media"),
+        ("stopAudio", "media"),
+        ("mediaSession", "media"),
+        ("clipboardGet", "clipboard"),
+        ("clipboardSet", "clipboard"),
+        ("clipboardFormats", "clipboard"),
+        ("clipboardFiles", "clipboard"),
+        ("cpu", "stats"),
+        ("memory", "stats"),
+        ("disk", "stats"),
+        ("uptimeSeconds", "stats"),
+        ("cpuCount", "stats"),
+        ("osVersion", "stats"),
+        ("computerName", "stats"),
+        ("userName", "stats"),
+        ("env", "stats"),
+        ("isElevated", "stats"),
+        ("drives", "stats"),
+        ("gpu", "stats"),
+        ("notify", "notify"),
+        ("toast", "notify"),
+        ("screenshot", "screenshot"),
+        ("screenshotRegion", "screenshot"),
+        ("openUrl", "shell"),
+        ("openPath", "shell"),
+        ("network", "network"),
+        ("displays", "display"),
+        ("screen", "display"),
+        ("listWindows", "windows"),
+        ("focusWindow", "windows"),
+        ("closeAppWindow", "windows"),
+        ("processes", "processes"),
+        ("killProcess", "processes"),
+        ("readFile", "files"),
+        ("writeFile", "files"),
+        ("fileExists", "files"),
+        ("listFiles", "files"),
+        ("watchFolder", "files"),
+        ("registryRead", "registry"),
+        ("registryWriteString", "registry"),
+        ("wifi", "wifi"),
+        ("wifiConnect", "wifi"),
+        ("brightness", "brightness"),
+        ("setBrightness", "brightness"),
+        ("printers", "devices"),
+        ("bluetoothDevices", "devices"),
+    ];
+    for (method, cap) in SYSTEM_METHODS {
+        if text_contains_call(&src, &format!("system.{method}")) {
+            add(cap);
+        }
+    }
+    caps.iter().map(|c| c.to_string()).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +851,9 @@ enum HitAction {
     SaveAsPaste,
     /// Per-experience "Launch at startup" mark toggle.
     ToggleStartup,
+    /// Permissions panel filter: show all capability chips (vs only the
+    /// ones the selected entry's code requests, per the static scan).
+    ToggleShowAllCaps,
     OpenSettings,
     CloseSettings,
     ToggleAutostart,
@@ -798,6 +914,13 @@ struct Supervisor {
     paste_edit_shown: bool,
     /// Experiences marked "Launch at startup" (explicit; default none).
     startup_names: Vec<String>,
+    /// Permissions panel: false = show only scan-requested chips,
+    /// true = show all (fallback for dynamically-dispatched APIs).
+    show_all_caps: bool,
+    /// Static-scan cache for the selected entry script.
+    scan_cache_path: PathBuf,
+    scan_cache_mtime: Option<std::time::SystemTime>,
+    scan_cache_caps: Vec<String>,
 }
 
 thread_local! {
@@ -1108,6 +1231,24 @@ impl Supervisor {
         let toggles = self.load_toggles(entry_name);
         let denies = self.load_denies(entry_name);
         self.write_permissions_file(entry_name, &toggles, limits, &denies)
+    }
+
+    /// Capabilities the selected entry's code statically requests
+    /// (scan-filter for the permissions panel), cached by (path, mtime)
+    /// so editor saves are picked up without rescanning every frame.
+    fn requested_capabilities(&mut self, entry: &ExpEntry) -> Vec<String> {
+        let script = entry_script_path(&entry.path);
+        let mtime = std::fs::metadata(&script)
+            .and_then(|m| m.modified())
+            .ok();
+        if self.scan_cache_path == script && self.scan_cache_mtime == mtime {
+            return self.scan_cache_caps.clone();
+        }
+        let caps = scan_requested_capabilities(&script);
+        self.scan_cache_path = script;
+        self.scan_cache_mtime = mtime;
+        self.scan_cache_caps = caps.clone();
+        caps
     }
 
     /// Effective headless state for the launcher chip: explicit deny
@@ -2025,6 +2166,10 @@ impl Supervisor {
                     match what {
                         HitAction::ToggleRun => self.toggle_entry(entry),
                         HitAction::Permission(cap) => self.toggle_permission(entry, cap),
+                        HitAction::ToggleShowAllCaps => {
+                            self.show_all_caps = !self.show_all_caps;
+                            self.dirty = true;
+                        }
                         HitAction::CycleExpFetchCap => self.cycle_exp_limit(entry, 0),
                         HitAction::CycleExpDownloadCap => self.cycle_exp_limit(entry, 1),
                         HitAction::CycleExpStreamCap => self.cycle_exp_limit(entry, 2),
@@ -2720,9 +2865,49 @@ impl Supervisor {
                 let cols = if CAPABILITIES.len() > 12 { 6 } else { 4 };
                 let chip_pitch = if cols == 6 { 120.0 } else { 180.0 };
                 let chip_w = if cols == 6 { 110.0 } else { 170.0 };
+                // Scan-filter: by default only the chips this entry's
+                // code actually requests are shown (Sandbox stays in the
+                // header row); the toggle reveals all 19 as the fallback
+                // for dynamically-dispatched APIs the scan can't see.
+                let requested = self.requested_capabilities(&entry);
+                let filtering = !self.show_all_caps;
+                commands.push(DrawCommand::FillRoundedRectangle {
+                    x: 504.0,
+                    y: 396.0,
+                    width: 168.0,
+                    height: 24.0,
+                    radius: 8.0,
+                    color: pal.slate,
+                });
+                commands.push(DrawCommand::Text {
+                    content: if filtering {
+                        "Show all chips".to_string()
+                    } else {
+                        "Requested only".to_string()
+                    },
+                    x: 516.0,
+                    y: 401.0,
+                    width: 150.0,
+                    height: 18.0,
+                    size: 12.0,
+                    color: pal.text,
+                });
+                hits.push(Hit {
+                    entry: selected_index,
+                    action: HitAction::ToggleShowAllCaps,
+                    x: 504.0,
+                    y: 396.0,
+                    w: 168.0,
+                    h: 24.0,
+                });
+                let mut disp_index = 0usize;
                 for (cap_index, (capability, label)) in CAPABILITIES.iter().enumerate() {
-                    let col = (cap_index % cols) as f32;
-                    let row = (cap_index / cols) as f32;
+                    if filtering && !requested.iter().any(|r| r == *capability) {
+                        continue;
+                    }
+                    let col = (disp_index % cols) as f32;
+                    let row = (disp_index / cols) as f32;
+                    disp_index += 1;
                     let x = 24.0 + col * chip_pitch;
                     let y = 424.0 + row * 34.0;
                     let on = if *capability == "headless" {
@@ -3416,6 +3601,10 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             settings_edit_shown: false,
             paste_edit_shown: true,
             startup_names,
+            show_all_caps: false,
+            scan_cache_path: PathBuf::new(),
+            scan_cache_mtime: None,
+            scan_cache_caps: Vec::new(),
         });
     });
 
