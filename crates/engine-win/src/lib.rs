@@ -954,13 +954,16 @@ mod platform {
             let Ok(lib) = LoadLibraryW(w!("user32.dll")) else {
                 return None;
             };
-            let Ok(proc) = GetProcAddress(lib, s!("SetWindowCompositionAttribute")) else {
+            let Some(p) = GetProcAddress(lib, s!("SetWindowCompositionAttribute")) else {
                 return None;
             };
-            proc.map(|p| std::mem::transmute_copy::<_, SetWindowCompositionAttributeFn>(p))
+            Some(std::mem::transmute_copy::<_, SetWindowCompositionAttributeFn>(p))
         });
         match f {
-            Some(f) => unsafe { f(hwnd, data) } != windows::Win32::Foundation::BOOL(0),
+            Some(f) => {
+                let result = unsafe { f(hwnd, data) };
+                result.0 != 0
+            }
             None => false,
         }
     }
