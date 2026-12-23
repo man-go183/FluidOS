@@ -631,7 +631,7 @@ mod platform {
     use std::collections::{HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use windows::core::{w, PCWSTR, PWSTR};
+    use windows::core::{s, w, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, POINT, RECT, WPARAM, HWND};
     use windows::Win32::Graphics::Direct2D::{
         D2D1CreateFactory, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_DRAW_TEXT_OPTIONS_NONE,
@@ -674,7 +674,7 @@ mod platform {
         WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
@@ -940,13 +940,29 @@ mod platform {
     }
 
     // Win10 acrylic: SetWindowCompositionAttribute (undocumented user32
-    // export, absent from the windows crate) with an accent policy.
-    #[link(name = "user32")]
-    extern "system" {
-        fn SetWindowCompositionAttribute(
-            hwnd: HWND,
-            data: *const WinCompAttrData,
-        ) -> windows::Win32::Foundation::BOOL;
+    // export, absent from the windows crate and from user32.lib, so it is
+    // resolved at runtime via LoadLibraryW/GetProcAddress instead of linked.
+    type SetWindowCompositionAttributeFn = unsafe extern "system" fn(
+        HWND,
+        *const WinCompAttrData,
+    ) -> windows::Win32::Foundation::BOOL;
+
+    fn set_window_composition_attribute(hwnd: HWND, data: &WinCompAttrData) -> bool {
+        static FN: std::sync::OnceLock<Option<SetWindowCompositionAttributeFn>> =
+            std::sync::OnceLock::new();
+        let f = FN.get_or_init(|| unsafe {
+            let Ok(lib) = LoadLibraryW(w!("user32.dll")) else {
+                return None;
+            };
+            let Ok(proc) = GetProcAddress(lib, s!("SetWindowCompositionAttribute")) else {
+                return None;
+            };
+            proc.map(|p| std::mem::transmute_copy::<_, SetWindowCompositionAttributeFn>(p))
+        });
+        match f {
+            Some(f) => unsafe { f(hwnd, data) } != windows::Win32::Foundation::BOOL(0),
+            None => false,
+        }
     }
 
     #[repr(C)]
@@ -1017,8 +1033,7 @@ mod platform {
             data: &accent as *const AccentPolicy as *const core::ffi::c_void,
             size_of_data: std::mem::size_of::<AccentPolicy>() as u32,
         };
-        let accent_ok = unsafe { SetWindowCompositionAttribute(hwnd, &accent_data) }
-            != windows::Win32::Foundation::BOOL(0);
+        let accent_ok = set_window_composition_attribute(hwnd, &accent_data);
         let blur_result = unsafe { DwmEnableBlurBehindWindow(hwnd, &blur) };
         tracing::info!(
             backdrop_attr_ok = attr_result.is_ok(),
