@@ -4235,7 +4235,7 @@ fn editor_apply_theme(
         use windows::Win32::Foundation::{LPARAM, WPARAM};
         use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HGDIOBJ, InvalidateRect};
         use windows::Win32::UI::WindowsAndMessaging::{GetDlgItem, SendMessageW};
-        let mk = |c: u32| CreateSolidBrush(windows::Win32::Foundation::COLORREF(c)).0 as usize;
+        let mk = |c: u32| unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(c)).0 as usize };
         let old = [state.brush_edit, state.brush_sidebar, state.brush_spinner];
         state.brush_edit = mk(if dark { 0x0029_1D1E } else { 0x00FF_FFFF });
         state.brush_sidebar = mk(if dark { 0x001B_1610 } else { 0x00F3_F3F3 });
