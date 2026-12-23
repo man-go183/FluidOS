@@ -1717,10 +1717,9 @@ fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn
         // 101 response is rejected as ERROR_WINHTTP_INVALID_SERVER_RESPONSE.
         if spec.upgrade_ws {
             if let Err(e) = WinHttpSetOption(
-                request,
+                Some(request as *const core::ffi::c_void),
                 WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
                 None,
-                0,
             ) {
                 conn.close();
                 return Err(format!("WinHttpSetOption(upgrade) failed: {e}"));
