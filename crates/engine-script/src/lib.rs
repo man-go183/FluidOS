@@ -644,6 +644,13 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     if let Some(backdrop) = get_opt::<String>(opts, "backdrop")? {
         options.backdrop = Some(backdrop_kind_from_str(&backdrop)?);
     }
+    if let Some(backend) = get_opt::<String>(opts, "backend")? {
+        options.dcomp_override = Some(match backend.to_ascii_lowercase().as_str() {
+            "dcomp" => true,
+            "hwnd" => false,
+            other => return Err(format!("unknown backend '{other}' (dcomp|hwnd)")),
+        });
+    }
     // Monitor placement: `monitor` is an index into
     // Engine.system.displays() order, or "primary". Given x/y are
     // relative to that monitor's origin; omitted axes are centered.
