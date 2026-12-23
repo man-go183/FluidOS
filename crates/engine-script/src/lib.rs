@@ -1531,6 +1531,7 @@ struct NetOpts {
     body: Vec<u8>,
     proxy_system: bool,
     timeout_ms: i32,
+    upgrade_ws: bool,
 }
 
 impl Default for NetOpts {
@@ -1541,6 +1542,7 @@ impl Default for NetOpts {
             body: Vec::new(),
             proxy_system: false,
             timeout_ms: 0,
+            upgrade_ws: false,
         }
     }
 }
@@ -1624,8 +1626,9 @@ impl HttpConn {
 fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn, u32), String> {
     use windows::Win32::Networking::WinHttp::{
         WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
-        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+        WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
     };
     use windows_core::PCWSTR;
     let (https, host, port, path) = parse_http_url(url)?;
@@ -1705,6 +1708,20 @@ fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn
             return Err("WinHttpOpenRequest failed".to_string());
         }
         conn.request = request;
+        // WebSocket upgrade: WinHttpWebSocketCompleteUpgrade docs require
+        // the request to be marked BEFORE sending, otherwise the server's
+        // 101 response is rejected as ERROR_WINHTTP_INVALID_SERVER_RESPONSE.
+        if spec.upgrade_ws {
+            if let Err(e) = WinHttpSetOption(
+                request,
+                WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET,
+                None,
+                0,
+            ) {
+                conn.close();
+                return Err(format!("WinHttpSetOption(upgrade) failed: {e}"));
+            }
+        }
         let headers_arg: Option<&[u16]> = if header_text.is_empty() {
             None
         } else {
@@ -4247,6 +4264,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                 let spec = NetOpts {
                     method: "GET".to_string(),
                     timeout_ms,
+                    upgrade_ws: true,
                     ..NetOpts::default()
                 };
                 // http_open only speaks http/https; a websocket URL is
@@ -4342,13 +4360,15 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
                                 .unwrap_or(1000)
                                 .clamp(0, 600_000);
                             let entry = sockets_poll.lock().unwrap().get(&id).copied();
-                            let Some((_session, _connect, raw)) = entry else {
+                            let Some((session, _connect, raw)) = entry else {
                                 return Err(js_err(&ctx, "websocket is closed"));
                             };
                             let limits = effective_net_limits(&poll_state);
                             unsafe {
+                                // WinHttpSetTimeouts takes the SESSION handle
+                                // (passing the socket handle fails silently).
                                 let _ = windows::Win32::Networking::WinHttp::WinHttpSetTimeouts(
-                                    raw as *mut core::ffi::c_void,
+                                    session as *mut core::ffi::c_void,
                                     0,
                                     0,
                                     0,
