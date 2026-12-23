@@ -217,10 +217,12 @@
   }
   var themeMode = 'system';
   var effectiveTheme = 'dark';
+  var lastSystemEffective = 'dark';
   function applyTheme(m) {
     if (!m) return;
     themeMode = m.mode || 'system';
     effectiveTheme = m.effective || 'dark';
+    if (themeMode === 'system') lastSystemEffective = effectiveTheme;
     document.documentElement.dataset.theme = effectiveTheme === 'light' ? 'light' : 'dark';
     try { monaco.editor.setTheme(effectiveTheme === 'light' ? 'vs' : 'vs-dark'); } catch (e) {}
     var b = document.getElementById('themeBtn');
@@ -280,6 +282,12 @@
   window.__fluidosRequestClose = requestClose;
   document.getElementById('cancelBtn').addEventListener('click', requestClose);
   document.getElementById('themeBtn').addEventListener('click', function () {
+    // Apply optimistically in this same frame (host's authoritative
+    // theme message follows immediately after and re-applies the same
+    // state), then let the host cycle/persist. Without this the page
+    // visibly lagged the native titlebar by a message round-trip.
+    var next = themeMode === 'system' ? 'dark' : themeMode === 'dark' ? 'light' : 'system';
+    applyTheme({ mode: next, effective: next === 'system' ? lastSystemEffective : next });
     post({ type: 'themeCycle' });
   });
 
