@@ -2725,7 +2725,7 @@ impl Supervisor {
                     let row = (cap_index / cols) as f32;
                     let x = 24.0 + col * chip_pitch;
                     let y = 424.0 + row * 34.0;
-                    let on = if capability == "headless" {
+                    let on = if *capability == "headless" {
                         self.headless_effective_host(&entry)
                     } else {
                         toggles.iter().any(|g| g == capability)
