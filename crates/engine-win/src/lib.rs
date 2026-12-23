@@ -81,6 +81,9 @@ pub struct WindowOptions {
     pub visible: bool,
     /// Optional DWM system backdrop material, applied at creation.
     pub backdrop: Option<BackdropKind>,
+    /// Per-window render backend override: Some(true) = DComp,
+    /// Some(false) = HWND fallback, None = process env default.
+    pub dcomp_override: Option<bool>,
 }
 
 impl Default for WindowOptions {
@@ -98,6 +101,7 @@ impl Default for WindowOptions {
             click_through: false,
             visible: true,
             backdrop: None,
+            dcomp_override: None,
         }
     }
 }
@@ -1771,7 +1775,8 @@ mod platform {
         // DirectComposition backend when selected (env set by the host
         // from Settings for runtime children). Any failure falls back
         // to the proven HWND target permanently for this window.
-        if dcomp_wanted() && !state.dcomp_failed {
+        // Per-window backend override wins over the env default.
+        if state.options.dcomp_override.unwrap_or_else(dcomp_wanted) && !state.dcomp_failed {
             match try_create_dcomp(state) {
                 Ok(target) => {
                     state.target = Some(target.clone());
@@ -1809,7 +1814,7 @@ mod platform {
                 .map_err(|e| err(format!("CreateHwndRenderTarget failed: {e}")))?;
             let _ = target.Resize(&D2D_SIZE_U { width: state.width, height: state.height });
             let size = target.GetSize();
-            tracing::debug!(hwnd = state.hwnd.0 as isize, width = size.width, height = size.height, "render target created");
+            tracing::info!(hwnd = state.hwnd.0 as isize, backend = "hwnd", width = size.width, height = size.height, "render target created");
             let render_target: ID2D1RenderTarget = target
                 .cast()
                 .map_err(|e| err(format!("ID2D1HwndRenderTarget cast failed: {e}")))?;
