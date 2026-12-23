@@ -53,6 +53,10 @@ struct ScriptState {
     watch_handles: Arc<std::sync::Mutex<Vec<usize>>>,
     /// Sequential hotkey id source for registerHotKey.
     hotkey_seq: std::sync::Mutex<i32>,
+    /// Open WebSocket handles by id: (session, connect, socket) as
+    /// raw WinHTTP handles (usize), closed on close()/replacement.
+    sockets: Arc<std::sync::Mutex<HashMap<u64, (usize, usize, usize)>>>,
+    socket_seq: std::sync::Mutex<u64>,
 }
 
 /// The live JS runtime. Replaced wholesale on every new drop/run: the old
@@ -818,10 +822,25 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn load_grants(path: &Path) -> Vec<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+    // permissions.json formats: legacy array ["network", ...] or
+    // object {"grants": [...], "limits": {"fetch_mb": N, ...}}.
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(_) => return Vec::new(),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let arr = match &v {
+        serde_json::Value::Array(a) => Some(a.clone()),
+        serde_json::Value::Object(_) => v.get("grants").and_then(|g| g.as_array().cloned()),
+        _ => None,
+    };
+    arr.unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+        .collect()
 }
 
 /// Gate a system capability. The per-experience permission toggles
@@ -1503,13 +1522,60 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// Blocking HTTP/HTTPS GET via WinHTTP. Returns (status code, body text).
-fn http_fetch(url: &str) -> Result<(u32, String), String> {
-    use windows::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_NO_PROXY,
-        WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+// --- Network core: buffered fetch / stream-to-disk / chunked stream ---
+
+#[derive(Debug, Clone)]
+struct NetOpts {
+    method: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    proxy_system: bool,
+    timeout_ms: i32,
+}
+
+impl Default for NetOpts {
+    fn default() -> Self {
+        Self {
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: Vec::new(),
+            proxy_system: false,
+            timeout_ms: 0,
+        }
+    }
+}
+
+/// Effective byte caps: per-experience limits (permissions.json)
+/// clamped by the global settings ceilings (settings.json).
+struct NetLimits {
+    buffer: u64,
+    disk: u64,
+    stream: u64,
+}
+
+fn parse_limits_value(v: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let get = |k: &str| v.get("limits").and_then(|l| l.get(k)).and_then(|n| n.as_u64());
+    (get("fetch_mb"), get("download_mb"), get("stream_mb"))
+}
+
+fn effective_net_limits(state: &ScriptState) -> NetLimits {
+    let text = std::fs::read_to_string(&state.grants_path).unwrap_or_default();
+    let per: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let (pf, pd, ps) = parse_limits_value(&per);
+    let global = engine_core::settings::AppSettings::load_or_default(
+        &engine_core::settings::AppSettings::path_next_to_exe(),
+    );
+    let pick = |per: Option<u64>, def: u64, ceiling: u64| -> u64 {
+        per.unwrap_or(def).min(ceiling.max(1)).max(1) * 1024 * 1024
     };
-    use windows_core::PCWSTR;
+    NetLimits {
+        buffer: pick(pf, 10, global.fetch_mb),
+        disk: pick(pd, 1024, global.download_mb),
+        stream: pick(ps, 1024, global.stream_mb),
+    }
+}
+
+fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
     let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -1522,21 +1588,67 @@ fn http_fetch(url: &str) -> Result<(u32, String), String> {
         None => (rest, "/"),
     };
     let (host, port) = match hostport.rsplit_once(':') {
-        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
-            (h, p.parse::<u16>().unwrap_or(if https { 443 } else { 80 }))
-        }
-        _ => (hostport, if https { 443 } else { 80 }),
+        Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => (
+            h.to_string(),
+            p.parse::<u16>().unwrap_or(if https { 443 } else { 80 }),
+        ),
+        _ => (hostport.to_string(), if https { 443 } else { 80 }),
     };
     if host.is_empty() {
         return Err(format!("missing host in '{url}'"));
     }
+    Ok((https, host, port, path.to_string()))
+}
+
+struct HttpConn {
+    session: *mut core::ffi::c_void,
+    connect: *mut core::ffi::c_void,
+    request: *mut core::ffi::c_void,
+}
+
+impl HttpConn {
+    fn close(&self) {
+        use windows::Win32::Networking::WinHttp::WinHttpCloseHandle;
+        unsafe {
+            for h in [self.request, self.connect, self.session] {
+                if !h.is_null() {
+                    let _ = WinHttpCloseHandle(h);
+                }
+            }
+        }
+    }
+}
+
+/// Open a WinHTTP request and receive response headers. Returns the
+/// live connection (caller closes) plus the HTTP status code.
+fn http_open(spec: &NetOpts, url: &str, extra_headers: &str) -> Result<(HttpConn, u32), String> {
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+    };
+    use windows_core::PCWSTR;
+    let (https, host, port, path) = parse_http_url(url)?;
     let agent = wide("FluidOS/1.0");
-    let host_wide = wide(host);
-    let path_wide = wide(path);
+    let host_wide = wide(&host);
+    let path_wide = wide(&path);
+    let method_wide = wide(&spec.method);
+    let mut header_text = String::new();
+    for (k, v) in &spec.headers {
+        header_text.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if !extra_headers.is_empty() {
+        header_text.push_str(extra_headers);
+    }
+    let headers_wide = wide(&header_text);
     unsafe {
         let session = WinHttpOpen(
             PCWSTR(agent.as_ptr()),
-            WINHTTP_ACCESS_TYPE_NO_PROXY,
+            if spec.proxy_system {
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+            } else {
+                WINHTTP_ACCESS_TYPE_NO_PROXY
+            },
             PCWSTR::null(),
             PCWSTR::null(),
             0,
@@ -1544,22 +1656,34 @@ fn http_fetch(url: &str) -> Result<(u32, String), String> {
         if session.is_null() {
             return Err("WinHttpOpen failed".to_string());
         }
-        let close_all = |a: *mut core::ffi::c_void, b: *mut core::ffi::c_void, c: *mut core::ffi::c_void| {
-            for h in [a, b, c] {
-                if !h.is_null() {
-                    let _ = WinHttpCloseHandle(h);
-                }
-            }
+        let mut conn = HttpConn {
+            session,
+            connect: std::ptr::null_mut(),
+            request: std::ptr::null_mut(),
         };
+        if spec.timeout_ms > 0 {
+            let _ = WinHttpSetTimeouts(
+                session,
+                spec.timeout_ms,
+                spec.timeout_ms,
+                spec.timeout_ms,
+                spec.timeout_ms,
+            );
+        }
         let connect = WinHttpConnect(session, PCWSTR(host_wide.as_ptr()), port, 0);
         if connect.is_null() {
-            close_all(session, std::ptr::null_mut(), std::ptr::null_mut());
+            conn.close();
             return Err("WinHttpConnect failed".to_string());
         }
-        let flags = if https { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) };
+        conn.connect = connect;
+        let flags = if https {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
         let request = WinHttpOpenRequest(
             connect,
-            windows_core::w!("GET"),
+            PCWSTR(method_wide.as_ptr()),
             PCWSTR(path_wide.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -1567,56 +1691,255 @@ fn http_fetch(url: &str) -> Result<(u32, String), String> {
             flags,
         );
         if request.is_null() {
-            close_all(session, connect, std::ptr::null_mut());
+            conn.close();
             return Err("WinHttpOpenRequest failed".to_string());
         }
-        let outcome: Result<(u32, String), String> = (|| {
-            WinHttpSendRequest(request, None, None, 0, 0, 0).map_err(|e| e.to_string())?;
-            WinHttpReceiveResponse(request, std::ptr::null_mut()).map_err(|e| e.to_string())?;
-            // Status code (WINHTTP_QUERY_STATUS_CODE = 19).
-            let mut status_buf = vec![0u16; 32];
-            let mut status_len = (status_buf.len() * 2) as u32;
-            let mut status_index = 0u32;
-            let status = match WinHttpQueryHeaders(
+        conn.request = request;
+        let headers_arg: Option<&[u16]> = if header_text.is_empty() {
+            None
+        } else {
+            Some(&headers_wide[..])
+        };
+        let body_ptr: Option<*const core::ffi::c_void> = if spec.body.is_empty() {
+            None
+        } else {
+            Some(spec.body.as_ptr() as *const core::ffi::c_void)
+        };
+        let sent = (|| -> Result<(), String> {
+            WinHttpSendRequest(
                 request,
-                19,
-                PCWSTR::null(),
-                Some(status_buf.as_mut_ptr() as *mut core::ffi::c_void),
-                &mut status_len,
-                &mut status_index,
-            ) {
-                Ok(()) => {
-                    let chars = (status_len as usize / 2).min(status_buf.len());
-                    String::from_utf16_lossy(&status_buf[..chars]).trim().parse::<u32>().unwrap_or(0)
-                }
-                Err(_) => 0,
-            };
-            let mut body: Vec<u8> = Vec::new();
-            let mut chunk = vec![0u8; 8192];
-            loop {
-                let mut read: u32 = 0;
-                WinHttpReadData(
-                    request,
-                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
-                    chunk.len() as u32,
-                    &mut read,
-                )
-                .map_err(|e| e.to_string())?;
-                if read == 0 {
-                    break;
-                }
-                body.extend_from_slice(&chunk[..read as usize]);
-                if body.len() >= 10 * 1024 * 1024 {
-                    break;
-                }
-            }
-            Ok((status, String::from_utf8_lossy(&body).into_owned()))
+                headers_arg,
+                body_ptr,
+                spec.body.len() as u32,
+                spec.body.len() as u32,
+                0,
+            )
+            .map_err(|e| e.to_string())?;
+            WinHttpReceiveResponse(request, std::ptr::null_mut()).map_err(|e| e.to_string())?;
+            Ok(())
         })();
-        close_all(session, connect, request);
-        outcome
+        if let Err(e) = sent {
+            conn.close();
+            return Err(e);
+        }
+        // Status code (WINHTTP_QUERY_STATUS_CODE = 19).
+        let mut status_buf = vec![0u16; 32];
+        let mut status_len = (status_buf.len() * 2) as u32;
+        let mut status_index = 0u32;
+        let status = match WinHttpQueryHeaders(
+            request,
+            19,
+            PCWSTR::null(),
+            Some(status_buf.as_mut_ptr() as *mut core::ffi::c_void),
+            &mut status_len,
+            &mut status_index,
+        ) {
+            Ok(()) => {
+                let chars = (status_len as usize / 2).min(status_buf.len());
+                String::from_utf16_lossy(&status_buf[..chars]).trim().parse::<u32>().unwrap_or(0)
+            }
+            Err(_) => 0,
+        };
+        Ok((conn, status))
     }
 }
 
+/// Read the response body in 64 KiB chunks, handing each chunk to
+/// `sink`. Fails when the running total would exceed `cap` bytes
+/// (the offending chunk is not delivered).
+fn http_read_chunks<F>(request: *mut core::ffi::c_void, cap: u64, sink: &mut F) -> Result<u64, String>
+where
+    F: FnMut(&[u8]) -> Result<(), String>,
+{
+    use windows::Win32::Networking::WinHttp::WinHttpReadData;
+    let mut total: u64 = 0;
+    let mut chunk = vec![0u8; 65536];
+    unsafe {
+        loop {
+            let mut read: u32 = 0;
+            WinHttpReadData(
+                request,
+                chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                chunk.len() as u32,
+                &mut read,
+            )
+            .map_err(|e| e.to_string())?;
+            if read == 0 {
+                break;
+            }
+            total += read as u64;
+            if total > cap {
+                return Err(format!(
+                    "response exceeds the size limit for this experience ({} bytes read so far, limit {cap} bytes)",
+                    total - read as u64
+                ));
+            }
+            sink(&chunk[..read as usize])?;
+        }
+    }
+    Ok(total)
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for triple in data.chunks(3) {
+        let b0 = triple[0] as u32;
+        let b1 = *triple.get(1).unwrap_or(&0) as u32;
+        let b2 = *triple.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if triple.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if triple.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn websocket_key() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEED: AtomicU64 = AtomicU64::new(0);
+    let counter = SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ counter ^ ((std::process::id() as u64) << 32) ^ 0x2545_F491_4F6C_DD1D;
+    let mut bytes = [0u8; 16];
+    for b in bytes.iter_mut() {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *b = (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8;
+    }
+    base64_encode(&bytes)
+}
+
+/// Close and forget one registered WebSocket. Returns true if it existed.
+fn close_websocket_entry(
+    sockets: &Arc<std::sync::Mutex<HashMap<u64, (usize, usize, usize)>>>,
+    id: u64,
+) -> bool {
+    use windows::Win32::Networking::WinHttp::{WinHttpCloseHandle, WinHttpWebSocketClose};
+    let entry = sockets.lock().map(|mut m| m.remove(&id)).unwrap_or(None);
+    match entry {
+        Some((session, connect, socket)) => {
+            unsafe {
+                let _ = WinHttpWebSocketClose(socket as *const core::ffi::c_void, 1000, None, 0);
+                for h in [socket, connect, session] {
+                    if h != 0 {
+                        let _ = WinHttpCloseHandle(h as *mut core::ffi::c_void);
+                    }
+                }
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+fn value_bytes(ctx: &Ctx, value: &Value) -> Result<Vec<u8>, String> {
+    if let Some(s) = value.as_string() {
+        return s
+            .to_string_lossy()
+            .map(|t| t.into_bytes())
+            .map_err(|e| e.to_string());
+    }
+    if let Ok(ta) = rquickjs::TypedArray::<u8>::from_value(value.clone()) {
+        return Ok(unsafe { ta.as_slice() }.to_vec());
+    }
+    if let Some(ab) = value.as_array_buffer() {
+        if let Some(raw) = ab.as_raw() {
+            return Ok(unsafe { raw.as_ref() }.to_vec());
+        }
+    }
+    if let Ok(arr) = rquickjs::Array::from_value(value.clone()) {
+        let mut out = Vec::new();
+        for i in 0..arr.len() {
+            let n: i64 = arr.get(i).map_err(|e| e.to_string())?;
+            out.push(n.clamp(0, 255) as u8);
+        }
+        return Ok(out);
+    }
+    let _ = ctx;
+    Err("body must be a string, Uint8Array, ArrayBuffer, or array of bytes".to_string())
+}
+
+fn parse_net_opts<'js>(ctx: &Ctx<'js>, raw: Option<&Value<'js>>) -> Result<NetOpts, String> {
+    let mut opts = NetOpts::default();
+    let Some(v) = raw else {
+        return Ok(opts);
+    };
+    if v.is_undefined() || v.is_null() {
+        return Ok(opts);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| "fetch options must be an object".to_string())?;
+    if let Some(m) = get_opt::<String>(obj, "method")? {
+        let upper = m.to_ascii_uppercase();
+        match upper.as_str() {
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" => opts.method = upper,
+            _ => return Err(format!("unsupported fetch method '{m}'")),
+        }
+    }
+    if let Some(hobj) = get_opt::<Object>(obj, "headers")? {
+        for key in hobj.keys::<String>() {
+            if let Ok(k) = key {
+                let val: String = hobj.get(k.clone()).map_err(|e| e.to_string())?;
+                opts.headers.push((k, val));
+            }
+        }
+    }
+    if let Some(b) = get_opt::<Value>(obj, "body")? {
+        if !b.is_undefined() && !b.is_null() {
+            opts.body = value_bytes(ctx, &b)?;
+        }
+    }
+    if let Some(p) = get_opt::<bool>(obj, "proxy")? {
+        opts.proxy_system = p;
+    }
+    if let Some(t) = get_opt::<i64>(obj, "timeoutMs")? {
+        opts.timeout_ms = t.clamp(0, 600_000) as i32;
+    }
+    Ok(opts)
+}
+
+/// Resolve a download destination inside data/<experience>/.
+/// Relative paths only; escapes are rejected.
+fn download_path(state: &ScriptState, rel: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let candidate = Path::new(rel);
+    let mut clean = PathBuf::new();
+    for comp in candidate.components() {
+        match comp {
+            Component::Normal(part) => clean.push(part),
+            Component::CurDir => {}
+            _ => {
+                return Err(format!(
+                    "download destination '{rel}' must be a relative path inside the experience data folder"
+                ))
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("download destination must name a file".to_string());
+    }
+    let root = state
+        .grants_path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(root.join(clean))
+}
 fn mci_command(command: &str) -> u32 {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Media::Multimedia::mciSendStringW;
@@ -3752,15 +4075,338 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
         "fetch",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, url: String| -> Result<Value<'js>, Error> {
+            move |ctx: Ctx<'js>, url: String, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
                 require_permission(&ctx, &fetch_state, "network")?;
-                let (status, text) = http_fetch(&url)
+                let opts = parse_net_opts(&ctx, rest.first()).map_err(|m| js_err(&ctx, &m))?;
+                let limits = effective_net_limits(&fetch_state);
+                let (conn, status) = http_open(&opts, &url, "")
                     .map_err(|m| js_err(&ctx, &format!("fetch failed: {m}")))?;
+                let mut body: Vec<u8> = Vec::new();
+                let read = {
+                    let mut sink = |chunk: &[u8]| -> Result<(), String> {
+                        body.extend_from_slice(chunk);
+                        Ok(())
+                    };
+                    http_read_chunks(conn.request, limits.buffer, &mut sink)
+                };
+                conn.close();
+                read.map_err(|m| js_err(&ctx, &format!("fetch failed: {m}")))?;
                 let info = Object::new(ctx.clone())?;
                 info.set("status", status)?;
                 info.set("ok", (200..400).contains(&status))?;
-                info.set("text", text)?;
+                info.set("text", String::from_utf8_lossy(&body).into_owned())?;
+                let bytes = rquickjs::TypedArray::<u8>::new(ctx.clone(), body)?;
+                info.set("bytes", bytes)?;
                 info.into_js(&ctx)
+            },
+        )?,
+    )?;
+    let download_state = state.clone();
+    engine.set(
+        "download",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  url: String,
+                  dest: String,
+                  rest: Rest<Value<'js>>|
+             -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &download_state, "network")?;
+                require_write_allowed(&ctx, &download_state)?;
+                let opts = parse_net_opts(&ctx, rest.first()).map_err(|m| js_err(&ctx, &m))?;
+                let limits = effective_net_limits(&download_state);
+                let path = download_path(&download_state, &dest.clone())
+                    .map_err(|m| js_err(&ctx, &m))?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| js_err(&ctx, &format!("download failed: {e}")))?;
+                }
+                let mut file = std::fs::File::create(&path)
+                    .map_err(|e| js_err(&ctx, &format!("download failed: {e}")))?;
+                let (conn, status) = http_open(&opts, &url, "")
+                    .map_err(|m| js_err(&ctx, &format!("download failed: {m}")))?;
+                let result = {
+                    use std::io::Write;
+                    let mut sink = |chunk: &[u8]| -> Result<(), String> {
+                        file.write_all(chunk).map_err(|e| e.to_string())
+                    };
+                    http_read_chunks(conn.request, limits.disk, &mut sink)
+                };
+                conn.close();
+                match result {
+                    Ok(written) => {
+                        let info = Object::new(ctx.clone())?;
+                        info.set("status", status)?;
+                        info.set("ok", (200..400).contains(&status))?;
+                        info.set("path", dest.clone())?;
+                        info.set("bytesWritten", written)?;
+                        info.into_js(&ctx)
+                    }
+                    Err(m) => {
+                        drop(file);
+                        let _ = std::fs::remove_file(&path);
+                        Err(js_err(&ctx, &format!("download failed: {m}")))
+                    }
+                }
+            },
+        )?,
+    )?;
+    let stream_state = state.clone();
+    engine.set(
+        "fetchStream",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, url: String, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &stream_state, "network")?;
+                let opts_value = rest.first().cloned();
+                let opts = parse_net_opts(&ctx, opts_value.as_ref()).map_err(|m| js_err(&ctx, &m))?;
+                let on_chunk: Function<'js> = {
+                    let obj = opts_value
+                        .as_ref()
+                        .and_then(|v| v.as_object())
+                        .ok_or_else(|| js_err(&ctx, "fetchStream requires an options object with onChunk"))?;
+                    get_opt::<Function<'js>>(obj, "onChunk")
+                        .map_err(|m| js_err(&ctx, &m))?
+                        .ok_or_else(|| js_err(&ctx, "fetchStream requires an onChunk callback"))?
+                };
+                let limits = effective_net_limits(&stream_state);
+                let (conn, status) = http_open(&opts, &url, "")
+                    .map_err(|m| js_err(&ctx, &format!("fetchStream failed: {m}")))?;
+                let mut seen: u64 = 0;
+                let result = {
+                    let mut sink = |chunk: &[u8]| -> Result<(), String> {
+                        seen += chunk.len() as u64;
+                        let ta = rquickjs::TypedArray::<u8>::new_copy(ctx.clone(), chunk.to_vec())
+                            .map_err(|e| e.to_string())?;
+                        on_chunk
+                            .call::<_, Value>((ta, seen))
+                            .map_err(|e| e.to_string())?;
+                        Ok(())
+                    };
+                    http_read_chunks(conn.request, limits.stream, &mut sink)
+                };
+                conn.close();
+                match result {
+                    Ok(total) => {
+                        let info = Object::new(ctx.clone())?;
+                        info.set("status", status)?;
+                        info.set("ok", (200..400).contains(&status))?;
+                        info.set("total", total)?;
+                        info.into_js(&ctx)
+                    }
+                    Err(m) => Err(js_err(&ctx, &format!("fetchStream failed: {m}"))),
+                }
+            },
+        )?,
+    )?;
+    let ws_state = state.clone();
+    engine.set(
+        "webSocket",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, url: String, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &ws_state, "network")?;
+                let mut extra = format!(
+                    "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n",
+                    websocket_key()
+                );
+                if let Some(v) = rest.first() {
+                    if let Some(o) = v.as_object() {
+                        if let Ok(Some(protos)) = get_opt::<rquickjs::Array>(o, "protocols") {
+                            let names: Vec<String> = (0..protos.len())
+                                .filter_map(|i| protos.get::<_, String>(i).ok())
+                                .collect();
+                            if !names.is_empty() {
+                                extra.push_str(&format!(
+                                    "Sec-WebSocket-Protocol: {}\r\n",
+                                    names.join(", ")
+                                ));
+                            }
+                        }
+                    }
+                }
+                let spec = NetOpts {
+                    method: "GET".to_string(),
+                    ..NetOpts::default()
+                };
+                let (conn, status) = http_open(&spec, &url, &extra)
+                    .map_err(|m| js_err(&ctx, &format!("websocket failed: {m}")))?;
+                if status != 101 {
+                    conn.close();
+                    return Err(js_err(
+                        &ctx,
+                        &format!("websocket upgrade refused (status {status})"),
+                    ));
+                }
+                let socket = unsafe {
+                    windows::Win32::Networking::WinHttp::WinHttpWebSocketCompleteUpgrade(
+                        conn.request as *const core::ffi::c_void,
+                        0,
+                    )
+                };
+                if socket.is_null() {
+                    conn.close();
+                    return Err(js_err(&ctx, "websocket upgrade failed"));
+                }
+                let id = {
+                    let mut seq = ws_state.socket_seq.lock().unwrap();
+                    *seq += 1;
+                    *seq
+                };
+                ws_state
+                    .sockets
+                    .lock()
+                    .unwrap()
+                    .insert(id, (conn.session as usize, conn.connect as usize, socket as usize));
+                let handle = Object::new(ctx.clone())?;
+                let sockets_send = ws_state.sockets.clone();
+                handle.set(
+                    "send",
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>, data: Value<'js>| -> Result<bool, Error> {
+                            let (bytes, is_text) = if let Some(s) = data.as_string() {
+                                (
+                                    s.to_string_lossy()
+                                        .map(|t| t.into_bytes())
+                                        .map_err(|e| js_err(&ctx, &e.to_string()))?,
+                                    true,
+                                )
+                            } else {
+                                (
+                                    value_bytes(&ctx, &data).map_err(|m| js_err(&ctx, &m))?,
+                                    false,
+                                )
+                            };
+                            let raw = sockets_send.lock().unwrap().get(&id).map(|t| t.2);
+                            let Some(raw) = raw else {
+                                return Err(js_err(&ctx, "websocket is closed"));
+                            };
+                            let rc = unsafe {
+                                windows::Win32::Networking::WinHttp::WinHttpWebSocketSend(
+                                    raw as *const core::ffi::c_void,
+                                    if is_text {
+                                        windows::Win32::Networking::WinHttp::WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE
+                                    } else {
+                                        windows::Win32::Networking::WinHttp::WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
+                                    },
+                                    Some(&bytes[..]),
+                                )
+                            };
+                            if rc != 0 {
+                                return Err(js_err(&ctx, &format!("websocket send failed ({rc})")));
+                            }
+                            Ok(true)
+                        },
+                    )?,
+                )?;
+                let sockets_poll = ws_state.sockets.clone();
+                let poll_state = ws_state.clone();
+                handle.set(
+                    "poll",
+                    Function::new(
+                        ctx.clone(),
+                        move |ctx: Ctx<'js>, rest: Rest<Value<'js>>| -> Result<Value<'js>, Error> {
+                            let timeout_ms: i64 = rest
+                                .first()
+                                .and_then(|v| v.as_int())
+                                .unwrap_or(1000)
+                                .clamp(0, 600_000);
+                            let entry = sockets_poll.lock().unwrap().get(&id).copied();
+                            let Some((_session, _connect, raw)) = entry else {
+                                return Err(js_err(&ctx, "websocket is closed"));
+                            };
+                            let limits = effective_net_limits(&poll_state);
+                            unsafe {
+                                let _ = windows::Win32::Networking::WinHttp::WinHttpSetTimeouts(
+                                    raw as *mut core::ffi::c_void,
+                                    0,
+                                    0,
+                                    0,
+                                    timeout_ms.max(1) as i32,
+                                );
+                            }
+                            let mut acc: Vec<u8> = Vec::new();
+                            let mut is_text = true;
+                            loop {
+                                let mut buf = vec![0u8; 65536];
+                                let mut read: u32 = 0;
+                                let mut btype =
+                                    windows::Win32::Networking::WinHttp::WINHTTP_WEB_SOCKET_BUFFER_TYPE(0);
+                                let rc = unsafe {
+                                    windows::Win32::Networking::WinHttp::WinHttpWebSocketReceive(
+                                        raw as *const core::ffi::c_void,
+                                        buf.as_mut_ptr() as *mut core::ffi::c_void,
+                                        buf.len() as u32,
+                                        &mut read,
+                                        &mut btype,
+                                    )
+                                };
+                                if rc == 12002 {
+                                    // ERROR_WINHTTP_TIMEOUT: no message yet.
+                                    return Ok(Value::new_null(ctx));
+                                }
+                                if rc != 0 || btype.0 == 4 {
+                                    close_websocket_entry(&sockets_poll, id);
+                                    let info = Object::new(ctx.clone())?;
+                                    info.set("type", "close")?;
+                                    return info.into_js(&ctx);
+                                }
+                                let complete = match btype.0 {
+                                    2 => {
+                                        is_text = true;
+                                        true
+                                    }
+                                    3 => {
+                                        is_text = true;
+                                        false
+                                    }
+                                    0 => {
+                                        is_text = false;
+                                        true
+                                    }
+                                    1 => {
+                                        is_text = false;
+                                        false
+                                    }
+                                    _ => false,
+                                };
+                                acc.extend_from_slice(&buf[..read as usize]);
+                                if acc.len() as u64 > limits.buffer {
+                                    close_websocket_entry(&sockets_poll, id);
+                                    return Err(js_err(
+                                        &ctx,
+                                        "websocket message exceeds the fetch memory limit for this experience",
+                                    ));
+                                }
+                                if complete {
+                                    break;
+                                }
+                            }
+                            let info = Object::new(ctx.clone())?;
+                            if is_text {
+                                info.set("type", "text")?;
+                                info.set("text", String::from_utf8_lossy(&acc).into_owned())?;
+                            } else {
+                                info.set("type", "binary")?;
+                                let bytes = rquickjs::TypedArray::<u8>::new(ctx.clone(), acc)?;
+                                info.set("bytes", bytes)?;
+                            }
+                            info.into_js(&ctx)
+                        },
+                    )?,
+                )?;
+                let sockets_close = ws_state.sockets.clone();
+                handle.set(
+                    "close",
+                    Function::new(
+                        ctx.clone(),
+                        move |_ctx: Ctx<'js>| -> Result<bool, Error> {
+                            Ok(close_websocket_entry(&sockets_close, id))
+                        },
+                    )?,
+                )?;
+                handle.into_js(&ctx)
             },
         )?,
     )?;
@@ -4039,6 +4685,8 @@ pub fn run_dropped(path: &Path) -> CoreResult<()> {
         file_events: Arc::new(std::sync::Mutex::new(Vec::new())),
         watch_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         hotkey_seq: std::sync::Mutex::new(0),
+        sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        socket_seq: std::sync::Mutex::new(0),
     });
 
     // Close watcher handles owned by the previous script (if any) before
@@ -4200,6 +4848,8 @@ mod tests {
             file_events: Arc::new(std::sync::Mutex::new(Vec::new())),
             watch_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
             hotkey_seq: std::sync::Mutex::new(0),
+        sockets: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        socket_seq: std::sync::Mutex::new(0),
         };
         assert!(scoped_path(&state, "sub/file.txt").is_ok());
         assert!(scoped_path(&state, "file.txt").is_ok());
