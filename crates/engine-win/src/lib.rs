@@ -664,7 +664,8 @@ mod platform {
         InvalidateRect, PAINTSTRUCT, SetWindowRgn, UpdateWindow, WINDING,
     };
     use windows::Win32::Graphics::Dwm::{
-        DwmEnableBlurBehindWindow, DwmSetWindowAttribute, DWMSBT_AUTO, DWMSBT_MAINWINDOW,
+        DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
+        DWMSBT_AUTO, DWMSBT_MAINWINDOW,
         DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
         DWM_BB_ENABLE, DWM_BLURBEHIND, DWM_SYSTEMBACKDROP_TYPE,
     };
@@ -677,6 +678,7 @@ mod platform {
     use windows::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
+    use windows::Win32::UI::Controls::MARGINS;
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
@@ -953,6 +955,20 @@ mod platform {
                 std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
             )
         };
+        // Win10 path: blur-behind only applies inside the glass frame, and
+        // borderless windows have none until it is extended into the client
+        // area (-1 on all sides = whole client). Kind::None retracts it.
+        let margins: MARGINS = if backdrop == BackdropKind::None {
+            MARGINS::default()
+        } else {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        };
+        let glass_result = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
         // Legacy blur-behind alongside: the system-backdrop attribute is
         // Win11-only and ignored elsewhere; blur-behind (whole window,
         // hRgnBlur = null) is the pre-Win11 mechanism. Kind::None disables.
@@ -966,6 +982,8 @@ mod platform {
         tracing::info!(
             backdrop_attr_ok = attr_result.is_ok(),
             backdrop_attr_err = ?attr_result.as_ref().err().map(|e| e.to_string()),
+            glass_frame_ok = glass_result.is_ok(),
+            glass_frame_err = ?glass_result.as_ref().err().map(|e| e.to_string()),
             blur_behind_ok = blur_result.is_ok(),
             "backdrop applied"
         );
