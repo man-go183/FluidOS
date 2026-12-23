@@ -656,7 +656,6 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
             } else if let Some(s) = monitor_value
                 .as_string()
                 .and_then(|s| s.to_string_lossy().ok())
-                .map(|c| c.into_owned())
             {
                 if s.eq_ignore_ascii_case("primary") {
                     list.iter()
