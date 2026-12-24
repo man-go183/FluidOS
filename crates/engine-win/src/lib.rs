@@ -1547,6 +1547,13 @@ mod platform {
                 }
                 Err(e) => {
                     tracing::warn!(window_id = state.id.0, error = %e, "shaped acrylic unavailable; keeping DWM backdrop");
+                    // Deterministic DWM fallback: the engine Drop reset
+                    // the accent policy, so re-apply the backdrop kind.
+                    if let Some(kind) = state.options.backdrop {
+                        if let Err(be) = apply_backdrop(state.hwnd, kind) {
+                            tracing::warn!(window_id = state.id.0, error = %be, "DWM backdrop re-apply after failed acrylic attach failed");
+                        }
+                    }
                 }
             }
         } else if want_spec.is_none() && detached {
