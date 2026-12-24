@@ -81,9 +81,11 @@ pub struct WindowOptions {
     pub visible: bool,
     /// Optional DWM system backdrop material, applied at creation.
     pub backdrop: Option<BackdropKind>,
-    /// DirectComposition Gaussian blur stddev applied to this window's
-    /// content (0 = sharp). DComp backend only; ignored on HWND fallback.
-    pub blur: f32,
+    /// DirectComposition visual transform (translation + uniform scale
+    /// about the window origin). DComp backend only; ignored otherwise.
+    pub transform_x: f32,
+    pub transform_y: f32,
+    pub transform_scale: f32,
 }
 
 impl Default for WindowOptions {
@@ -101,7 +103,9 @@ impl Default for WindowOptions {
             click_through: false,
             visible: true,
             backdrop: None,
-            blur: 0.0,
+            transform_x: 0.0,
+            transform_y: 0.0,
+            transform_scale: 1.0,
         }
     }
 }
@@ -239,15 +243,16 @@ pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
     }
 }
 
-/// Set a DComp window's Gaussian blur stddev (0 = sharp). DComp only.
-pub fn set_window_blur(id: WindowId, stddev: f32) -> CoreResult<()> {
+/// Set a DComp window's visual transform (translation + uniform scale).
+/// DComp only; HWND-backend windows have no visual tree to transform.
+pub fn set_window_transform(id: WindowId, x: f32, y: f32, scale: f32) -> CoreResult<()> {
     #[cfg(windows)]
     {
-        platform::set_window_blur(id, stddev)
+        platform::set_window_transform(id, x, y, scale)
     }
     #[cfg(not(windows))]
     {
-        let _ = (id, stddev);
+        let _ = (id, x, y, scale);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
 }
@@ -668,7 +673,7 @@ mod platform {
         ID3D11Device, D3D11_SDK_VERSION,
     };
     use windows::Win32::Graphics::DirectComposition::{
-        DCompositionCreateDevice, DCompositionCreateDevice3, IDCompositionDevice, IDCompositionDevice3, IDCompositionGaussianBlurEffect,
+        DCompositionCreateDevice, IDCompositionDevice,
         IDCompositionTarget, IDCompositionVisual,
     };
     use windows::Win32::Graphics::Dxgi::{
@@ -750,8 +755,6 @@ mod platform {
         device: IDCompositionDevice,
         _target: IDCompositionTarget,
         _visual: IDCompositionVisual,
-        _root_visual: IDCompositionVisual,
-        _blur: Option<IDCompositionGaussianBlurEffect>,
         swapchain: IDXGISwapChain1,
         d2d_factory: ID2D1Factory,
     }
@@ -1481,27 +1484,30 @@ mod platform {
         Ok(())
     }
 
-    pub fn set_window_blur(id: WindowId, stddev: f32) -> CoreResult<()> {
-        let stddev = stddev.max(0.0);
+    pub fn set_window_transform(id: WindowId, x: f32, y: f32, scale: f32) -> CoreResult<()> {
+        let scale = if scale > 0.0 { scale } else { 1.0 };
         let mut applied = false;
         WINDOWS.with(|cell| {
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.options.transform_x = x;
+                state.options.transform_y = y;
+                state.options.transform_scale = scale;
                 if let Some(surface) = state.dcomp.as_deref() {
-                    if let Some(blur) = &surface._blur {
-                        // Both COM calls are unsafe fns in windows 0.58.
-                        unsafe {
-                            let _ = blur.SetStandardDeviation2(stddev);
-                            let _ = surface.device.Commit();
-                        }
-                        applied = true;
+                    let matrix = windows::Foundation::Numerics::Matrix3x2 {
+                        M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: x, M32: y,
+                    };
+                    unsafe {
+                        let _ = surface._visual.SetTransform2(&matrix);
+                        let _ = surface.device.Commit();
                     }
+                    applied = true;
                 }
             }
         });
         if applied {
             Ok(())
         } else {
-            Err(err("setBlur: no DirectComposition blur effect on this window (HWND backend or DComp unavailable)".to_string()))
+            Err(err("setTransform: no DirectComposition surface on this window (HWND backend)".to_string()))
         }
     }
 
@@ -2047,17 +2053,8 @@ mod platform {
             let dxgi_device: windows::Win32::Graphics::Dxgi::IDXGIDevice = d3d_device
                 .cast()
                 .map_err(|e| format!("ID3D11Device cast to IDXGIDevice failed: {e}"))?;
-            // Prefer creating Device3 directly: on some Win10 combos
-            // QueryInterface(Device -> Device3) returns E_NOINTERFACE
-            // even though DCompositionCreateDevice3 succeeds
-            // (supervisor-83 log). Downcast to the v1 device used below.
-            let device3_direct: Option<IDCompositionDevice3> =
-                DCompositionCreateDevice3(&dxgi_device).ok();
-            let device: IDCompositionDevice = match &device3_direct {
-                Some(d3) => d3.cast().map_err(|e| format!("Device3 downcast to IDCompositionDevice failed: {e}"))?,
-                None => DCompositionCreateDevice(&dxgi_device)
-                    .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?,
-            };
+            let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)
+                .map_err(|e| format!("DCompositionCreateDevice failed: {e}"))?;
             let target = device
                 .CreateTargetForHwnd(state.hwnd, true)
                 .map_err(|e| format!("CreateTargetForHwnd failed: {e}"))?;
@@ -2070,50 +2067,16 @@ mod platform {
             visual
                 .SetContent(&content)
                 .map_err(|e| format!("visual SetContent failed: {e}"))?;
-            // Optional DirectComposition Gaussian blur effect: the root
-            // visual's content is the blur effect whose input is the
-            // swapchain visual. Any failure (e.g. no Device3) presents
-            // the swapchain visual directly, unblurred.
-            let device3_opt: Option<IDCompositionDevice3> = match &device3_direct {
-                Some(d3) => Some(d3.clone()),
-                None => device.cast::<IDCompositionDevice3>().ok(),
+            // Initial visual transform from creation options (identity
+            // unless transformX/Y/Scale were given).
+            let tscale = if state.options.transform_scale > 0.0 { state.options.transform_scale } else { 1.0 };
+            let matrix = windows::Foundation::Numerics::Matrix3x2 {
+                M11: tscale, M12: 0.0, M21: 0.0, M22: tscale,
+                M31: state.options.transform_x, M32: state.options.transform_y,
             };
-            let (root_visual, blur) = match device3_opt {
-                Some(device3) => match device3.CreateGaussianBlurEffect() {
-                    Ok(blur) => {
-                        let _ = blur.SetStandardDeviation2(state.options.blur.max(0.0));
-                        match blur.SetInput(0, &visual, 0) {
-                            Ok(()) => match device.CreateVisual() {
-                                Ok(root) => match root.SetContent(&blur) {
-                                    Ok(()) => (root, Some(blur)),
-                                    Err(e) => {
-                                        tracing::warn!(error = %e, "DComp blur root SetContent failed; presenting unblurred");
-                                        (visual.clone(), None)
-                                    }
-                                },
-                                Err(e) => {
-                                    tracing::warn!(error = %e, "DComp blur root CreateVisual failed; presenting unblurred");
-                                    (visual.clone(), None)
-                                }
-                            },
-                            Err(e) => {
-                                tracing::warn!(error = %e, "DComp blur SetInput failed; presenting unblurred");
-                                (visual.clone(), None)
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "DComp CreateGaussianBlurEffect failed; presenting unblurred");
-                        (visual.clone(), None)
-                    }
-                },
-                None => {
-                    tracing::warn!("no IDCompositionDevice3 available (direct create and cast both failed); presenting unblurred");
-                    (visual.clone(), None)
-                }
-            };
+            let _ = visual.SetTransform2(&matrix);
             target
-                .SetRoot(&root_visual)
+                .SetRoot(&visual)
                 .map_err(|e| format!("target SetRoot failed: {e}"))?;
             device.Commit().map_err(|e| format!("DComp Commit failed: {e}"))?;
             let d2d_factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -2124,8 +2087,6 @@ mod platform {
                 device,
                 _target: target,
                 _visual: visual,
-                _root_visual: root_visual,
-                _blur: blur,
                 swapchain,
                 d2d_factory,
             });
