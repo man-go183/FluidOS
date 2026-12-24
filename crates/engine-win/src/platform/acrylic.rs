@@ -757,7 +757,7 @@ impl AcrylicEngine {
                 .EndDraw(None, None)
                 .map_err(|e| format!("mask: EndDraw failed: {e}"))?;
         }
-        let hr = swapchain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+        let hr = unsafe { swapchain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0)) };
         if hr.0 < 0 {
             return Err(format!("mask: Present failed (0x{:08x})", hr.0 as u32));
         }
