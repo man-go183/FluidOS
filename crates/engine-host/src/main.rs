@@ -57,6 +57,14 @@ fn push_theme_to_editors(mode: &str) {
 }
 
 fn main() {
+    // WinRT apartment for Windows.UI.Composition (shaped acrylic). The
+    // supervisor and every runtime child enter through here.
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::WinRT::RoInitialize(
+            windows::Win32::System::WinRT::RO_INIT_TYPE::RO_INIT_MULTITHREADED,
+        );
+    }
     match run() {
         Err(error) => {
             eprintln!("fluidos failed: {error}");
