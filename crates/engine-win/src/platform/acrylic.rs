@@ -23,7 +23,7 @@ use windows::UI::Composition::{
     CompositionBrush, CompositionColorBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
     CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{E_INVALIDARG, HWND};
+use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
@@ -192,8 +192,8 @@ impl AcrylicEngine {
         // Not topmost: the layers go under the window's content.
         let target = unsafe {
             interop.CreateDesktopWindowTarget(
-                windows::Foundation::HWND(hwnd.0),
-                windows::Foundation::BOOL(0),
+                hwnd,
+                BOOL(0),
             )
         }
         .map_err(fail)?;
