@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 engine-core = { path = "../engine-core" }
 tracing = "0.1"
+windows-core = "0.58"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
