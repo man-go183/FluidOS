@@ -1483,35 +1483,58 @@ mod platform {
 
     /// Shaped acrylic is served by the Composition engine (acrylic.rs)
     /// instead of DWM: DWM backdrop falls back to a flat white tint
-    /// whenever a window region is present. V1 scope: rounded shape,
-    /// acrylic backdrop, opaque window alpha, not click-through.
-    /// Ellipse/custom shapes keep the DWM path (their geometry types are
-    /// not usable via the 0.58 bindings).
+    /// whenever a window region is present. Scope: any non-rectangle
+    /// shape (rounded/ellipse/custom incl. flattened SVG), acrylic
+    /// backdrop, opaque window alpha, not click-through. Rectangles
+    /// keep the proven DWM path.
     fn shaped_acrylic_wanted(options: &WindowOptions) -> bool {
         matches!(options.backdrop, Some(BackdropKind::TransientWindow))
-            && matches!(options.shape, WindowShape::Rounded { .. })
             && options.alpha == 255
             && !options.click_through
+            && acrylic_clip_spec(&options.shape).is_some()
     }
 
-    fn acrylic_radius(options: &WindowOptions) -> f32 {
-        match options.shape {
-            WindowShape::Rounded { radius } => radius,
-            _ => 0.0,
+    /// The Composition clip for a shape, or None when the shape keeps
+    /// the DWM path (rectangle — DWM acrylic already works there).
+    fn acrylic_clip_spec(shape: &WindowShape) -> Option<acrylic::ClipSpec> {
+        match shape {
+            WindowShape::Rectangle => None,
+            WindowShape::Rounded { radius } => Some(acrylic::ClipSpec::Rounded(*radius)),
+            WindowShape::Ellipse => Some(acrylic::ClipSpec::Ellipse),
+            WindowShape::Custom(points) if points.len() >= 3 => {
+                Some(acrylic::ClipSpec::Custom(points.clone()))
+            }
+            _ => None,
         }
     }
 
     /// Attaches/detaches/resizes the Composition acrylic engine to match
     /// the window's current options. Attach failure keeps the DWM path.
     fn refresh_acrylic(state: &mut NativeWindow) {
-        let want = shaped_acrylic_wanted(&state.options);
-        if want && state.acrylic.is_none() {
-            match acrylic::AcrylicEngine::new(
-                state.hwnd,
-                acrylic_radius(&state.options),
-                state.width,
-                state.height,
-            ) {
+        let want_spec = if shaped_acrylic_wanted(&state.options) {
+            acrylic_clip_spec(&state.options.shape)
+        } else {
+            None
+        };
+        // Detach when unwanted, or when the shape changed under a live
+        // engine (its clip geometry is fixed at construction).
+        let mut detached = false;
+        if state.acrylic.is_some() {
+            let stale = match (&want_spec, state.acrylic.as_ref()) {
+                (Some(want), Some(engine)) => engine.spec() != want,
+                _ => want_spec.is_none(),
+            };
+            if stale {
+                state.acrylic = None;
+                state.dcomp = None;
+                state.target = None;
+                state.hwnd_target = None;
+                detached = true;
+            }
+        }
+        if want_spec.is_some() && state.acrylic.is_none() {
+            let spec = want_spec.clone().unwrap();
+            match acrylic::AcrylicEngine::new(state.hwnd, spec, state.width, state.height) {
                 Ok(engine) => {
                     tracing::info!(window_id = state.id.0, "shaped acrylic attached (Composition backdrop)");
                     state.acrylic = Some(engine);
@@ -1525,19 +1548,15 @@ mod platform {
                     tracing::warn!(window_id = state.id.0, error = %e, "shaped acrylic unavailable; keeping DWM backdrop");
                 }
             }
-        } else if !want && state.acrylic.is_some() {
-            state.acrylic = None;
-            state.dcomp = None;
-            state.target = None;
-            state.hwnd_target = None;
+        } else if want_spec.is_none() && detached {
             if let Some(kind) = state.options.backdrop {
                 if let Err(e) = apply_backdrop(state.hwnd, kind) {
                     tracing::warn!(window_id = state.id.0, "backdrop re-apply after acrylic detach failed: {e}");
                 }
             }
-        } else if want {
+        } else if want_spec.is_some() {
             if let Some(engine) = &state.acrylic {
-                if let Err(e) = engine.resize(acrylic_radius(&state.options), state.width, state.height) {
+                if let Err(e) = engine.resize(state.width, state.height) {
                     tracing::warn!(window_id = state.id.0, error = %e, "acrylic resize failed");
                 }
             }
@@ -1748,11 +1767,7 @@ mod platform {
                 state.options.height = height as i32;
                 let active = state.acrylic.is_some();
                 if let Some(engine) = &state.acrylic {
-                    let radius = match state.options.shape {
-                        WindowShape::Rounded { radius } => radius,
-                        _ => 0.0,
-                    };
-                    if let Err(e) = engine.resize(radius, width, height) {
+                    if let Err(e) = engine.resize(width, height) {
                         tracing::warn!(error = %e, "acrylic resize failed");
                     }
                 }
