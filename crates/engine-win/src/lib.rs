@@ -1302,8 +1302,12 @@ mod platform {
             let acrylic_on = WINDOWS.with(|cell| {
                 cell.borrow().get(&id).map(|s| s.acrylic.is_some()).unwrap_or(false)
             });
+            // The window REGION always carries the shape (shape-only
+            // bounds: no transparent rectangle corners, clicks outside
+            // the shape pass through), whether or not the Composition
+            // acrylic engine supplies the backdrop inside it.
+            apply_shape(hwnd, options, state_width(id), state_height(id));
             if !acrylic_on {
-                apply_shape(hwnd, options, state_width(id), state_height(id));
                 if let Some(backdrop) = options.backdrop {
                     if let Err(e) = apply_backdrop(hwnd, backdrop) {
                         tracing::warn!(window_id = id.0, "system backdrop not applied: {e}");
@@ -1577,13 +1581,11 @@ mod platform {
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
                 state.options.shape = shape;
                 refresh_acrylic(state);
-                if state.acrylic.is_none() {
-                    // No Composition engine: the HWND region carries the
-                    // shape (and the DWM backdrop keeps its rect-only
-                    // behavior).
-                    let options = state.options.clone();
-                    apply_shape(hwnd, &options, state.width, state.height);
-                }
+                // Region always carries the shape (see creation): with
+                // acrylic active it clips the Composition presentation
+                // to the exact shape; without it, it is the shape.
+                let options = state.options.clone();
+                apply_shape(hwnd, &options, state.width, state.height);
             }
         });
         unsafe {
@@ -1790,9 +1792,8 @@ mod platform {
             }
         });
         if let Some(options) = options {
-            if !acrylic_active {
-                apply_shape(hwnd, &options, width, height);
-            }
+            // Region tracks the new size even with acrylic active.
+            apply_shape(hwnd, &options, width, height);
             if let Some(target) = hwnd_target {
                 let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
             } else if is_dcomp {
