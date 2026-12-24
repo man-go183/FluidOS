@@ -644,6 +644,17 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     if let Some(backdrop) = get_opt::<String>(opts, "backdrop")? {
         options.backdrop = Some(backdrop_kind_from_str(&backdrop)?);
     }
+    // Shaped-acrylic style knobs (composition path only; DWM materials
+    // ignore them): tint hex color, tint opacity 0..1, blur radius px.
+    if let Some(tint) = get_opt::<String>(opts, "backdropTint")? {
+        options.backdrop_tint = parse_color(&tint)?;
+    }
+    if let Some(o) = get_opt::<f32>(opts, "backdropOpacity")? {
+        options.backdrop_opacity = o.clamp(0.0, 1.0);
+    }
+    if let Some(b) = get_opt::<f32>(opts, "backdropBlur")? {
+        options.backdrop_blur = b.max(0.0);
+    }
     if let Some(tx) = get_opt::<f32>(opts, "transformX")? {
         options.transform_x = tx;
     }
@@ -1008,10 +1019,27 @@ fn make_window_handle<'js>(
         "setBackdrop",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, kind: String| -> Result<(), Error> {
+            move |ctx: Ctx<'_>, kind: String, opts: Option<Object>| -> Result<(), Error> {
                 let backdrop = backdrop_kind_from_str(&kind).map_err(|m| js_err(&ctx, &m))?;
                 engine_win::set_backdrop(id, backdrop)
-                    .map_err(|e| js_err(&ctx, &format!("setBackdrop failed: {e}")))
+                    .map_err(|e| js_err(&ctx, &format!("setBackdrop failed: {e}")))?;
+                // Optional style object: {tint:"#RRGGBB", opacity:0..1,
+                // blur:px}. Tint updates live; blur rebuilds the engine.
+                if let Some(opts) = &opts {
+                    let tint = match get_opt::<String>(opts, "tint") {
+                        Ok(Some(s)) => Some(
+                            parse_color(&s).map_err(|m| js_err(&ctx, &m))?,
+                        ),
+                        Ok(None) => None,
+                        Err(m) => return Err(js_err(&ctx, &m)),
+                    };
+                    let opacity = get_opt::<f32>(opts, "opacity")
+                        .map_err(|m| js_err(&ctx, &m))?;
+                    let blur = get_opt::<f32>(opts, "blur").map_err(|m| js_err(&ctx, &m))?;
+                    engine_win::set_backdrop_style(id, tint, opacity, blur)
+                        .map_err(|e| js_err(&ctx, &format!("setBackdrop style failed: {e}")))?;
+                }
+                Ok(())
             },
         )?,
     )?;
