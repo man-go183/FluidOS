@@ -19,19 +19,25 @@ use windows::Graphics::Effects::{
 };
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
-use windows::Graphics::IGeometrySource2D;
 use windows::UI::Composition::{
     CompositionBrush, CompositionColorBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
-    CompositionEllipseGeometry, CompositionPath, CompositionPathGeometry, CompositionRoundedRectangleGeometry,
-    CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
+    CompositionEllipseGeometry, CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, Compositor,
+    ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Factory, ID2D1PathGeometry,
-    CLSID_D2D1GaussianBlur,
+    CLSID_D2D1AlphaMask, CLSID_D2D1GaussianBlur,
 };
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F,
+    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, IDXGIFactory2, IDXGISwapChain1,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
@@ -128,6 +134,104 @@ impl IGraphicsEffectD2D1Interop_Impl for BlurEffect_Impl {
     }
 }
 
+/// D2D AlphaMask effect: source graphic with its alpha multiplied by
+/// the mask graphic's alpha. Used for custom-polygon shapes, where no
+/// geometric clip exists in the bindings (D2D path geometries do not
+/// expose IGeometrySource2D on this machine — cast fails 0x80004002 —
+/// so CompositionPath cannot be built). The mask is a composition
+/// swapchain surface with the polygon rendered white-on-transparent.
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct MaskEffect {
+    source: IGraphicsEffectSource,
+    mask: IGraphicsEffectSource,
+}
+
+fn alpha_mask(
+    source: IGraphicsEffectSource,
+    mask: IGraphicsEffectSource,
+) -> IGraphicsEffect {
+    MaskEffect { source, mask }.into()
+}
+
+impl IGraphicsEffect_Impl for MaskEffect_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(HSTRING::from("alphaMask"))
+    }
+    fn SetName(&self, _name: &HSTRING) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for MaskEffect_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for MaskEffect_Impl {
+    fn GetEffectId(&self) -> windows::core::Result<GUID> {
+        Ok(CLSID_D2D1AlphaMask)
+    }
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &windows::core::PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> windows::core::Result<()> {
+        // AlphaMask has no properties.
+        Err(E_INVALIDARG.into())
+    }
+    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
+        Ok(0)
+    }
+    fn GetProperty(&self, _index: u32) -> windows::core::Result<windows::Foundation::IPropertyValue> {
+        Err(E_INVALIDARG.into())
+    }
+    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
+        match index {
+            0 => Ok(self.source.clone()),
+            1 => Ok(self.mask.clone()),
+            _ => Err(E_INVALIDARG.into()),
+        }
+    }
+    fn GetSourceCount(&self) -> windows::core::Result<u32> {
+        Ok(2)
+    }
+}
+
+/// Builds an effect brush: `source` graphic masked by `mask` brush.
+fn alpha_mask_brush(
+    compositor: &Compositor,
+    source: &CompositionBrush,
+    mask: &CompositionSurfaceBrush,
+    label: &str,
+) -> Result<CompositionEffectBrush, String> {
+    let src_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("source"))
+            .map_err(|e| format!("mask ({label}): source parameter create failed: {e}"))?
+            .cast()
+            .map_err(|e| format!("mask ({label}): source parameter cast failed: {e}"))?;
+    let mask_param: IGraphicsEffectSource =
+        CompositionEffectSourceParameter::Create(&HSTRING::from("mask"))
+            .map_err(|e| format!("mask ({label}): mask parameter create failed: {e}"))?
+            .cast()
+            .map_err(|e| format!("mask ({label}): mask parameter cast failed: {e}"))?;
+    let effect = alpha_mask(src_param, mask_param);
+    let brush = compositor
+        .CreateEffectFactory(&effect)
+        .map_err(|e| format!("mask ({label}): AlphaMask CreateEffectFactory failed: {e}"))?
+        .CreateBrush()
+        .map_err(|e| format!("mask ({label}): AlphaMask CreateBrush failed: {e}"))?;
+    brush
+        .SetSourceParameter(&HSTRING::from("source"), source)
+        .map_err(|e| format!("mask ({label}): SetSourceParameter(source) failed: {e}"))?;
+    brush
+        .SetSourceParameter(
+            &HSTRING::from("mask"),
+            &mask
+                .cast::<CompositionBrush>()
+                .map_err(|e| format!("mask ({label}): mask brush cast failed: {e}"))?,
+        )
+        .map_err(|e| format!("mask ({label}): SetSourceParameter(mask) failed: {e}"))?;
+    Ok(brush)
+}
+
 /// Accent state 5: let a HostBackdropBrush see behind the window.
 const ACCENT_DISABLED: u32 = 0;
 const ACCENT_ENABLE_HOSTBACKDROP: u32 = 5;
@@ -172,56 +276,97 @@ pub enum ClipSpec {
 enum ClipGeometry {
     Rounded(CompositionRoundedRectangleGeometry),
     Ellipse(CompositionEllipseGeometry),
-    Path(CompositionPathGeometry),
 }
 
-/// Builds a CompositionPath from normalized points through a D2D path
-/// geometry sink (D2D geometries expose IGeometrySource2D, which is
-/// what CompositionPath::Create consumes).
-fn build_path(
+/// Builds a D2D path geometry from normalized points through a sink.
+/// Used only to render the custom-shape alpha mask (FillGeometry);
+/// turning it into a CompositionPath is impossible here because D2D
+/// geometries do not expose IGeometrySource2D on this machine.
+fn build_d2d_path(
     factory: &ID2D1Factory,
     points: &[(f32, f32)],
     width: u32,
     height: u32,
-) -> Result<CompositionPath, String> {
+) -> Result<ID2D1PathGeometry, String> {
     let pt = |p: &(f32, f32)| D2D_POINT_2F {
         x: p.0 * width as f32,
         y: p.1 * height as f32,
     };
-    // Fills a fresh path geometry from `factory` and casts it to
-    // IGeometrySource2D. The cast is the fragile step: not every D2D
-    // geometry object exposes the interface (observed E_NOINTERFACE
-    // from a single-threaded factory), so callers retry multi-threaded.
-    let make_source =
-        |factory: &ID2D1Factory, label: &str| -> Result<IGeometrySource2D, String> {
-            let geometry: ID2D1PathGeometry = unsafe { factory.CreatePathGeometry() }
-                .map_err(|e| format!("path sink ({label}): CreatePathGeometry failed: {e}"))?;
-            let sink = unsafe { geometry.Open() }
-                .map_err(|e| format!("path sink ({label}): Open failed: {e}"))?;
-            unsafe {
-                sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
-                for p in &points[1..] {
-                    sink.AddLine(pt(p));
-                }
-                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-                sink.Close().map_err(|e| format!("path sink ({label}): Close failed: {e}"))?;
-            }
-            drop(sink);
-            geometry
-                .cast()
-                .map_err(|e| format!("path sink ({label}): ID2D1PathGeometry -> IGeometrySource2D cast failed: {e}"))
-        };
-    let source = match make_source(factory, "single-threaded factory") {
-        Ok(s) => s,
-        Err(first) => {
-            tracing::warn!(error = %first, "path sink: first cast attempt failed, retrying with multi-threaded factory");
-            let multi: ID2D1Factory =
-                unsafe { D2D1CreateFactory(windows::Win32::Graphics::Direct2D::D2D1_FACTORY_TYPE_MULTI_THREADED, None) }
-                    .map_err(|e| format!("path sink: multi-threaded D2D1CreateFactory failed: {e}"))?;
-            make_source(&multi, "multi-threaded factory")?
+    let geometry: ID2D1PathGeometry = unsafe { factory.CreatePathGeometry() }
+        .map_err(|e| format!("mask path: CreatePathGeometry failed: {e}"))?;
+    let sink = unsafe { geometry.Open() }
+        .map_err(|e| format!("mask path: Open failed: {e}"))?;
+    unsafe {
+        sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
+        for p in &points[1..] {
+            sink.AddLine(pt(p));
         }
-    };
-    CompositionPath::Create(&source).map_err(|e| format!("path sink: CompositionPath::Create failed: {e}"))
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close().map_err(|e| format!("mask path: Close failed: {e}"))?;
+    }
+    Ok(geometry)
+}
+
+/// Creates the D3D11 device + DXGI factory + composition swapchain
+/// backing the custom-shape mask surface (same creation constraints
+/// as the content ladder: flip-model + stretch, BGRA device).
+fn create_mask_swapchain(
+    width: u32,
+    height: u32,
+) -> Result<
+    (
+        windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        IDXGIFactory2,
+        IDXGISwapChain1,
+    ),
+    String,
+> {
+    unsafe {
+        let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()
+            .map_err(|e| format!("mask: CreateDXGIFactory1 failed: {e}"))?;
+        let mut device_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> = None;
+        let mut context_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> =
+            None;
+        windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+            windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0x20),
+            Some(&[windows::Win32::Graphics::Direct3D11::D3D_FEATURE_LEVEL_11_0]),
+            windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION,
+            Some(&mut device_opt),
+            None,
+            Some(&mut context_opt),
+        )
+        .map_err(|e| format!("mask: D3D11CreateDevice (bgra) failed: {e}"))?;
+        let d3d_device = device_opt
+            .ok_or_else(|| "mask: D3D11CreateDevice (bgra) returned no device".to_string())?;
+        let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
+        desc.Width = width.max(1);
+        desc.Height = height.max(1);
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.Scaling = DXGI_SCALING_STRETCH;
+        desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+        desc.BufferCount = 2;
+        let mut last_err = String::new();
+        for effect in [DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_FLIP_DISCARD] {
+            desc.SwapEffect = effect;
+            match dxgi_factory.CreateSwapChainForComposition(
+                &d3d_device,
+                &desc,
+                None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>,
+            ) {
+                Ok(sc) => return Ok((d3d_device, dxgi_factory, sc)),
+                Err(e) => {
+                    last_err = format!("effect={}: {e}", effect.0);
+                    tracing::warn!(error = %e, effect = effect.0, "mask swap chain attempt failed");
+                }
+            }
+        }
+        Err(format!("mask: swap chain failed on all attempts; last: {last_err}"))
+    }
 }
 
 /// The shaped acrylic backdrop for one window: blurred backdrop sprite plus
@@ -236,13 +381,27 @@ pub struct AcrylicEngine {
     /// present to nowhere — so content must live in this tree.
     content_sprite: Option<SpriteVisual>,
     _content_brush: Option<CompositionSurfaceBrush>,
+    _content_masked_brush: Option<CompositionEffectBrush>,
     spec: ClipSpec,
-    geometry: ClipGeometry,
+    /// Geometric clip geometry (rounded/ellipse). None for custom
+    /// shapes, which use the alpha mask below instead.
+    geometry: Option<ClipGeometry>,
     d2d_factory: ID2D1Factory,
-    _clip: windows::UI::Composition::CompositionGeometricClip,
+    _clip: Option<windows::UI::Composition::CompositionGeometricClip>,
     root: ContainerVisual,
     _brush: CompositionEffectBrush,
     _tint_brush: CompositionColorBrush,
+    /// Custom-shape alpha mask: a composition swapchain surface with
+    /// the polygon rendered white-on-transparent, plus the masked
+    /// blur/tint effect brushes derived from it.
+    _mask_device: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+    _mask_factory: Option<IDXGIFactory2>,
+    mask_swapchain: Option<IDXGISwapChain1>,
+    mask_size: (u32, u32),
+    _mask_surface: Option<windows::UI::Composition::ICompositionSurface>,
+    _mask_brush: Option<CompositionSurfaceBrush>,
+    _masked_blur_brush: Option<CompositionEffectBrush>,
+    _masked_tint_brush: Option<CompositionEffectBrush>,
     _target: DesktopWindowTarget,
     compositor: Compositor,
     _queue: Option<DispatcherQueueController>,
@@ -306,60 +465,119 @@ impl AcrylicEngine {
             .CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 10, G: 10, B: 14 })
             .map_err(fail)?;
 
-        let geometry = match &spec {
-            ClipSpec::Rounded(_) => ClipGeometry::Rounded(
-                compositor
-                    .CreateRoundedRectangleGeometry()
-                    .map_err(|e| format!("geometry: CreateRoundedRectangleGeometry failed: {e}"))?,
-            ),
-            ClipSpec::Ellipse => ClipGeometry::Ellipse(
-                compositor
-                    .CreateEllipseGeometry()
-                    .map_err(|e| format!("geometry: CreateEllipseGeometry failed: {e}"))?,
-            ),
-            ClipSpec::Custom(_) => ClipGeometry::Path(
-                compositor
-                    .CreatePathGeometry()
-                    .map_err(|e| format!("geometry: CreatePathGeometry (Composition) failed: {e}"))?,
-            ),
-        };
-        let clip = match &geometry {
-            ClipGeometry::Rounded(g) => compositor
-                .CreateGeometricClipWithGeometry(g)
-                .map_err(|e| format!("clip: rounded geometric clip failed: {e}"))?,
-            ClipGeometry::Ellipse(g) => compositor
-                .CreateGeometricClipWithGeometry(g)
-                .map_err(|e| format!("clip: ellipse geometric clip failed: {e}"))?,
-            ClipGeometry::Path(g) => compositor
-                .CreateGeometricClipWithGeometry(g)
-                .map_err(|e| format!("clip: path geometric clip failed: {e}"))?,
-        };
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
                 .map_err(fail)?;
 
+        // Shape handling: rounded/ellipse use a geometric clip; custom
+        // shapes use an alpha mask rendered into a swapchain surface
+        // (no usable CompositionPathGeometry in these bindings).
+        let mut geometry: Option<ClipGeometry> = None;
+        let mut clip: Option<windows::UI::Composition::CompositionGeometricClip> = None;
+        let mut mask_device = None;
+        let mut mask_factory = None;
+        let mut mask_swapchain: Option<IDXGISwapChain1> = None;
+        let mut mask_surface = None;
+        let mut mask_brush: Option<CompositionSurfaceBrush> = None;
+        let mut masked_blur_brush: Option<CompositionEffectBrush> = None;
+        let mut masked_tint_brush: Option<CompositionEffectBrush> = None;
+        let blur_for_sprite: CompositionBrush;
+        let tint_for_sprite: CompositionBrush;
+        match &spec {
+            ClipSpec::Rounded(_) => {
+                let g = compositor
+                    .CreateRoundedRectangleGeometry()
+                    .map_err(|e| format!("geometry: CreateRoundedRectangleGeometry failed: {e}"))?;
+                clip = Some(
+                    compositor
+                        .CreateGeometricClipWithGeometry(&g)
+                        .map_err(|e| format!("clip: rounded geometric clip failed: {e}"))?,
+                );
+                geometry = Some(ClipGeometry::Rounded(g));
+                blur_for_sprite = brush.cast::<CompositionBrush>().map_err(fail)?;
+                tint_for_sprite = tint_brush.cast::<CompositionBrush>().map_err(fail)?;
+            }
+            ClipSpec::Ellipse => {
+                let g = compositor
+                    .CreateEllipseGeometry()
+                    .map_err(|e| format!("geometry: CreateEllipseGeometry failed: {e}"))?;
+                clip = Some(
+                    compositor
+                        .CreateGeometricClipWithGeometry(&g)
+                        .map_err(|e| format!("clip: ellipse geometric clip failed: {e}"))?,
+                );
+                geometry = Some(ClipGeometry::Ellipse(g));
+                blur_for_sprite = brush.cast::<CompositionBrush>().map_err(fail)?;
+                tint_for_sprite = tint_brush.cast::<CompositionBrush>().map_err(fail)?;
+            }
+            ClipSpec::Custom(_) => {
+                let (device, factory, swapchain) = create_mask_swapchain(width, height)?;
+                let interop: ICompositorInterop = compositor
+                    .cast()
+                    .map_err(|e| format!("mask: ICompositorInterop cast failed: {e}"))?;
+                let surface_unk: windows::core::IUnknown = swapchain
+                    .cast()
+                    .map_err(|e| format!("mask: swapchain cast to IUnknown failed: {e}"))?;
+                let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(&surface_unk) }
+                    .map_err(|e| format!("mask: CreateCompositionSurfaceForSwapChain failed: {e}"))?;
+                let m_brush = compositor
+                    .CreateSurfaceBrushWithSurface(&surface)
+                    .map_err(|e| format!("mask: CreateSurfaceBrushWithSurface failed: {e}"))?;
+                let blur_src = brush.cast::<CompositionBrush>().map_err(fail)?;
+                let tint_src = tint_brush.cast::<CompositionBrush>().map_err(fail)?;
+                masked_blur_brush = Some(alpha_mask_brush(
+                    &compositor,
+                    &blur_src,
+                    &m_brush,
+                    "blur",
+                )?);
+                masked_tint_brush = Some(alpha_mask_brush(
+                    &compositor,
+                    &tint_src,
+                    &m_brush,
+                    "tint",
+                )?);
+                blur_for_sprite = masked_blur_brush
+                    .as_ref()
+                    .unwrap()
+                    .cast::<CompositionBrush>()
+                    .map_err(fail)?;
+                tint_for_sprite = masked_tint_brush
+                    .as_ref()
+                    .unwrap()
+                    .cast::<CompositionBrush>()
+                    .map_err(fail)?;
+                mask_device = Some(device);
+                mask_factory = Some(factory);
+                mask_swapchain = Some(swapchain);
+                mask_surface = Some(surface);
+                mask_brush = Some(m_brush);
+            }
+        }
+
         let blur_sprite = compositor.CreateSpriteVisual().map_err(fail)?;
-        blur_sprite
-            .SetBrush(&brush.cast::<CompositionBrush>().map_err(fail)?)
-            .map_err(fail)?;
-        blur_sprite.SetClip(&clip).map_err(fail)?;
+        blur_sprite.SetBrush(&blur_for_sprite).map_err(fail)?;
+        if let Some(c) = &clip {
+            blur_sprite.SetClip(c).map_err(fail)?;
+        }
 
         let tint_sprite = compositor.CreateSpriteVisual().map_err(fail)?;
-        tint_sprite
-            .SetBrush(&tint_brush.cast::<CompositionBrush>().map_err(fail)?)
-            .map_err(fail)?;
-        tint_sprite.SetClip(&clip).map_err(fail)?;
+        tint_sprite.SetBrush(&tint_for_sprite).map_err(fail)?;
+        if let Some(c) = &clip {
+            tint_sprite.SetClip(c).map_err(fail)?;
+        }
         tint_sprite.SetOpacity(TINT_OPACITY).map_err(fail)?;
 
         let kids = root.Children().map_err(fail)?;
         kids.InsertAtTop(&blur_sprite).map_err(fail)?;
         kids.InsertAtTop(&tint_sprite).map_err(fail)?;
 
-        let engine = AcrylicEngine {
+        let mut engine = AcrylicEngine {
             blur_sprite,
             tint_sprite,
             content_sprite: None,
             _content_brush: None,
+            _content_masked_brush: None,
             spec,
             geometry,
             d2d_factory,
@@ -367,6 +585,14 @@ impl AcrylicEngine {
             root,
             _brush: brush,
             _tint_brush: tint_brush,
+            _mask_device: mask_device,
+            _mask_factory: mask_factory,
+            mask_swapchain,
+            mask_size: (width, height),
+            _mask_surface: mask_surface,
+            _mask_brush: mask_brush,
+            _masked_blur_brush: masked_blur_brush,
+            _masked_tint_brush: masked_tint_brush,
             _target: target,
             compositor,
             _queue: queue,
@@ -385,7 +611,7 @@ impl AcrylicEngine {
 
     /// Fits the backdrop layers to a new corner radius and window size
     /// (physical pixels).
-    pub fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         self.place(width, height)
     }
 
@@ -411,22 +637,46 @@ impl AcrylicEngine {
             .compositor
             .CreateSpriteVisual()
             .map_err(|e| format!("content: CreateSpriteVisual failed: {e}"))?;
-        sprite
-            .SetBrush(
-                &brush
-                    .cast::<CompositionBrush>()
-                    .map_err(|e| format!("content: surface brush cast failed: {e}"))?,
-            )
-            .map_err(|e| format!("content: sprite SetBrush failed: {e}"))?;
+        // The content is shaped exactly like the backdrop: geometric
+        // clip for rounded/ellipse, alpha mask for custom shapes.
+        // Without this, content drawn outside the shape floats over
+        // the desktop (transparent there) and the window is not shaped.
+        let mut masked_brush: Option<CompositionEffectBrush> = None;
+        if matches!(self.spec, ClipSpec::Custom(_)) {
+            let mask_brush = match &self._mask_brush {
+                Some(m) => m.clone(),
+                None => return Err("content: custom shape without a mask brush".to_string()),
+            };
+            let src = brush
+                .cast::<CompositionBrush>()
+                .map_err(|e| format!("content: surface brush cast failed: {e}"))?;
+            let mb = alpha_mask_brush(&self.compositor, &src, &mask_brush, "content")?;
+            sprite
+                .SetBrush(
+                    &mb.cast::<CompositionBrush>()
+                        .map_err(|e| format!("content: masked brush cast failed: {e}"))?,
+                )
+                .map_err(|e| format!("content: sprite SetBrush(masked) failed: {e}"))?;
+            masked_brush = Some(mb);
+        } else {
+            sprite
+                .SetBrush(
+                    &brush
+                        .cast::<CompositionBrush>()
+                        .map_err(|e| format!("content: surface brush cast failed: {e}"))?,
+                )
+                .map_err(|e| format!("content: sprite SetBrush failed: {e}"))?;
+        }
         sprite
             .SetSize(Vector2 { X: width as f32, Y: height as f32 })
             .map_err(|e| format!("content: sprite SetSize failed: {e}"))?;
-        // The content is clipped to the same shape as the backdrop:
-        // without this, content drawn outside the shape floats over the
-        // desktop (transparent there) and the window is not really shaped.
-        sprite
-            .SetClip(&self._clip)
-            .map_err(|e| format!("content: sprite SetClip(shape) failed: {e}"))?;
+        if !matches!(self.spec, ClipSpec::Custom(_)) {
+            if let Some(clip) = self._clip.as_ref() {
+                sprite
+                    .SetClip(clip)
+                    .map_err(|e| format!("content: sprite SetClip(shape) failed: {e}"))?;
+            }
+        }
         self.root
             .Children()
             .map_err(|e| format!("content: root Children failed: {e}"))?
@@ -435,6 +685,7 @@ impl AcrylicEngine {
         tracing::info!(width, height, "acrylic content sprite inserted above backdrop");
         self.content_sprite = Some(sprite);
         self._content_brush = Some(brush);
+        self._content_masked_brush = masked_brush;
         Ok(())
     }
 
@@ -442,6 +693,7 @@ impl AcrylicEngine {
     pub fn clear_content(&mut self) {
         self.content_sprite = None;
         self._content_brush = None;
+        self._content_masked_brush = None;
     }
 
     /// Moves/scales the content sprite (the Slide transform for acrylic
@@ -461,7 +713,53 @@ impl AcrylicEngine {
         }
     }
 
-    fn place(&self, width: u32, height: u32) -> Result<(), String> {
+    /// Renders the custom polygon (white on transparent) into the mask
+    /// swapchain surface at the current window size.
+    fn redraw_mask(&mut self, points: &[(f32, f32)], width: u32, height: u32) -> Result<(), String> {
+        let swapchain = match &self.mask_swapchain {
+            Some(s) => s.clone(),
+            None => return Err("mask: redraw without a mask swapchain".to_string()),
+        };
+        if self.mask_size != (width, height) {
+            unsafe {
+                swapchain
+                    .ResizeBuffers(
+                        0,
+                        width.max(1),
+                        height.max(1),
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .map_err(|e| format!("mask: ResizeBuffers failed: {e}"))?;
+            }
+            self.mask_size = (width, height);
+        }
+        let geometry = build_d2d_path(&self.d2d_factory, points, width, height)?;
+        let target = super::dcomp_render_target(&swapchain, &self.d2d_factory)
+            .map_err(|e| format!("mask: render target: {e}"))?;
+        unsafe {
+            target.BeginDraw();
+            target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            let white = target
+                .CreateSolidColorBrush(
+                    &D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+                    None,
+                )
+                .map_err(|e| format!("mask: white brush create failed: {e}"))?;
+            target.FillGeometry(&geometry, &white);
+            target
+                .EndDraw(None, None)
+                .map_err(|e| format!("mask: EndDraw failed: {e}"))?;
+        }
+        let hr = swapchain.Present(1, windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0));
+        if hr.0 < 0 {
+            return Err(format!("mask: Present failed (0x{:08x})", hr.0 as u32));
+        }
+        tracing::info!(width, height, "acrylic mask redrawn (custom polygon)");
+        Ok(())
+    }
+
+    fn place(&mut self, width: u32, height: u32) -> Result<(), String> {
         let fail = |e: windows::core::Error| e.to_string();
         let size = Vector2 { X: width as f32, Y: height as f32 };
         self.root.SetSize(size).map_err(fail)?;
@@ -475,7 +773,7 @@ impl AcrylicEngine {
             sprite.SetSize(size).map_err(fail)?;
         }
         match (&self.spec, &self.geometry) {
-            (ClipSpec::Rounded(radius), ClipGeometry::Rounded(g)) => {
+            (ClipSpec::Rounded(radius), Some(ClipGeometry::Rounded(g))) => {
                 g.SetSize(size).map_err(fail)?;
                 g.SetCornerRadius(Vector2 {
                     X: radius.max(0.0),
@@ -483,7 +781,7 @@ impl AcrylicEngine {
                 })
                 .map_err(fail)?;
             }
-            (ClipSpec::Ellipse, ClipGeometry::Ellipse(g)) => {
+            (ClipSpec::Ellipse, Some(ClipGeometry::Ellipse(g))) => {
                 g.SetCenter(Vector2 {
                     X: width as f32 / 2.0,
                     Y: height as f32 / 2.0,
@@ -495,11 +793,11 @@ impl AcrylicEngine {
                 })
                 .map_err(fail)?;
             }
-            (ClipSpec::Custom(points), ClipGeometry::Path(g)) => {
-                let path = build_path(&self.d2d_factory, points, width, height)?;
-                g.SetPath(&path).map_err(fail)?;
-            }
             _ => {}
+        }
+        if let ClipSpec::Custom(points) = &self.spec {
+            let points = points.clone();
+            self.redraw_mask(&points, width, height)?;
         }
         Ok(())
     }
