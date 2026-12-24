@@ -421,6 +421,12 @@ impl AcrylicEngine {
         sprite
             .SetSize(Vector2 { X: width as f32, Y: height as f32 })
             .map_err(|e| format!("content: sprite SetSize failed: {e}"))?;
+        // The content is clipped to the same shape as the backdrop:
+        // without this, content drawn outside the shape floats over the
+        // desktop (transparent there) and the window is not really shaped.
+        sprite
+            .SetClip(&self._clip)
+            .map_err(|e| format!("content: sprite SetClip(shape) failed: {e}"))?;
         self.root
             .Children()
             .map_err(|e| format!("content: root Children failed: {e}"))?
