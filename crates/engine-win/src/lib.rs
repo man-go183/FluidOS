@@ -745,8 +745,10 @@ mod platform {
         /// Set after a failed DComp attempt: fall back to HWND for good.
         dcomp_failed: bool,
         /// Composition-shaped acrylic backdrop (rounded windows only).
-        /// While set, content renders to the HWND target over the
-        /// DesktopWindowTarget backdrop; no DComp surface, no HWND region.
+        /// While set, content renders into a composition swapchain
+        /// sprite inside the acrylic tree (the window has no redirection
+        /// bitmap, so an HWND target would present to nowhere); no
+        /// DirectComposition surface, no HWND region.
         acrylic: Option<acrylic::AcrylicEngine>,
         dwrite: Option<IDWriteFactory>,
         images: HashMap<PathBuf, ID2D1Bitmap>,
@@ -758,9 +760,11 @@ mod platform {
     struct DcompSurface {
         _d3d_device: ID3D11Device,
         _dxgi_factory: IDXGIFactory2,
-        device: IDCompositionDevice,
-        _target: IDCompositionTarget,
-        _visual: IDCompositionVisual,
+        /// DirectComposition objects; None for acrylic content surfaces
+        /// (their visual lives in the Composition tree instead).
+        device: Option<IDCompositionDevice>,
+        _target: Option<IDCompositionTarget>,
+        _visual: Option<IDCompositionVisual>,
         swapchain: IDXGISwapChain1,
         d2d_factory: ID2D1Factory,
     }
@@ -1511,10 +1515,11 @@ mod platform {
                 Ok(engine) => {
                     tracing::info!(window_id = state.id.0, "shaped acrylic attached (Composition backdrop)");
                     state.acrylic = Some(engine);
-                    // Content now renders to the HWND target over the
-                    // DesktopWindowTarget backdrop.
+                    // Content now renders into the acrylic engine's
+                    // Composition tree; drop any previous surfaces.
                     state.dcomp = None;
                     state.target = None;
+                    state.hwnd_target = None;
                 }
                 Err(e) => {
                     tracing::warn!(window_id = state.id.0, error = %e, "shaped acrylic unavailable; keeping DWM backdrop");
@@ -1522,7 +1527,9 @@ mod platform {
             }
         } else if !want && state.acrylic.is_some() {
             state.acrylic = None;
+            state.dcomp = None;
             state.target = None;
+            state.hwnd_target = None;
             if let Some(kind) = state.options.backdrop {
                 if let Err(e) = apply_backdrop(state.hwnd, kind) {
                     tracing::warn!(window_id = state.id.0, "backdrop re-apply after acrylic detach failed: {e}");
@@ -1587,14 +1594,24 @@ mod platform {
                 state.options.transform_y = y;
                 state.options.transform_scale = scale;
                 if let Some(surface) = state.dcomp.as_deref() {
-                    let matrix = windows::Foundation::Numerics::Matrix3x2 {
-                        M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: x, M32: y,
-                    };
-                    unsafe {
-                        let _ = surface._visual.SetTransform2(&matrix);
-                        let _ = surface.device.Commit();
+                    if let (Some(visual), Some(device)) =
+                        (surface._visual.as_ref(), surface.device.as_ref())
+                    {
+                        let matrix = windows::Foundation::Numerics::Matrix3x2 {
+                            M11: scale, M12: 0.0, M21: 0.0, M22: scale, M31: x, M32: y,
+                        };
+                        unsafe {
+                            let _ = visual.SetTransform2(&matrix);
+                            let _ = device.Commit();
+                        }
+                        applied = true;
                     }
-                    applied = true;
+                }
+                if !applied {
+                    if let Some(engine) = &state.acrylic {
+                        engine.set_content_transform(x, y, scale);
+                        applied = true;
+                    }
                 }
             }
         });
@@ -1947,6 +1964,31 @@ mod platform {
                 }
             }
         }
+        // Shaped-acrylic windows render content into a composition
+        // swapchain sprite inside the acrylic tree: with no redirection
+        // bitmap the window shows only what Composition draws, so neither
+        // the DComp nor the HWND target can present this window's content.
+        if state.acrylic.is_some() && !state.dcomp_failed {
+            match try_create_acrylic_content(state) {
+                Ok(target) => {
+                    state.target = Some(target.clone());
+                    return Ok(target);
+                }
+                Err(e) => {
+                    tracing::warn!(window_id = state.id.0, error = %e, "acrylic content surface unavailable; detaching shaped acrylic");
+                    state.acrylic = None;
+                    // Composition owned the shape/clip; restore the HWND
+                    // region + DWM backdrop path for this window.
+                    let options = state.options.clone();
+                    apply_shape(state.hwnd, &options, state.width, state.height);
+                    if let Some(kind) = options.backdrop {
+                        if let Err(be) = apply_backdrop(state.hwnd, kind) {
+                            tracing::warn!(window_id = state.id.0, error = %be, "DWM backdrop restore after acrylic detach failed");
+                        }
+                    }
+                }
+            }
+        }
         // DirectComposition backend when selected (env set by the host
         // from Settings for runtime children). Any failure falls back
         // to the proven HWND target permanently for this window.
@@ -2191,14 +2233,117 @@ mod platform {
             let surface = Box::new(DcompSurface {
                 _d3d_device: d3d_device,
                 _dxgi_factory: dxgi_factory,
-                device,
-                _target: target,
-                _visual: visual,
+                device: Some(device),
+                _target: Some(target),
+                _visual: Some(visual),
                 swapchain,
                 d2d_factory,
             });
             let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
             tracing::info!(hwnd = state.hwnd.0 as isize, attempt = %used_attempt, device = used_device, effect = used_effect.0, alpha = used_alpha.0, scaling = used_scaling.0, buffers = used_buffers, failures_before = fail_count, "DirectComposition render target created");
+            state.dcomp = Some(surface);
+            Ok(render_target)
+        }
+    }
+
+    /// Content surface for a shaped-acrylic window: a composition
+    /// swapchain (same creation constraints as the DComp ladder:
+    /// flip-model + stretch, BGRA device for the D2D back-buffer target)
+    /// whose visual lives in the acrylic engine's Composition tree,
+    /// above the backdrop layers. Stored in `state.dcomp` so paint /
+    /// resize / Present reuse the DComp machinery unchanged.
+    fn try_create_acrylic_content(
+        state: &mut NativeWindow,
+    ) -> Result<ID2D1RenderTarget, String> {
+        unsafe {
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+            let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()
+                .map_err(|e| format!("CreateDXGIFactory1 failed: {e}"))?;
+            let mut device_opt: Option<ID3D11Device> = None;
+            let mut context_opt: Option<windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext> =
+                None;
+            windows::Win32::Graphics::Direct3D11::D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+                windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0x20),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device_opt),
+                None,
+                Some(&mut context_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice (bgra) failed: {e}"))?;
+            let d3d_device = device_opt
+                .ok_or_else(|| "D3D11CreateDevice (bgra) returned no device".to_string())?;
+            let premult = windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
+            let mut desc = DXGI_SWAP_CHAIN_DESC1::default();
+            desc.Width = state.width.max(1);
+            desc.Height = state.height.max(1);
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            desc.Scaling = windows::Win32::Graphics::Dxgi::DXGI_SCALING_STRETCH;
+            desc.AlphaMode = premult;
+            desc.BufferCount = 2;
+            let mut chosen: Option<IDXGISwapChain1> = None;
+            let mut last_err = String::new();
+            for effect in [
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                windows::Win32::Graphics::Dxgi::DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            ] {
+                desc.SwapEffect = effect;
+                match dxgi_factory.CreateSwapChainForComposition(
+                    &d3d_device,
+                    &desc,
+                    None::<&windows::Win32::Graphics::Dxgi::IDXGIOutput>,
+                ) {
+                    Ok(sc) => {
+                        chosen = Some(sc);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = format!("effect={}: {e}", effect.0);
+                        tracing::warn!(error = %e, effect = effect.0, "acrylic content swap chain attempt failed");
+                    }
+                }
+            }
+            let swapchain = chosen
+                .ok_or_else(|| format!("acrylic content swap chain failed on all attempts; last: {last_err}"))?;
+            let content: windows::core::IUnknown = swapchain
+                .cast()
+                .map_err(|e| format!("acrylic swap chain cast to IUnknown failed: {e}"))?;
+            let (w, h) = (state.width, state.height);
+            match state.acrylic.as_mut() {
+                Some(engine) => engine.set_content_surface(&content, w, h)?,
+                None => return Err("acrylic content requested without an engine".to_string()),
+            }
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
+            let surface = Box::new(DcompSurface {
+                _d3d_device: d3d_device,
+                _dxgi_factory: dxgi_factory,
+                device: None,
+                _target: None,
+                _visual: None,
+                swapchain,
+                d2d_factory,
+            });
+            let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
+            tracing::info!(window_id = state.id.0, "acrylic content surface created (Composition swapchain)");
+            if let Some(engine) = &state.acrylic {
+                let tscale = if state.options.transform_scale > 0.0 {
+                    state.options.transform_scale
+                } else {
+                    1.0
+                };
+                engine.set_content_transform(
+                    state.options.transform_x,
+                    state.options.transform_y,
+                    tscale,
+                );
+            }
             state.dcomp = Some(surface);
             Ok(render_target)
         }
@@ -2232,7 +2377,11 @@ mod platform {
             Ok(target) => state.target = Some(target),
             Err(e) => {
                 tracing::warn!(error = %e, "DComp resize failed; disabling DComp for this window");
-                state.dcomp_failed = true;
+                if let Some(engine) = &mut state.acrylic {
+                    engine.clear_content();
+                } else {
+                    state.dcomp_failed = true;
+                }
                 state.dcomp = None;
             }
         }
@@ -2430,9 +2579,15 @@ mod platform {
                     tracing::error!(error = %e, "EndDraw failed; dropping render target for recreation");
                     state.target = None;
                     if state.dcomp.is_some() {
-                        // A failed DComp frame means the device is gone;
-                        // disable DComp for this window (HWND fallback).
-                        state.dcomp_failed = true;
+                        if let Some(engine) = &mut state.acrylic {
+                            // Acrylic content surface died; forget the
+                            // sprite so the next paint recreates it fresh.
+                            engine.clear_content();
+                        } else {
+                            // A failed DComp frame means the device is gone;
+                            // disable DComp for this window (HWND fallback).
+                            state.dcomp_failed = true;
+                        }
                         state.dcomp = None;
                     }
                 } else if let Some(surface) = state.dcomp.as_deref() {
