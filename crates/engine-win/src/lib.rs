@@ -714,13 +714,15 @@ mod platform {
         WM_CLOSE, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        SW_HIDE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOPMOST,
+        SW_HIDE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
 
     mod test_runner;
     mod uia;
+    mod acrylic;
     pub use test_runner::run_test_file;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -742,6 +744,10 @@ mod platform {
         dcomp: Option<Box<DcompSurface>>,
         /// Set after a failed DComp attempt: fall back to HWND for good.
         dcomp_failed: bool,
+        /// Composition-shaped acrylic backdrop (rounded windows only).
+        /// While set, content renders to the HWND target over the
+        /// DesktopWindowTarget backdrop; no DComp surface, no HWND region.
+        acrylic: Option<acrylic::AcrylicEngine>,
         dwrite: Option<IDWriteFactory>,
         images: HashMap<PathBuf, ID2D1Bitmap>,
     }
@@ -1225,6 +1231,12 @@ mod platform {
             if needs_layered {
                 ex_style |= WS_EX_LAYERED;
             }
+            // Windows that may host a Composition backdrop (any backdrop
+            // material, or a non-rect shape) must not carry a legacy
+            // redirection bitmap: it shows as white outside the shape.
+            if options.backdrop.is_some() || !matches!(options.shape, WindowShape::Rectangle) {
+                ex_style |= WS_EX_NOREDIRECTIONBITMAP;
+            }
             if options.click_through {
                 ex_style |= WS_EX_TRANSPARENT;
             }
@@ -1267,6 +1279,7 @@ mod platform {
                 hwnd_target: None,
                 dcomp: None,
                 dcomp_failed: false,
+                acrylic: None,
                 dwrite: None,
                 images: HashMap::new(),
             };
@@ -1275,10 +1288,22 @@ mod platform {
             });
 
             DragAcceptFiles(hwnd, true);
-            apply_shape(hwnd, options, state_width(id), state_height(id));
-            if let Some(backdrop) = options.backdrop {
-                if let Err(e) = apply_backdrop(hwnd, backdrop) {
-                    tracing::warn!(window_id = id.0, "system backdrop not applied: {e}");
+            if shaped_acrylic_wanted(options) {
+                WINDOWS.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                        refresh_acrylic(state);
+                    }
+                });
+            }
+            let acrylic_on = WINDOWS.with(|cell| {
+                cell.borrow().get(&id).map(|s| s.acrylic.is_some()).unwrap_or(false)
+            });
+            if !acrylic_on {
+                apply_shape(hwnd, options, state_width(id), state_height(id));
+                if let Some(backdrop) = options.backdrop {
+                    if let Err(e) = apply_backdrop(hwnd, backdrop) {
+                        tracing::warn!(window_id = id.0, "system backdrop not applied: {e}");
+                    }
                 }
             }
             if needs_layered {
@@ -1452,18 +1477,81 @@ mod platform {
         Ok(())
     }
 
+    /// Shaped acrylic is served by the Composition engine (acrylic.rs)
+    /// instead of DWM: DWM backdrop falls back to a flat white tint
+    /// whenever a window region is present. V1 scope: rounded shape,
+    /// acrylic backdrop, opaque window alpha, not click-through.
+    /// Ellipse/custom shapes keep the DWM path (their geometry types are
+    /// not usable via the 0.58 bindings).
+    fn shaped_acrylic_wanted(options: &WindowOptions) -> bool {
+        matches!(options.backdrop, Some(BackdropKind::TransientWindow))
+            && matches!(options.shape, WindowShape::Rounded { .. })
+            && options.alpha == 255
+            && !options.click_through
+    }
+
+    fn acrylic_radius(options: &WindowOptions) -> f32 {
+        match options.shape {
+            WindowShape::Rounded { radius } => radius,
+            _ => 0.0,
+        }
+    }
+
+    /// Attaches/detaches/resizes the Composition acrylic engine to match
+    /// the window's current options. Attach failure keeps the DWM path.
+    fn refresh_acrylic(state: &mut NativeWindow) {
+        let want = shaped_acrylic_wanted(&state.options);
+        if want && state.acrylic.is_none() {
+            match acrylic::AcrylicEngine::new(
+                state.hwnd,
+                acrylic_radius(&state.options),
+                state.width,
+                state.height,
+            ) {
+                Ok(engine) => {
+                    tracing::info!(window_id = state.id.0, "shaped acrylic attached (Composition backdrop)");
+                    state.acrylic = Some(engine);
+                    // Content now renders to the HWND target over the
+                    // DesktopWindowTarget backdrop.
+                    state.dcomp = None;
+                    state.target = None;
+                }
+                Err(e) => {
+                    tracing::warn!(window_id = state.id.0, error = %e, "shaped acrylic unavailable; keeping DWM backdrop");
+                }
+            }
+        } else if !want && state.acrylic.is_some() {
+            state.acrylic = None;
+            state.target = None;
+            if let Some(kind) = state.options.backdrop {
+                if let Err(e) = apply_backdrop(state.hwnd, kind) {
+                    tracing::warn!(window_id = state.id.0, "backdrop re-apply after acrylic detach failed: {e}");
+                }
+            }
+        } else if want {
+            if let Some(engine) = &state.acrylic {
+                if let Err(e) = engine.resize(acrylic_radius(&state.options), state.width, state.height) {
+                    tracing::warn!(window_id = state.id.0, error = %e, "acrylic resize failed");
+                }
+            }
+        }
+    }
+
     pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
         WINDOWS.with(|cell| {
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
-                state.options.shape = shape.clone();
+                state.options.shape = shape;
+                refresh_acrylic(state);
+                if state.acrylic.is_none() {
+                    // No Composition engine: the HWND region carries the
+                    // shape (and the DWM backdrop keeps its rect-only
+                    // behavior).
+                    let options = state.options.clone();
+                    apply_shape(hwnd, &options, state.width, state.height);
+                }
             }
         });
-        let options = WindowOptions {
-            shape,
-            ..WindowOptions::default()
-        };
-        apply_shape(hwnd, &options, state_width(id), state_height(id));
         unsafe {
             let _ = InvalidateRect(hwnd, None, true);
         }
@@ -1472,12 +1560,18 @@ mod platform {
 
     pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
         let hwnd = get_hwnd(id)?;
-        apply_backdrop(hwnd, backdrop)?;
-        WINDOWS.with(|cell| {
+        let acrylic_active = WINDOWS.with(|cell| {
+            let mut active = false;
             if let Some(state) = cell.borrow_mut().get_mut(&id) {
                 state.options.backdrop = Some(backdrop);
+                refresh_acrylic(state);
+                active = state.acrylic.is_some();
             }
+            active
         });
+        if !acrylic_active {
+            apply_backdrop(hwnd, backdrop)?;
+        }
         unsafe {
             let _ = InvalidateRect(hwnd, None, true);
         }
@@ -1628,24 +1722,37 @@ mod platform {
         if width == 0 || height == 0 {
             return;
         }
-        let (options, hwnd_target, is_dcomp) = WINDOWS.with(|cell| {
+        let (options, hwnd_target, is_dcomp, acrylic_active) = WINDOWS.with(|cell| {
             let mut map = cell.borrow_mut();
             if let Some(state) = map.values_mut().find(|s| s.hwnd == hwnd) {
                 state.width = width;
                 state.height = height;
                 state.options.width = width as i32;
                 state.options.height = height as i32;
+                let active = state.acrylic.is_some();
+                if let Some(engine) = &state.acrylic {
+                    let radius = match state.options.shape {
+                        WindowShape::Rounded { radius } => radius,
+                        _ => 0.0,
+                    };
+                    if let Err(e) = engine.resize(radius, width, height) {
+                        tracing::warn!(error = %e, "acrylic resize failed");
+                    }
+                }
                 (
                     Some(state.options.clone()),
                     state.hwnd_target.clone(),
                     state.dcomp.is_some(),
+                    active,
                 )
             } else {
-                (None, None, false)
+                (None, None, false, false)
             }
         });
         if let Some(options) = options {
-            apply_shape(hwnd, &options, width, height);
+            if !acrylic_active {
+                apply_shape(hwnd, &options, width, height);
+            }
             if let Some(target) = hwnd_target {
                 let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
             } else if is_dcomp {
@@ -1843,7 +1950,7 @@ mod platform {
         // DirectComposition backend when selected (env set by the host
         // from Settings for runtime children). Any failure falls back
         // to the proven HWND target permanently for this window.
-        if dcomp_wanted() && !state.dcomp_failed {
+        if dcomp_wanted() && !state.dcomp_failed && state.acrylic.is_none() {
             match try_create_dcomp(state) {
                 Ok(target) => {
                     state.target = Some(target.clone());
