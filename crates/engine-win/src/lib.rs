@@ -1537,7 +1537,7 @@ mod platform {
             let spec = want_spec.clone().unwrap();
             match acrylic::AcrylicEngine::new(state.hwnd, spec, state.width, state.height) {
                 Ok(engine) => {
-                    tracing::info!(window_id = state.id.0, spec = ?spec, "shaped acrylic attached (Composition backdrop)");
+                    tracing::info!(window_id = state.id.0, spec = ?engine.spec(), "shaped acrylic attached (Composition backdrop)");
                     state.acrylic = Some(engine);
                     // Content now renders into the acrylic engine's
                     // Composition tree; drop any previous surfaces.
