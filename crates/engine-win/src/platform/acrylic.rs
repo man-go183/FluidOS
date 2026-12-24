@@ -288,6 +288,12 @@ fn build_d2d_path(
     width: u32,
     height: u32,
 ) -> Result<ID2D1PathGeometry, String> {
+    if points.len() < 2 {
+        return Err(format!(
+            "mask path: not enough points to draw (got {})",
+            points.len()
+        ));
+    }
     let pt = |p: &(f32, f32)| D2D_POINT_2F {
         x: p.0 * width as f32,
         y: p.1 * height as f32,
