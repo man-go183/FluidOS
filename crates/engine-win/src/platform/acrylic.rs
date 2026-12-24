@@ -19,13 +19,18 @@ use windows::Graphics::Effects::{
 };
 use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::Graphics::IGeometrySource2D;
 use windows::UI::Composition::{
     CompositionBrush, CompositionColorBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
-    CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, Compositor, ContainerVisual,
-    SpriteVisual,
+    CompositionEllipseGeometry, CompositionPath, CompositionPathGeometry, CompositionRoundedRectangleGeometry,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, SpriteVisual,
 };
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
-use windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_END_CLOSED, ID2D1Factory, ID2D1PathGeometry, CLSID_D2D1GaussianBlur,
+};
+use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -152,8 +157,54 @@ unsafe fn set_host_backdrop(hwnd: HWND, on: bool) {
     );
 }
 
+/// Which window shape the backdrop clip must reproduce.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipSpec {
+    Rounded(f32),
+    Ellipse,
+    /// Normalized (0..=1) polygon points; covers custom shapes and
+    /// flattened SVG paths, exactly like the HWND region path.
+    Custom(Vec<(f32, f32)>),
+}
+
+enum ClipGeometry {
+    Rounded(CompositionRoundedRectangleGeometry),
+    Ellipse(CompositionEllipseGeometry),
+    Path(CompositionPathGeometry),
+}
+
+/// Builds a CompositionPath from normalized points through a D2D path
+/// geometry sink (D2D geometries expose IGeometrySource2D, which is
+/// what CompositionPath::Create consumes).
+fn build_path(
+    factory: &ID2D1Factory,
+    points: &[(f32, f32)],
+    width: u32,
+    height: u32,
+) -> Result<CompositionPath, String> {
+    let fail = |e: windows::core::Error| e.to_string();
+    let pt = |p: &(f32, f32)| D2D_POINT_2F {
+        X: p.0 * width as f32,
+        Y: p.1 * height as f32,
+    };
+    let geometry: ID2D1PathGeometry =
+        unsafe { factory.CreatePathGeometry() }.map_err(fail)?;
+    let sink = unsafe { geometry.Open() }.map_err(fail)?;
+    unsafe {
+        sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
+        for p in &points[1..] {
+            sink.AddLine(pt(p));
+        }
+        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+        sink.Close().map_err(fail)?;
+    }
+    drop(sink);
+    let source: IGeometrySource2D = geometry.cast().map_err(fail)?;
+    CompositionPath::Create(&source).map_err(fail)
+}
+
 /// The shaped acrylic backdrop for one window: blurred backdrop sprite plus
-/// tint sprite, clipped to a rounded rectangle, under the window's content.
+/// tint sprite, clipped to the window's shape, under the window's content.
 pub struct AcrylicEngine {
     // Fields drop in declaration order: visuals first, compositor after.
     blur_sprite: SpriteVisual,
@@ -164,7 +215,9 @@ pub struct AcrylicEngine {
     /// present to nowhere — so content must live in this tree.
     content_sprite: Option<SpriteVisual>,
     _content_brush: Option<CompositionSurfaceBrush>,
-    shape:CompositionRoundedRectangleGeometry,
+    spec: ClipSpec,
+    geometry: ClipGeometry,
+    d2d_factory: ID2D1Factory,
     _clip: windows::UI::Composition::CompositionGeometricClip,
     root: ContainerVisual,
     _brush: CompositionEffectBrush,
@@ -176,7 +229,7 @@ pub struct AcrylicEngine {
 }
 
 impl AcrylicEngine {
-    pub fn new(hwnd: HWND, radius: f32, width: u32, height: u32) -> Result<Self, String> {
+    pub fn new(hwnd: HWND, spec: ClipSpec, width: u32, height: u32) -> Result<Self, String> {
         let fail = |e: windows::core::Error| e.to_string();
         // Lets the brush see what is behind the window.
         unsafe {
@@ -232,10 +285,31 @@ impl AcrylicEngine {
             .CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 10, G: 10, B: 14 })
             .map_err(fail)?;
 
-        let shape = compositor.CreateRoundedRectangleGeometry().map_err(fail)?;
-        let clip = compositor
-            .CreateGeometricClipWithGeometry(&shape)
-            .map_err(fail)?;
+        let geometry = match &spec {
+            ClipSpec::Rounded(_) => ClipGeometry::Rounded(
+                compositor.CreateRoundedRectangleGeometry().map_err(fail)?,
+            ),
+            ClipSpec::Ellipse => ClipGeometry::Ellipse(
+                compositor.CreateEllipseGeometry().map_err(fail)?,
+            ),
+            ClipSpec::Custom(_) => ClipGeometry::Path(
+                compositor.CreatePathGeometry().map_err(fail)?,
+            ),
+        };
+        let clip = match &geometry {
+            ClipGeometry::Rounded(g) => compositor
+                .CreateGeometricClipWithGeometry(g)
+                .map_err(fail)?,
+            ClipGeometry::Ellipse(g) => compositor
+                .CreateGeometricClipWithGeometry(g)
+                .map_err(fail)?,
+            ClipGeometry::Path(g) => compositor
+                .CreateGeometricClipWithGeometry(g)
+                .map_err(fail)?,
+        };
+        let d2d_factory: ID2D1Factory =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
+                .map_err(fail)?;
 
         let blur_sprite = compositor.CreateSpriteVisual().map_err(fail)?;
         blur_sprite
@@ -259,7 +333,9 @@ impl AcrylicEngine {
             tint_sprite,
             content_sprite: None,
             _content_brush: None,
-            shape,
+            spec,
+            geometry,
+            d2d_factory,
             _clip: clip,
             root,
             _brush: brush,
@@ -269,14 +345,20 @@ impl AcrylicEngine {
             _queue: queue,
             hwnd,
         };
-        engine.place(radius, width, height)?;
+        engine.place(width, height)?;
         Ok(engine)
+    }
+
+    /// The shape spec this engine was built for (shape changes rebuild
+    /// the engine; see refresh_acrylic in the caller).
+    pub fn spec(&self) -> &ClipSpec {
+        &self.spec
     }
 
     /// Fits the backdrop layers to a new corner radius and window size
     /// (physical pixels).
-    pub fn resize(&self, radius: f32, width: u32, height: u32) -> Result<(), String> {
-        self.place(radius, width, height)
+    pub fn resize(&self, width: u32, height: u32) -> Result<(), String> {
+        self.place(width, height)
     }
 
     /// Puts the window's content (a DXGI swapchain presented by the
@@ -333,7 +415,7 @@ impl AcrylicEngine {
         }
     }
 
-    fn place(&self, radius: f32, width: u32, height: u32) -> Result<(), String> {
+    fn place(&self, width: u32, height: u32) -> Result<(), String> {
         let fail = |e: windows::core::Error| e.to_string();
         let size = Vector2 { X: width as f32, Y: height as f32 };
         self.root.SetSize(size).map_err(fail)?;
@@ -346,10 +428,33 @@ impl AcrylicEngine {
         if let Some(sprite) = &self.content_sprite {
             sprite.SetSize(size).map_err(fail)?;
         }
-        self.shape.SetSize(size).map_err(fail)?;
-        self.shape
-            .SetCornerRadius(Vector2 { X: radius.max(0.0), Y: radius.max(0.0) })
-            .map_err(fail)?;
+        match (&self.spec, &self.geometry) {
+            (ClipSpec::Rounded(radius), ClipGeometry::Rounded(g)) => {
+                g.SetSize(size).map_err(fail)?;
+                g.SetCornerRadius(Vector2 {
+                    X: radius.max(0.0),
+                    Y: radius.max(0.0),
+                })
+                .map_err(fail)?;
+            }
+            (ClipSpec::Ellipse, ClipGeometry::Ellipse(g)) => {
+                g.SetCenter(Vector2 {
+                    X: width as f32 / 2.0,
+                    Y: height as f32 / 2.0,
+                })
+                .map_err(fail)?;
+                g.SetRadius(Vector2 {
+                    X: width as f32 / 2.0,
+                    Y: height as f32 / 2.0,
+                })
+                .map_err(fail)?;
+            }
+            (ClipSpec::Custom(points), ClipGeometry::Path(g)) => {
+                let path = build_path(&self.d2d_factory, points, width, height)?;
+                g.SetPath(&path).map_err(fail)?;
+            }
+            _ => {}
+        }
         Ok(())
     }
 }
