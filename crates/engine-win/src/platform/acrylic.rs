@@ -267,6 +267,10 @@ unsafe fn set_host_backdrop(hwnd: HWND, on: bool) {
 /// Which window shape the backdrop clip must reproduce.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipSpec {
+    /// Plain rectangle: sprites full-bleed, no clip, no mask. Rect
+    /// windows with acrylic get the same engine treatment (user tint/
+    /// blur knobs) with DWM as the attach-failure fallback.
+    Rect,
     Rounded(f32),
     Ellipse,
     /// Normalized (0..=1) polygon points; covers custom shapes and
@@ -502,6 +506,10 @@ impl AcrylicEngine {
         let blur_for_sprite: CompositionBrush;
         let tint_for_sprite: CompositionBrush;
         match &spec {
+            ClipSpec::Rect => {
+                blur_for_sprite = brush.cast::<CompositionBrush>().map_err(fail)?;
+                tint_for_sprite = tint_brush.cast::<CompositionBrush>().map_err(fail)?;
+            }
             ClipSpec::Rounded(_) => {
                 let g = compositor
                     .CreateRoundedRectangleGeometry()
