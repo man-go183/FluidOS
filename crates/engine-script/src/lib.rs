@@ -644,8 +644,14 @@ fn parse_options(opts: &Object) -> Result<WindowOptions, String> {
     if let Some(backdrop) = get_opt::<String>(opts, "backdrop")? {
         options.backdrop = Some(backdrop_kind_from_str(&backdrop)?);
     }
-    if let Some(blur) = get_opt::<f32>(opts, "blur")? {
-        options.blur = blur.max(0.0);
+    if let Some(tx) = get_opt::<f32>(opts, "transformX")? {
+        options.transform_x = tx;
+    }
+    if let Some(ty) = get_opt::<f32>(opts, "transformY")? {
+        options.transform_y = ty;
+    }
+    if let Some(ts) = get_opt::<f32>(opts, "transformScale")? {
+        options.transform_scale = ts;
     }
     // Monitor placement: `monitor` is an index into
     // Engine.system.displays() order, or "primary". Given x/y are
@@ -1010,12 +1016,12 @@ fn make_window_handle<'js>(
         )?,
     )?;
     obj.set(
-        "setBlur",
+        "setTransform",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, amount: f32| -> Result<(), Error> {
-                engine_win::set_window_blur(id, amount.max(0.0))
-                    .map_err(|e| js_err(&ctx, &format!("setBlur failed: {e}")))
+            move |ctx: Ctx<'_>, x: f32, y: f32, scale: f32| -> Result<(), Error> {
+                engine_win::set_window_transform(id, x, y, scale)
+                    .map_err(|e| js_err(&ctx, &format!("setTransform failed: {e}")))
             },
         )?,
     )?;
