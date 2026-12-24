@@ -2389,7 +2389,7 @@ impl Supervisor {
                     let req_id = self.ix_seq;
                     self.ix_pending.insert(
                         req_id,
-                        IxPending {
+                        ix::IxPending {
                             sender: from_instance.to_string(),
                             sender_corr: corr.unwrap(),
                             responders: targets.iter().cloned().collect(),
