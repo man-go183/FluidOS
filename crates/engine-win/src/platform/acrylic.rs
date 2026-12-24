@@ -188,21 +188,39 @@ fn build_path(
         x: p.0 * width as f32,
         y: p.1 * height as f32,
     };
-    let geometry: ID2D1PathGeometry =
-        unsafe { factory.CreatePathGeometry() }.map_err(|e| format!("path sink: CreatePathGeometry failed: {e}"))?;
-    let sink = unsafe { geometry.Open() }.map_err(|e| format!("path sink: Open failed: {e}"))?;
-    unsafe {
-        sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
-        for p in &points[1..] {
-            sink.AddLine(pt(p));
+    // Fills a fresh path geometry from `factory` and casts it to
+    // IGeometrySource2D. The cast is the fragile step: not every D2D
+    // geometry object exposes the interface (observed E_NOINTERFACE
+    // from a single-threaded factory), so callers retry multi-threaded.
+    let make_source =
+        |factory: &ID2D1Factory, label: &str| -> Result<IGeometrySource2D, String> {
+            let geometry: ID2D1PathGeometry = unsafe { factory.CreatePathGeometry() }
+                .map_err(|e| format!("path sink ({label}): CreatePathGeometry failed: {e}"))?;
+            let sink = unsafe { geometry.Open() }
+                .map_err(|e| format!("path sink ({label}): Open failed: {e}"))?;
+            unsafe {
+                sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
+                for p in &points[1..] {
+                    sink.AddLine(pt(p));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink.Close().map_err(|e| format!("path sink ({label}): Close failed: {e}"))?;
+            }
+            drop(sink);
+            geometry
+                .cast()
+                .map_err(|e| format!("path sink ({label}): ID2D1PathGeometry -> IGeometrySource2D cast failed: {e}"))
+        };
+    let source = match make_source(factory, "single-threaded factory") {
+        Ok(s) => s,
+        Err(first) => {
+            tracing::warn!(error = %first, "path sink: first cast attempt failed, retrying with multi-threaded factory");
+            let multi: ID2D1Factory =
+                unsafe { D2D1CreateFactory(windows::Win32::Graphics::Direct2D::D2D1_FACTORY_TYPE_MULTI_THREADED, None) }
+                    .map_err(|e| format!("path sink: multi-threaded D2D1CreateFactory failed: {e}"))?;
+            make_source(&multi, "multi-threaded factory")?
         }
-        sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close().map_err(|e| format!("path sink: Close failed: {e}"))?;
-    }
-    drop(sink);
-    let source: IGeometrySource2D = geometry
-        .cast()
-        .map_err(|e| format!("path sink: ID2D1PathGeometry -> IGeometrySource2D cast failed: {e}"))?;
+    };
     CompositionPath::Create(&source).map_err(|e| format!("path sink: CompositionPath::Create failed: {e}"))
 }
 
