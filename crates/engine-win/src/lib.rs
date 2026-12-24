@@ -1563,7 +1563,7 @@ mod platform {
                 }
             }
         } else if want_spec.is_some() {
-            if let Some(engine) = &state.acrylic {
+            if let Some(engine) = &mut state.acrylic {
                 if let Err(e) = engine.resize(state.width, state.height) {
                     tracing::warn!(window_id = state.id.0, error = %e, "acrylic resize failed");
                 }
@@ -1774,7 +1774,7 @@ mod platform {
                 state.options.width = width as i32;
                 state.options.height = height as i32;
                 let active = state.acrylic.is_some();
-                if let Some(engine) = &state.acrylic {
+                if let Some(engine) = &mut state.acrylic {
                     if let Err(e) = engine.resize(width, height) {
                         tracing::warn!(error = %e, "acrylic resize failed");
                     }
