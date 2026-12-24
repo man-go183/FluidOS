@@ -746,9 +746,7 @@ impl AcrylicEngine {
                     None,
                 )
                 .map_err(|e| format!("mask: white brush create failed: {e}"))?;
-            target
-                .FillGeometry(&geometry, &white, &white)
-                .map_err(|e| format!("mask: FillGeometry failed: {e}"))?;
+            target.FillGeometry(&geometry, &white, &white);
             target
                 .EndDraw(None, None)
                 .map_err(|e| format!("mask: EndDraw failed: {e}"))?;
