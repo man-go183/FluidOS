@@ -34,10 +34,10 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, IDXGIFactory2, IDXGISwapChain1,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
@@ -332,7 +332,7 @@ fn create_mask_swapchain(
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
             windows::Win32::Graphics::Direct3D11::D3D11_CREATE_DEVICE_FLAG(0x20),
-            Some(&[windows::Win32::Graphics::Direct3D11::D3D_FEATURE_LEVEL_11_0]),
+            Some(&[windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0]),
             windows::Win32::Graphics::Direct3D11::D3D11_SDK_VERSION,
             Some(&mut device_opt),
             None,
@@ -746,7 +746,9 @@ impl AcrylicEngine {
                     None,
                 )
                 .map_err(|e| format!("mask: white brush create failed: {e}"))?;
-            target.FillGeometry(&geometry, &white);
+            target
+                .FillGeometry(&geometry, &white, &white)
+                .map_err(|e| format!("mask: FillGeometry failed: {e}"))?;
             target
                 .EndDraw(None, None)
                 .map_err(|e| format!("mask: EndDraw failed: {e}"))?;
