@@ -15,6 +15,7 @@
 //! (including what Esc means — the engine never force-closes on Esc).
 
 mod diagnostics;
+mod ix;
 mod sandbox;
 mod webedit;
 
@@ -838,18 +839,6 @@ enum ChildEvent {
     InterExp(String, String),
 }
 
-/// One in-flight inter-experience request, keyed by supervisor id.
-struct IxPending {
-    /// Requesting instance name (Running.name).
-    sender: String,
-    /// Sender-side correlation id (JS pending map key).
-    sender_corr: u64,
-    /// Instances the request was delivered to; first response wins,
-    /// entry dies when empty (all responders gone) or on deadline.
-    responders: std::collections::HashSet<String>,
-    deadline: Instant,
-}
-
 #[derive(Debug, Clone)]
 struct Hit {
     entry: usize,
@@ -952,7 +941,7 @@ struct Supervisor {
     scan_cache_mtime: Option<std::time::SystemTime>,
     scan_cache_caps: Vec<String>,
     /// In-flight inter-experience requests by supervisor id.
-    ix_pending: std::collections::HashMap<u64, IxPending>,
+    ix_pending: std::collections::HashMap<u64, ix::IxPending>,
     /// Supervisor-side inter-experience request id counter.
     ix_seq: u64,
 }
@@ -2229,10 +2218,7 @@ impl Supervisor {
     // first response wins, 15s deadline backstop.
 
     fn ix_now_ms() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+        ix::ix_now_ms()
     }
 
     fn ix_folder_of(&self, index: usize) -> String {
@@ -2240,18 +2226,27 @@ impl Supervisor {
     }
 
     fn ix_write_to(&self, instance: &str, envelope: &serde_json::Value) {
-        if let Some(index) = self.running_by_name(instance) {
-            let handle = self.running[index].pipe_handle;
-            if handle != 0 {
-                let line = format!(
-                    "IX {}\n",
-                    serde_json::to_string(envelope).unwrap_or_default()
-                );
-                let _ = pipe_write(
-                    windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void),
-                    line.as_bytes(),
-                );
-            }
+        let kind = envelope.get("t").and_then(|v| v.as_str()).unwrap_or("?");
+        let Some(index) = self.running_by_name(instance) else {
+            tracing::warn!(experience = %instance, kind = %kind, "inter-experience write skipped: instance not running");
+            return;
+        };
+        let handle = self.running[index].pipe_handle;
+        if handle == 0 {
+            tracing::warn!(experience = %instance, kind = %kind, "inter-experience write skipped: no pipe handle");
+            return;
+        }
+        let line = format!(
+            "IX {}\n",
+            serde_json::to_string(envelope).unwrap_or_default()
+        );
+        if !pipe_write(
+            windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void),
+            line.as_bytes(),
+        ) {
+            tracing::warn!(experience = %instance, kind = %kind, bytes = line.len(), "inter-experience pipe write failed; message lost");
+        } else {
+            tracing::debug!(experience = %instance, kind = %kind, bytes = line.len(), "inter-experience message written to runtime");
         }
     }
 
@@ -2267,30 +2262,12 @@ impl Supervisor {
     }
 
     fn ix_mailbox_path(&self, folder: &str) -> PathBuf {
-        self.data_root.join(sanitize_name(folder)).join("inbox.json")
+        ix::mailbox_path(&self.data_root, folder)
     }
 
     fn ix_mailbox_append(&self, folder: &str, envelope: serde_json::Value) -> bool {
         let path = self.ix_mailbox_path(folder);
-        let mut items: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
-        if items.len() >= 100 {
-            tracing::warn!(experience = %folder, "inter-experience mailbox full (100); message dropped");
-            return false;
-        }
-        items.push(envelope);
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        match std::fs::write(&path, serde_json::to_string(&items).unwrap_or_default()) {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(experience = %folder, error = %e, "inter-experience mailbox write failed; message dropped");
-                false
-            }
-        }
+        ix::mailbox_append(&path, folder, envelope)
     }
 
     fn ix_drain_mailbox(&mut self, instance: &str) {
@@ -2299,28 +2276,24 @@ impl Supervisor {
         let path = self.ix_mailbox_path(&folder);
         if self.ix_messaging_denied(&folder) {
             // Permission off: queued mail is dropped, not held.
-            let _ = std::fs::remove_file(&path);
+            ix::mailbox_clear(&path);
             return;
         }
-        let items: Vec<serde_json::Value> = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
+        let items = ix::mailbox_load(&path);
         if items.is_empty() {
             return;
         }
         for env in &items {
             self.ix_write_to(
                 instance,
-                &serde_json::json!({
-                    "t": "deliver",
-                    "from": env.get("from").cloned().unwrap_or(serde_json::Value::Null),
-                    "at": env.get("at").cloned().unwrap_or(serde_json::Value::Null),
-                    "data": env.get("data").cloned().unwrap_or(serde_json::Value::Null),
-                }),
+                &ix::deliver_envelope(
+                    env.get("from").cloned().unwrap_or(serde_json::Value::Null),
+                    env.get("at").cloned().unwrap_or(serde_json::Value::Null),
+                    env.get("data").cloned().unwrap_or(serde_json::Value::Null),
+                ),
             );
         }
-        let _ = std::fs::remove_file(&path);
+        ix::mailbox_clear(&path);
         tracing::info!(experience = %instance, folder = %folder, count = items.len(), "delivered queued inter-experience messages");
     }
 
@@ -2359,7 +2332,7 @@ impl Supervisor {
         let t = obj.get("t").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let corr = obj.get("corr").and_then(|v| v.as_u64());
         let data = obj.get("data").cloned().unwrap_or(serde_json::Value::Null);
-        if serde_json::to_string(&data).map(|s| s.len()).unwrap_or(0) > 65_536 {
+        if ix::payload_too_large(&data) {
             tracing::warn!(experience = %from_instance, kind = %t, "oversize inter-experience payload dropped");
             if let Some(c) = corr {
                 self.ix_reject(from_instance, c, "message too large (max 64 KiB)");
@@ -2410,6 +2383,7 @@ impl Supervisor {
                     }
                     return;
                 }
+                tracing::debug!(experience = %from_instance, folder = %sender_folder, kind = %t, to = %to, targets = targets.len(), "inter-experience message routed");
                 if is_request {
                     self.ix_seq += 1;
                     let req_id = self.ix_seq;
@@ -2419,7 +2393,7 @@ impl Supervisor {
                             sender: from_instance.to_string(),
                             sender_corr: corr.unwrap(),
                             responders: targets.iter().cloned().collect(),
-                            deadline: Instant::now() + Duration::from_secs(15),
+                            deadline: ix::ix_deadline(),
                         },
                     );
                     for target in &targets {
@@ -2438,6 +2412,7 @@ impl Supervisor {
                 }
             }
             "broadcast" => {
+                tracing::debug!(experience = %from_instance, folder = %sender_folder, running = self.running.len(), "inter-experience broadcast routed");
                 let names: Vec<String> = self.running.iter().map(|r| r.name.clone()).collect();
                 for name in names {
                     if name == from_instance {
