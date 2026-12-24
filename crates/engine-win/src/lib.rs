@@ -932,36 +932,38 @@ mod platform {
     }
 
     fn apply_shape(hwnd: HWND, options: &WindowOptions, width: u32, height: u32) {
+        // The region is the shape dilated by 1px on every side. The
+        // composition clip/mask edge is anti-aliased with a ~1px
+        // blended fringe just OUTSIDE the nominal shape boundary; an
+        // exact-fit region hard-cuts that fringe off (staircase
+        // edges). Dilating by 1px lets the fringe display (smooth
+        // edge) while everything beyond — rectangle corners included —
+        // stays excluded and click-through. Cost: the outermost 1px
+        // ring is clickable instead of pass-through.
         unsafe {
             match &options.shape {
                 WindowShape::Rectangle => {
                     SetWindowRgn(hwnd, None, true);
                 }
                 WindowShape::Rounded { radius } => {
-                    let diameter = (((*radius) * 2.0).ceil() as i32).max(1);
+                    let diameter = (((*radius) * 2.0).ceil() as i32).max(1) + 2;
                     let region = CreateRoundRectRgn(
-                        0,
-                        0,
-                        width as i32 + 1,
-                        height as i32 + 1,
+                        -1,
+                        -1,
+                        width as i32 + 2,
+                        height as i32 + 2,
                         diameter,
                         diameter,
                     );
                     SetWindowRgn(hwnd, region, true);
                 }
                 WindowShape::Ellipse => {
-                    let region = CreateEllipticRgn(0, 0, width as i32 + 1, height as i32 + 1);
+                    let region = CreateEllipticRgn(-1, -1, width as i32 + 2, height as i32 + 2);
                     SetWindowRgn(hwnd, region, true);
                 }
                 WindowShape::Custom(points) => {
                     if points.len() >= 3 {
-                        let pts: Vec<POINT> = points
-                            .iter()
-                            .map(|(fx, fy)| POINT {
-                                x: (fx * width as f32).round() as i32,
-                                y: (fy * height as f32).round() as i32,
-                            })
-                            .collect();
+                        let pts = dilate_polygon(points, width, height);
                         let region = CreatePolygonRgn(&pts, WINDING);
                         SetWindowRgn(hwnd, region, true);
                     } else {
@@ -970,6 +972,66 @@ mod platform {
                 }
             }
         }
+    }
+
+    /// Polygon points (normalized) expanded outward by 1px: each edge
+    /// is offset along its outward normal (away from the centroid) and
+    /// adjacent offset edges are intersected at the new vertices.
+    /// Miter displacement is clamped to 3px so acute corners cannot
+    /// spike. See apply_shape for why the region is dilated.
+    fn dilate_polygon(points: &[(f32, f32)], width: u32, height: u32) -> Vec<POINT> {
+        let px: Vec<(f32, f32)> = points
+            .iter()
+            .map(|(fx, fy)| (*fx * width as f32, *fy * height as f32))
+            .collect();
+        let n = px.len();
+        let cen = (
+            px.iter().map(|p| p.0).sum::<f32>() / n as f32,
+            px.iter().map(|p| p.1).sum::<f32>() / n as f32,
+        );
+        let mut normals: Vec<(f32, f32)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = px[i];
+            let b = px[(i + 1) % n];
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let len = (dx * dx + dy * dy).sqrt().max(1e-6);
+            let (mut nx, mut ny) = (-dy / len, dx / len);
+            let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            if (mid.0 - cen.0) * nx + (mid.1 - cen.1) * ny < 0.0 {
+                nx = -nx;
+                ny = -ny;
+            }
+            normals.push((nx, ny));
+        }
+        let mut out: Vec<POINT> = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = (i + n - 1) % n;
+            let (p1, n1) = (px[prev], normals[prev]);
+            let (p2, n2) = (px[i], normals[i]);
+            let d1 = (-n1.1, n1.0);
+            let d2 = (-n2.1, n2.0);
+            let a1 = (p1.0 + n1.0, p1.1 + n1.1);
+            let a2 = (p2.0 + n2.0, p2.1 + n2.1);
+            let denom = d1.0 * d2.1 - d1.1 * d2.0;
+            let mut v = if denom.abs() > 1e-9 {
+                let t = ((a2.0 - a1.0) * d2.1 - (a2.1 - a1.1) * d2.0) / denom;
+                (a1.0 + d1.0 * t, a1.1 + d1.1 * t)
+            } else {
+                (px[i].0 + n1.0 + n2.0, px[i].1 + n1.1 + n2.1)
+            };
+            // Clamp miter spikes at acute corners.
+            let disp = (v.0 - px[i].0, v.1 - px[i].1);
+            let dlen = (disp.0 * disp.0 + disp.1 * disp.1).sqrt();
+            if dlen > 3.0 {
+                let s = 3.0 / dlen;
+                v = (px[i].0 + disp.0 * s, px[i].1 + disp.1 * s);
+            }
+            out.push(POINT {
+                x: v.0.round() as i32,
+                y: v.1.round() as i32,
+            });
+        }
+        out
     }
 
     // Win10 acrylic: SetWindowCompositionAttribute (undocumented user32
