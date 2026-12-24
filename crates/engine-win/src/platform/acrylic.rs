@@ -21,12 +21,13 @@ use windows::System::DispatcherQueueController;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
     CompositionBrush, CompositionColorBrush, CompositionEffectBrush, CompositionEffectSourceParameter,
-    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
+    CompositionRoundedRectangleGeometry, CompositionSurfaceBrush, Compositor, ContainerVisual,
+    SpriteVisual,
 };
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct2D::CLSID_D2D1GaussianBlur;
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
-use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
     IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl, GRAPHICS_EFFECT_PROPERTY_MAPPING,
     GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
@@ -157,6 +158,12 @@ pub struct AcrylicEngine {
     // Fields drop in declaration order: visuals first, compositor after.
     blur_sprite: SpriteVisual,
     tint_sprite: SpriteVisual,
+    /// The window's own content surface (a composition swapchain), drawn
+    /// above the backdrop. With WS_EX_NOREDIRECTIONBITMAP the window shows
+    /// ONLY what Composition draws into it — an HWND render target would
+    /// present to nowhere — so content must live in this tree.
+    content_sprite: Option<SpriteVisual>,
+    _content_brush: Option<CompositionSurfaceBrush>,
     shape:CompositionRoundedRectangleGeometry,
     _clip: windows::UI::Composition::CompositionGeometricClip,
     root: ContainerVisual,
@@ -250,6 +257,8 @@ impl AcrylicEngine {
         let engine = AcrylicEngine {
             blur_sprite,
             tint_sprite,
+            content_sprite: None,
+            _content_brush: None,
             shape,
             _clip: clip,
             root,
@@ -270,6 +279,60 @@ impl AcrylicEngine {
         self.place(radius, width, height)
     }
 
+    /// Puts the window's content (a DXGI swapchain presented by the
+    /// caller) into the tree, on top of the backdrop layers.
+    pub fn set_content_surface(
+        &mut self,
+        swapchain: &windows::core::IUnknown,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        let fail = |e: windows::core::Error| e.to_string();
+        let interop: ICompositorInterop = self.compositor.cast().map_err(fail)?;
+        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swapchain) }
+            .map_err(fail)?;
+        let brush = self
+            .compositor
+            .CreateSurfaceBrushWithSurface(&surface)
+            .map_err(fail)?;
+        let sprite = self.compositor.CreateSpriteVisual().map_err(fail)?;
+        sprite
+            .SetBrush(&brush.cast::<CompositionBrush>().map_err(fail)?)
+            .map_err(fail)?;
+        sprite
+            .SetSize(Vector2 { X: width as f32, Y: height as f32 })
+            .map_err(fail)?;
+        self.root
+            .Children()
+            .map_err(fail)?
+            .InsertAtTop(&sprite)
+            .map_err(fail)?;
+        self.content_sprite = Some(sprite);
+        self._content_brush = Some(brush);
+        Ok(())
+    }
+
+    /// Removes the content surface (its swapchain is being recreated).
+    pub fn clear_content(&mut self) {
+        self.content_sprite = None;
+        self._content_brush = None;
+    }
+
+    /// Moves/scales the content sprite (the Slide transform for acrylic
+    /// windows; the backdrop stays put).
+    pub fn set_content_transform(&self, x: f32, y: f32, scale: f32) {
+        if let Some(sprite) = &self.content_sprite {
+            let s = if scale > 0.0 { scale } else { 1.0 };
+            let m = windows::Foundation::Numerics::Matrix4x4 {
+                M11: s, M12: 0.0, M13: 0.0, M14: 0.0,
+                M21: 0.0, M22: s, M23: 0.0, M24: 0.0,
+                M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0,
+                M41: x, M42: y, M43: 0.0, M44: 1.0,
+            };
+            let _ = sprite.SetTransform(m);
+        }
+    }
+
     fn place(&self, radius: f32, width: u32, height: u32) -> Result<(), String> {
         let fail = |e: windows::core::Error| e.to_string();
         let size = Vector2 { X: width as f32, Y: height as f32 };
@@ -279,6 +342,9 @@ impl AcrylicEngine {
             sprite
                 .SetOffset(Vector3 { X: 0.0, Y: 0.0, Z: 0.0 })
                 .map_err(fail)?;
+        }
+        if let Some(sprite) = &self.content_sprite {
+            sprite.SetSize(size).map_err(fail)?;
         }
         self.shape.SetSize(size).map_err(fail)?;
         self.shape
