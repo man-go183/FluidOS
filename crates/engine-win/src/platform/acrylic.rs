@@ -740,9 +740,13 @@ impl AcrylicEngine {
             }
             self.mask_size = (width, height);
         }
-        let geometry = build_d2d_path(&self.d2d_factory, points, width, height)?;
         let target = super::dcomp_render_target(&swapchain, &self.d2d_factory)
             .map_err(|e| format!("mask: render target: {e}"))?;
+        // Build the path from the TARGET's factory, not ours: D2D
+        // rejects geometry/brushes from a different factory at EndDraw
+        // (0x88990018, observed). Same-factory is unconditional here.
+        let target_factory = unsafe { target.GetFactory() };
+        let geometry = build_d2d_path(&target_factory, points, width, height)?;
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
@@ -752,7 +756,14 @@ impl AcrylicEngine {
                     None,
                 )
                 .map_err(|e| format!("mask: white brush create failed: {e}"))?;
-            target.FillGeometry(&geometry, &white, &white);
+            // ID2D1RenderTarget::FillGeometry explicitly (UFCS): plain
+            // method syntax resolves to ID2D1DeviceContext::FillGeometry
+            // returning (), which is the wrong vtable slot on this
+            // CreateDxgiSurfaceRenderTarget object.
+            windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::FillGeometry(
+                &target, &geometry, &white, &white,
+            )
+            .map_err(|e| format!("mask: FillGeometry failed: {e}"))?;
             target
                 .EndDraw(None, None)
                 .map_err(|e| format!("mask: EndDraw failed: {e}"))?;
