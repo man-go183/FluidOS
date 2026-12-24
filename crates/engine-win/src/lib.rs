@@ -931,39 +931,54 @@ mod platform {
         }
     }
 
-    fn apply_shape(hwnd: HWND, options: &WindowOptions, width: u32, height: u32) {
-        // The region is the shape dilated by 1px on every side. The
-        // composition clip/mask edge is anti-aliased with a ~1px
-        // blended fringe just OUTSIDE the nominal shape boundary; an
+    fn apply_shape(hwnd: HWND, options: &WindowOptions, width: u32, height: u32, dilate: bool) {
+        // With `dilate`, the region is the shape grown by 1px on every
+        // side. The composition clip/mask edge is anti-aliased with a
+        // ~1px blended fringe just OUTSIDE the nominal boundary; an
         // exact-fit region hard-cuts that fringe off (staircase
-        // edges). Dilating by 1px lets the fringe display (smooth
-        // edge) while everything beyond — rectangle corners included —
-        // stays excluded and click-through. Cost: the outermost 1px
-        // ring is clickable instead of pass-through.
+        // edges). Dilating lets the fringe display (smooth edge) while
+        // everything beyond — rectangle corners included — stays
+        // excluded and click-through. Cost: the outermost 1px ring is
+        // clickable instead of pass-through. Dilation is ONLY correct
+        // when the composition acrylic engine owns the edge: HWND and
+        // DWM-fallback rendering have no fringe, and the extra band
+        // would show their bare surface (white ring).
+        let d: i32 = if dilate { 1 } else { 0 };
         unsafe {
             match &options.shape {
                 WindowShape::Rectangle => {
                     SetWindowRgn(hwnd, None, true);
                 }
                 WindowShape::Rounded { radius } => {
-                    let diameter = (((*radius) * 2.0).ceil() as i32).max(1) + 2;
+                    let diameter = (((*radius) * 2.0).ceil() as i32).max(1) + 2 * d;
                     let region = CreateRoundRectRgn(
-                        -1,
-                        -1,
-                        width as i32 + 2,
-                        height as i32 + 2,
+                        -d,
+                        -d,
+                        width as i32 + 1 + d,
+                        height as i32 + 1 + d,
                         diameter,
                         diameter,
                     );
                     SetWindowRgn(hwnd, region, true);
                 }
                 WindowShape::Ellipse => {
-                    let region = CreateEllipticRgn(-1, -1, width as i32 + 2, height as i32 + 2);
+                    let region =
+                        CreateEllipticRgn(-d, -d, width as i32 + 1 + d, height as i32 + 1 + d);
                     SetWindowRgn(hwnd, region, true);
                 }
                 WindowShape::Custom(points) => {
                     if points.len() >= 3 {
-                        let pts = dilate_polygon(points, width, height);
+                        let pts = if dilate {
+                            dilate_polygon(points, width, height)
+                        } else {
+                            points
+                                .iter()
+                                .map(|(fx, fy)| POINT {
+                                    x: (fx * width as f32).round() as i32,
+                                    y: (fy * height as f32).round() as i32,
+                                })
+                                .collect()
+                        };
                         let region = CreatePolygonRgn(&pts, WINDING);
                         SetWindowRgn(hwnd, region, true);
                     } else {
@@ -1297,10 +1312,13 @@ mod platform {
             if needs_layered {
                 ex_style |= WS_EX_LAYERED;
             }
-            // Windows that may host a Composition backdrop (any backdrop
-            // material, or a non-rect shape) must not carry a legacy
-            // redirection bitmap: it shows as white outside the shape.
-            if options.backdrop.is_some() || !matches!(options.shape, WindowShape::Rectangle) {
+            // Only windows whose presentation Composition will own may
+            // carry WS_EX_NOREDIRECTIONBITMAP: shaped-acrylic windows
+            // (composition tree) or the DComp backend. HWND-backend
+            // windows MUST keep their redirection bitmap, otherwise the
+            // HWND target draws to a surface DWM never displays (window
+            // shows the default white rect with content behind it).
+            if shaped_acrylic_wanted(options) || dcomp_wanted() {
                 ex_style |= WS_EX_NOREDIRECTIONBITMAP;
             }
             if options.click_through {
@@ -1368,7 +1386,7 @@ mod platform {
             // bounds: no transparent rectangle corners, clicks outside
             // the shape pass through), whether or not the Composition
             // acrylic engine supplies the backdrop inside it.
-            apply_shape(hwnd, options, state_width(id), state_height(id));
+            apply_shape(hwnd, options, state_width(id), state_height(id), acrylic_on);
             if !acrylic_on {
                 if let Some(backdrop) = options.backdrop {
                     if let Err(e) = apply_backdrop(hwnd, backdrop) {
@@ -1647,7 +1665,7 @@ mod platform {
                 // acrylic active it clips the Composition presentation
                 // to the exact shape; without it, it is the shape.
                 let options = state.options.clone();
-                apply_shape(hwnd, &options, state.width, state.height);
+                apply_shape(hwnd, &options, state.width, state.height, state.acrylic.is_some());
             }
         });
         unsafe {
@@ -1855,7 +1873,7 @@ mod platform {
         });
         if let Some(options) = options {
             // Region tracks the new size even with acrylic active.
-            apply_shape(hwnd, &options, width, height);
+            apply_shape(hwnd, &options, width, height, acrylic_active);
             if let Some(target) = hwnd_target {
                 let _ = unsafe { target.Resize(&D2D_SIZE_U { width, height }) };
             } else if is_dcomp {
@@ -2066,7 +2084,7 @@ mod platform {
                     // Composition owned the shape/clip; restore the HWND
                     // region + DWM backdrop path for this window.
                     let options = state.options.clone();
-                    apply_shape(state.hwnd, &options, state.width, state.height);
+                    apply_shape(state.hwnd, &options, state.width, state.height, false);
                     if let Some(kind) = options.backdrop {
                         if let Err(be) = apply_backdrop(state.hwnd, kind) {
                             tracing::warn!(window_id = state.id.0, error = %be, "DWM backdrop restore after acrylic detach failed");
