@@ -396,6 +396,12 @@ fn scan_requested_capabilities(script_path: &Path) -> Vec<String> {
         ("Engine.download", "network"),
         ("Engine.webSocket", "network"),
         ("Engine.setAlive", "headless"),
+        ("Engine.send", "messaging"),
+        ("Engine.broadcast", "messaging"),
+        ("Engine.request", "messaging"),
+        ("Engine.onMessage", "messaging"),
+        ("Engine.onRequest", "messaging"),
+        ("Engine.listExperiences", "messaging"),
         ("registerHotKey", "hotkeys"),
         ("unregisterHotKey", "hotkeys"),
     ] {
@@ -826,6 +832,22 @@ enum ChildEvent {
     Stats(String, f64, f64, f64, f64),
     /// Runtime is staying alive headless after its last window closed.
     Headless(String),
+    /// Runtime HELLO authenticated on the up-pipe (mailbox drain point).
+    Hello(String),
+    /// Inter-experience envelope (instance name, raw JSON after "IX ").
+    InterExp(String, String),
+}
+
+/// One in-flight inter-experience request, keyed by supervisor id.
+struct IxPending {
+    /// Requesting instance name (Running.name).
+    sender: String,
+    /// Sender-side correlation id (JS pending map key).
+    sender_corr: u64,
+    /// Instances the request was delivered to; first response wins,
+    /// entry dies when empty (all responders gone) or on deadline.
+    responders: std::collections::HashSet<String>,
+    deadline: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -929,6 +951,10 @@ struct Supervisor {
     scan_cache_path: PathBuf,
     scan_cache_mtime: Option<std::time::SystemTime>,
     scan_cache_caps: Vec<String>,
+    /// In-flight inter-experience requests by supervisor id.
+    ix_pending: std::collections::HashMap<u64, IxPending>,
+    /// Supervisor-side inter-experience request id counter.
+    ix_seq: u64,
 }
 
 thread_local! {
@@ -987,7 +1013,7 @@ const ROW_H: f32 = 58.0;
 /// engine-script's require_permission capability strings. The toggles
 /// (data/<experience>/permissions.json) are the single permission store:
 /// a capability runs only while its toggle is on for that experience.
-const CAPABILITIES: [(&str, &str); 19] = [
+const CAPABILITIES: [(&str, &str); 20] = [
     ("battery", "Battery"),
     ("volume", "Volume"),
     ("media", "Media keys"),
@@ -1007,6 +1033,7 @@ const CAPABILITIES: [(&str, &str); 19] = [
     ("wifi", "Wi-Fi"),
     ("devices", "Devices"),
     ("headless", "Headless"),
+    ("messaging", "Messaging"),
 ];
 
 /// Size-cap ladders (MiB) for the network limits: global Settings
@@ -1786,6 +1813,7 @@ impl Supervisor {
                 let mut buffer = [0u8; 4096];
                 let mut leftover = String::new();
                 let mut authed = false;
+                let mut hello_sent = false;
                 let mut logged_pong = false;
                 loop {
                     let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
@@ -1799,6 +1827,20 @@ impl Supervisor {
                         if let Some(rest) = trimmed.strip_prefix("HELLO") {
                             authed = rest.split_whitespace().last() == Some(expected_token.as_str());
                             tracing::info!(experience = %line_name, authed, "runtime HELLO received");
+                            if authed && !hello_sent {
+                                hello_sent = true;
+                                let _ = tx.send(ChildEvent::Hello(line_name.clone()));
+                            }
+                        } else if authed && trimmed.starts_with("IX ") {
+                            // Inter-experience envelope (JSON). The
+                            // supervisor routes it in the main loop;
+                            // oversize lines are dropped here.
+                            if trimmed.len() > 1_048_576 {
+                                tracing::warn!(experience = %line_name, len = trimmed.len(), "oversize inter-experience line dropped");
+                            } else {
+                                let rest = &trimmed[3..];
+                                let _ = tx.send(ChildEvent::InterExp(line_name.clone(), rest.to_string()));
+                            }
                         } else if let Some(rest) = trimmed.strip_prefix("STATS") {
                             // frame_ms fps js_last_ms js_max_ms
                             let nums: Vec<f64> = rest
@@ -1861,6 +1903,7 @@ impl Supervisor {
     fn stop(&mut self, name: &str) {
         if let Some(index) = self.running_by_name(name) {
             let mut running = self.running.remove(index);
+            self.ix_fail_instance(name);
             // Ask politely first: STOP on the down-pipe makes the child
             // exit(0) itself. Hard-kill only if it ignores us (~1.5s).
             let mut exited = running.pipe_handle == 0;
@@ -2096,6 +2139,12 @@ impl Supervisor {
                         }
                     }
                 }
+                ChildEvent::Hello(name) => {
+                    self.ix_drain_mailbox(&name);
+                }
+                ChildEvent::InterExp(name, payload) => {
+                    self.handle_ix(&name, &payload);
+                }
             }
         }
         let mut i = 0;
@@ -2109,6 +2158,7 @@ impl Supervisor {
                     self.capture_diagnostics("exit-nonzero", Some(&name));
                 }
                 let running = self.running.remove(i);
+                self.ix_fail_instance(&name);
                 running.proc.close();
                 close_handle_usize(running.pipe_handle);
                 let code_text = if code >= 0 {
@@ -2133,6 +2183,23 @@ impl Supervisor {
                 i += 1;
             }
         }
+        // Inter-experience request deadlines (supervisor backstop;
+        // the sender's JS timer usually fires first).
+        {
+            let now = Instant::now();
+            let expired: Vec<u64> = self
+                .ix_pending
+                .iter()
+                .filter(|(_, p)| now >= p.deadline)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in expired {
+                if let Some(p) = self.ix_pending.remove(&id) {
+                    tracing::warn!(experience = %p.sender, "inter-experience request timed out");
+                    self.ix_reject(&p.sender, p.sender_corr, "request timed out");
+                }
+            }
+        }
         for name in stale_kills {
             // Auto-capture the hang snapshot before killing.
             self.capture_diagnostics("hang-no-heartbeat-30s", Some(&name));
@@ -2147,6 +2214,300 @@ impl Supervisor {
         if changed || self.dirty {
             self.draw();
             self.dirty = false;
+        }
+    }
+
+    // --- Inter-experience messaging (supervisor-brokered) ---
+    // Wire format: one JSON object per pipe line. Runtime -> supervisor
+    // arrives as ChildEvent::InterExp; supervisor -> runtime goes out
+    // the down-pipe as `IX <json>`. Sender identity is stamped here
+    // (instance + folder name from the registry), never trusted from
+    // the payload. Direct sends to stopped experiences are mailboxed
+    // (data/<folder>/inbox.json, cap 100) and drained on HELLO;
+    // broadcasts are ephemeral (live/headless only, no mailbox).
+    // Requests are correlations: the supervisor assigns req ids,
+    // first response wins, 15s deadline backstop.
+
+    fn ix_now_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn ix_folder_of(&self, index: usize) -> String {
+        experience_name(&self.running[index].path)
+    }
+
+    fn ix_write_to(&self, instance: &str, envelope: &serde_json::Value) {
+        if let Some(index) = self.running_by_name(instance) {
+            let handle = self.running[index].pipe_handle;
+            if handle != 0 {
+                let line = format!(
+                    "IX {}\n",
+                    serde_json::to_string(envelope).unwrap_or_default()
+                );
+                let _ = pipe_write(
+                    windows::Win32::Foundation::HANDLE(handle as *mut core::ffi::c_void),
+                    line.as_bytes(),
+                );
+            }
+        }
+    }
+
+    fn ix_reject(&self, instance: &str, corr: u64, error: &str) {
+        self.ix_write_to(
+            instance,
+            &serde_json::json!({"t": "resperr", "corr": corr, "error": error}),
+        );
+    }
+
+    fn ix_messaging_denied(&self, folder: &str) -> bool {
+        self.load_denies(folder).iter().any(|d| d == "messaging")
+    }
+
+    fn ix_mailbox_path(&self, folder: &str) -> PathBuf {
+        self.data_root.join(sanitize_name(folder)).join("inbox.json")
+    }
+
+    fn ix_mailbox_append(&self, folder: &str, envelope: serde_json::Value) -> bool {
+        let path = self.ix_mailbox_path(folder);
+        let mut items: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if items.len() >= 100 {
+            tracing::warn!(experience = %folder, "inter-experience mailbox full (100); message dropped");
+            return false;
+        }
+        items.push(envelope);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&path, serde_json::to_string(&items).unwrap_or_default()) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(experience = %folder, error = %e, "inter-experience mailbox write failed; message dropped");
+                false
+            }
+        }
+    }
+
+    fn ix_drain_mailbox(&mut self, instance: &str) {
+        let Some(index) = self.running_by_name(instance) else { return };
+        let folder = self.ix_folder_of(index);
+        let path = self.ix_mailbox_path(&folder);
+        if self.ix_messaging_denied(&folder) {
+            // Permission off: queued mail is dropped, not held.
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let items: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if items.is_empty() {
+            return;
+        }
+        for env in &items {
+            self.ix_write_to(
+                instance,
+                &serde_json::json!({
+                    "t": "deliver",
+                    "from": env.get("from").cloned().unwrap_or(serde_json::Value::Null),
+                    "at": env.get("at").cloned().unwrap_or(serde_json::Value::Null),
+                    "data": env.get("data").cloned().unwrap_or(serde_json::Value::Null),
+                }),
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        tracing::info!(experience = %instance, folder = %folder, count = items.len(), "delivered queued inter-experience messages");
+    }
+
+    /// Fail pendings involving a departing instance: requests FROM it
+    /// die silently (its pipe is gone); requests TO it get an error
+    /// response at the requester unless another responder remains.
+    fn ix_fail_instance(&mut self, instance: &str) {
+        let mut failed: Vec<(String, u64)> = Vec::new();
+        let mut remove_ids: Vec<u64> = Vec::new();
+        for (id, p) in self.ix_pending.iter_mut() {
+            if p.sender == instance {
+                remove_ids.push(*id);
+            } else if p.responders.remove(instance) && p.responders.is_empty() {
+                failed.push((p.sender.clone(), p.sender_corr));
+                remove_ids.push(*id);
+            }
+        }
+        for id in remove_ids {
+            self.ix_pending.remove(&id);
+        }
+        for (sender, corr) in failed {
+            self.ix_reject(&sender, corr, "experience stopped");
+        }
+    }
+
+    fn handle_ix(&mut self, from_instance: &str, payload: &str) {
+        let obj: serde_json::Value = match serde_json::from_str(payload) {
+            Ok(v) => v,
+            Err(_) => {
+                tracing::warn!(experience = %from_instance, "malformed inter-experience message dropped");
+                return;
+            }
+        };
+        let Some(sender_idx) = self.running_by_name(from_instance) else { return };
+        let sender_folder = self.ix_folder_of(sender_idx);
+        let t = obj.get("t").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let corr = obj.get("corr").and_then(|v| v.as_u64());
+        let data = obj.get("data").cloned().unwrap_or(serde_json::Value::Null);
+        if serde_json::to_string(&data).map(|s| s.len()).unwrap_or(0) > 65_536 {
+            tracing::warn!(experience = %from_instance, kind = %t, "oversize inter-experience payload dropped");
+            if let Some(c) = corr {
+                self.ix_reject(from_instance, c, "message too large (max 64 KiB)");
+            }
+            return;
+        }
+        if self.ix_messaging_denied(&sender_folder) {
+            tracing::warn!(experience = %from_instance, folder = %sender_folder, kind = %t, "inter-experience message dropped: sender messaging permission off");
+            if let Some(c) = corr {
+                self.ix_reject(from_instance, c, "permission 'messaging' is off for this experience");
+            }
+            return;
+        }
+        let at = Self::ix_now_ms();
+        match t.as_str() {
+            "send" | "request" => {
+                let Some(to) = obj.get("to").and_then(|v| v.as_str()).map(str::to_string) else {
+                    tracing::warn!(experience = %from_instance, "inter-experience send without target dropped");
+                    return;
+                };
+                let is_request = t == "request" && corr.is_some();
+                if self.ix_messaging_denied(&to) {
+                    tracing::warn!(experience = %to, "inter-experience message dropped: receiver messaging permission off");
+                    if is_request {
+                        self.ix_reject(from_instance, corr.unwrap(), "permission 'messaging' is off for that experience");
+                    }
+                    return;
+                }
+                let targets: Vec<String> = self
+                    .running
+                    .iter()
+                    .filter(|r| experience_name(&r.path) == to)
+                    .map(|r| r.name.clone())
+                    .collect();
+                if targets.is_empty() {
+                    if is_request {
+                        self.ix_reject(from_instance, corr.unwrap(), &format!("experience '{to}' is not running"));
+                    } else if self.entries.iter().any(|e| experience_name(&e.path) == to) {
+                        let queued = self.ix_mailbox_append(
+                            &to,
+                            serde_json::json!({"from": sender_folder, "at": at, "data": data}),
+                        );
+                        if queued {
+                            tracing::info!(experience = %from_instance, to = %to, "inter-experience message queued for stopped experience");
+                        }
+                    } else {
+                        tracing::warn!(experience = %from_instance, to = %to, "inter-experience message to unknown experience dropped");
+                    }
+                    return;
+                }
+                if is_request {
+                    self.ix_seq += 1;
+                    let req_id = self.ix_seq;
+                    self.ix_pending.insert(
+                        req_id,
+                        IxPending {
+                            sender: from_instance.to_string(),
+                            sender_corr: corr.unwrap(),
+                            responders: targets.iter().cloned().collect(),
+                            deadline: Instant::now() + Duration::from_secs(15),
+                        },
+                    );
+                    for target in &targets {
+                        self.ix_write_to(
+                            target,
+                            &serde_json::json!({"t": "request", "req": req_id, "from": sender_folder, "at": at, "data": data}),
+                        );
+                    }
+                } else {
+                    for target in &targets {
+                        self.ix_write_to(
+                            target,
+                            &serde_json::json!({"t": "deliver", "from": sender_folder, "at": at, "data": data}),
+                        );
+                    }
+                }
+            }
+            "broadcast" => {
+                let names: Vec<String> = self.running.iter().map(|r| r.name.clone()).collect();
+                for name in names {
+                    if name == from_instance {
+                        continue;
+                    }
+                    let Some(idx) = self.running_by_name(&name) else { continue };
+                    let folder = self.ix_folder_of(idx);
+                    if self.ix_messaging_denied(&folder) {
+                        continue;
+                    }
+                    self.ix_write_to(
+                        &name,
+                        &serde_json::json!({"t": "deliver", "from": sender_folder, "at": at, "data": data}),
+                    );
+                }
+            }
+            "response" | "resperr" => {
+                let Some(req_id) = obj.get("req").and_then(|v| v.as_u64()) else { return };
+                let Some(pending) = self.ix_pending.remove(&req_id) else { return };
+                if t == "response" {
+                    self.ix_write_to(
+                        &pending.sender,
+                        &serde_json::json!({"t": "response", "corr": pending.sender_corr, "data": data}),
+                    );
+                } else {
+                    let error = obj
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("request failed");
+                    self.ix_reject(&pending.sender, pending.sender_corr, error);
+                }
+            }
+            "list" => {
+                let Some(c) = corr else { return };
+                let mut folders: Vec<String> = Vec::new();
+                for e in &self.entries {
+                    let f = experience_name(&e.path);
+                    if !folders.contains(&f) {
+                        folders.push(f);
+                    }
+                }
+                for r in &self.running {
+                    let f = experience_name(&r.path);
+                    if !folders.contains(&f) {
+                        folders.push(f);
+                    }
+                }
+                let mut list: Vec<serde_json::Value> = Vec::new();
+                for f in &folders {
+                    let insts: Vec<&Running> = self
+                        .running
+                        .iter()
+                        .filter(|r| experience_name(&r.path) == *f)
+                        .collect();
+                    if insts.is_empty() {
+                        list.push(serde_json::json!({"name": f, "instance": null, "running": false, "headless": false}));
+                    } else {
+                        for r in insts {
+                            list.push(serde_json::json!({"name": f, "instance": r.name, "running": true, "headless": r.headless}));
+                        }
+                    }
+                }
+                self.ix_write_to(
+                    from_instance,
+                    &serde_json::json!({"t": "response", "corr": c, "data": list}),
+                );
+            }
+            other => {
+                tracing::warn!(experience = %from_instance, kind = %other, "unknown inter-experience message kind dropped");
+            }
         }
     }
 
@@ -3613,6 +3974,8 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             scan_cache_path: PathBuf::new(),
             scan_cache_mtime: None,
             scan_cache_caps: Vec::new(),
+            ix_pending: std::collections::HashMap::new(),
+            ix_seq: 0,
         });
     });
 
@@ -3838,6 +4201,8 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         // handles as usize and rebuild HANDLE inside (same pattern as
         // the supervisor's pipe reader).
         let up_usize = handle.0 as usize;
+        // Inter-experience outgoing transport (supervisor-brokered).
+        engine_script::set_ix_up_handle(up_usize);
         // Reader: supervisor commands on the down-pipe. EOF/errors mean
         // the supervisor is gone — exit rather than orphan.
         match down_handle {
@@ -3846,16 +4211,23 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                 std::thread::spawn(move || {
                     let handle = HANDLE(down_usize as *mut core::ffi::c_void);
             let mut buffer = [0u8; 4096];
+            let mut leftover = String::new();
             loop {
                 let Some(read) = pipe_read_chunk(handle, &mut buffer) else {
                     exit_process_zero();
                 };
-                let text = String::from_utf8_lossy(&buffer[..read]);
-                if text.contains("STOP") {
-                    // Terminate first, no logging before it: if the
-                    // main thread is mid-exit holding the stdout lock,
-                    // a tracing call here would block and never exit.
-                    exit_process_zero();
+                leftover.push_str(&String::from_utf8_lossy(&buffer[..read]));
+                while let Some(pos) = leftover.find('\n') {
+                    let line: String = leftover.drain(..=pos).collect();
+                    let trimmed = line.trim();
+                    if trimmed == "STOP" {
+                        // Terminate first, no logging before it: if the
+                        // main thread is mid-exit holding the stdout lock,
+                        // a tracing call here would block and never exit.
+                        exit_process_zero();
+                    } else if let Some(rest) = trimmed.strip_prefix("IX ") {
+                        engine_script::push_ix_incoming(rest);
+                    }
                 }
             }
                 });
