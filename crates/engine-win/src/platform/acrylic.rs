@@ -759,8 +759,15 @@ impl AcrylicEngine {
                 .map_err(|e| format!("mask: white brush create failed: {e}"))?;
             // Render-target FillGeometry: in windows 0.58 this returns
             // () (no HRESULT), so failures surface at EndDraw below.
+            // Opacity brush MUST be NULL here: MS docs require brush to
+            // be an ID2D1BitmapBrush (clamp) whenever opacityBrush is
+            // non-NULL; our solid-color brush + opacityBrush combo is
+            // D2DERR_INCOMPATIBLE_BRUSH_TYPES (0x88990018, observed).
             windows::Win32::Graphics::Direct2D::ID2D1RenderTarget::FillGeometry(
-                &target, &geometry, &white, &white,
+                &target,
+                &geometry,
+                &white,
+                None::<&windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
             );
             target
                 .EndDraw(None, None)
