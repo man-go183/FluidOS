@@ -9,8 +9,11 @@
 //! tint sprite, both clipped by a rounded-rectangle geometry and hosted
 //! behind the window's content via a `DesktopWindowTarget`.
 //!
-//! Fixed style only: blur 16px, dark tint at 0.45 opacity, saturation
-//! untouched. Windows 10 1803+ required (CreateHostBackdropBrush); creation
+//! Style is caller-provided: Gaussian blur amount (px), tint color and
+//! tint opacity come from WindowOptions (defaults 16px / #0A0A0E /
+//! 0.45). Tint color+opacity update live; blur is baked into the
+//! effect, so changing it rebuilds this engine (see refresh_acrylic).
+//! Windows 10 1803+ required (CreateHostBackdropBrush); creation
 //! failures fall back to the DWM backdrop path in the caller.
 use windows::core::{implement, Interface, GUID, HSTRING};
 use windows::Foundation::Numerics::{Vector2, Vector3};
@@ -51,8 +54,6 @@ use windows::Win32::System::WinRT::{
 
 use super::{set_window_composition_attribute, AccentPolicy, WinCompAttrData};
 
-const BLUR_AMOUNT_PX: f32 = 16.0;
-const TINT_OPACITY: f32 = 0.45;
 /// D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED / D2D1_BORDER_MODE_HARD.
 const PROP_UINT_BALANCED: u32 = 1;
 const PROP_UINT_HARD_BORDER: u32 = 1;
@@ -389,6 +390,9 @@ pub struct AcrylicEngine {
     _content_brush: Option<CompositionSurfaceBrush>,
     _content_masked_brush: Option<CompositionEffectBrush>,
     spec: ClipSpec,
+    /// Gaussian blur amount this engine was built with (changing it
+    /// rebuilds the engine; see refresh_acrylic in the caller).
+    blur_amount: f32,
     /// Geometric clip geometry (rounded/ellipse). None for custom
     /// shapes, which use the alpha mask below instead.
     geometry: Option<ClipGeometry>,
@@ -415,7 +419,15 @@ pub struct AcrylicEngine {
 }
 
 impl AcrylicEngine {
-    pub fn new(hwnd: HWND, spec: ClipSpec, width: u32, height: u32) -> Result<Self, String> {
+    pub fn new(
+        hwnd: HWND,
+        spec: ClipSpec,
+        width: u32,
+        height: u32,
+        blur: f32,
+        tint: crate::Color,
+        tint_opacity: f32,
+    ) -> Result<Self, String> {
         let fail = |e: windows::core::Error| e.to_string();
         // Lets the brush see what is behind the window.
         unsafe {
@@ -456,7 +468,7 @@ impl AcrylicEngine {
             .map_err(fail)?
             .cast()
             .map_err(fail)?;
-        let effect = gaussian_blur(BLUR_AMOUNT_PX, source);
+        let effect = gaussian_blur(blur.max(0.0), source);
         let brush = compositor
             .CreateEffectFactory(&effect)
             .map_err(|e| format!("backdrop: CreateEffectFactory failed: {e}"))?
@@ -466,9 +478,9 @@ impl AcrylicEngine {
             .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
             .map_err(fail)?;
 
-        // Dark graphite tint over the blur.
+        // Caller tint over the blur (live-updatable via set_tint).
         let tint_brush = compositor
-            .CreateColorBrushWithColor(windows::UI::Color { A: 255, R: 10, G: 10, B: 14 })
+            .CreateColorBrushWithColor(windows::UI::Color { A: 255, R: tint.r, G: tint.g, B: tint.b })
             .map_err(fail)?;
 
         let d2d_factory: ID2D1Factory =
@@ -572,7 +584,7 @@ impl AcrylicEngine {
         if let Some(c) = &clip {
             tint_sprite.SetClip(c).map_err(fail)?;
         }
-        tint_sprite.SetOpacity(TINT_OPACITY).map_err(fail)?;
+        tint_sprite.SetOpacity(tint_opacity.clamp(0.0, 1.0)).map_err(fail)?;
 
         let kids = root.Children().map_err(fail)?;
         kids.InsertAtTop(&blur_sprite).map_err(fail)?;
@@ -585,6 +597,7 @@ impl AcrylicEngine {
             _content_brush: None,
             _content_masked_brush: None,
             spec,
+            blur_amount: blur.max(0.0),
             geometry,
             d2d_factory,
             _clip: clip,
@@ -613,6 +626,27 @@ impl AcrylicEngine {
     /// the engine; see refresh_acrylic in the caller).
     pub fn spec(&self) -> &ClipSpec {
         &self.spec
+    }
+
+    /// Blur amount this engine was built with.
+    pub fn blur_amount(&self) -> f32 {
+        self.blur_amount
+    }
+
+    /// Live tint color/opacity update (no rebuild; blur amount is
+    /// baked into the effect and rebuilds via the caller instead).
+    pub fn set_tint(&self, tint: crate::Color, opacity: f32) {
+        if let Err(e) = self._tint_brush.SetColor(windows::UI::Color {
+            A: 255,
+            R: tint.r,
+            G: tint.g,
+            B: tint.b,
+        }) {
+            tracing::warn!(error = %e, "acrylic tint SetColor failed");
+        }
+        if let Err(e) = self.tint_sprite.SetOpacity(opacity.clamp(0.0, 1.0)) {
+            tracing::warn!(error = %e, "acrylic tint SetOpacity failed");
+        }
     }
 
     /// Fits the backdrop layers to a new corner radius and window size
