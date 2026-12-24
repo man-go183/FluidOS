@@ -1525,6 +1525,7 @@ mod platform {
                 _ => want_spec.is_none(),
             };
             if stale {
+                tracing::info!(window_id = state.id.0, want_spec = ?want_spec, "shaped acrylic detaching (unwanted or shape changed)");
                 state.acrylic = None;
                 state.dcomp = None;
                 state.target = None;
@@ -1536,7 +1537,7 @@ mod platform {
             let spec = want_spec.clone().unwrap();
             match acrylic::AcrylicEngine::new(state.hwnd, spec, state.width, state.height) {
                 Ok(engine) => {
-                    tracing::info!(window_id = state.id.0, "shaped acrylic attached (Composition backdrop)");
+                    tracing::info!(window_id = state.id.0, spec = ?spec, "shaped acrylic attached (Composition backdrop)");
                     state.acrylic = Some(engine);
                     // Content now renders into the acrylic engine's
                     // Composition tree; drop any previous surfaces.
@@ -2302,6 +2303,7 @@ mod platform {
             desc.AlphaMode = premult;
             desc.BufferCount = 2;
             let mut chosen: Option<IDXGISwapChain1> = None;
+            let mut chosen_effect = 0i32;
             let mut last_err = String::new();
             for effect in [
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
@@ -2315,6 +2317,7 @@ mod platform {
                 ) {
                     Ok(sc) => {
                         chosen = Some(sc);
+                        chosen_effect = effect.0;
                         break;
                     }
                     Err(e) => {
@@ -2346,7 +2349,7 @@ mod platform {
                 d2d_factory,
             });
             let render_target = dcomp_render_target(&surface.swapchain, &surface.d2d_factory)?;
-            tracing::info!(window_id = state.id.0, "acrylic content surface created (Composition swapchain)");
+            tracing::info!(window_id = state.id.0, effect = chosen_effect, width = w, height = h, "acrylic content surface created (Composition swapchain)");
             if let Some(engine) = &state.acrylic {
                 let tscale = if state.options.transform_scale > 0.0 {
                     state.options.transform_scale
