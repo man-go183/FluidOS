@@ -81,6 +81,12 @@ pub struct WindowOptions {
     pub visible: bool,
     /// Optional DWM system backdrop material, applied at creation.
     pub backdrop: Option<BackdropKind>,
+    /// Shaped-acrylic style, composition path only (DWM materials
+    /// ignore these): tint color (alpha forced opaque; `backdrop_opacity`
+    /// carries the strength), tint opacity 0..=1, Gaussian blur px.
+    pub backdrop_tint: Color,
+    pub backdrop_opacity: f32,
+    pub backdrop_blur: f32,
     /// DirectComposition visual transform (translation + uniform scale
     /// about the window origin). DComp backend only; ignored otherwise.
     pub transform_x: f32,
@@ -103,6 +109,9 @@ impl Default for WindowOptions {
             click_through: false,
             visible: true,
             backdrop: None,
+            backdrop_tint: Color::new(10, 10, 14, 255),
+            backdrop_opacity: 0.45,
+            backdrop_blur: 16.0,
             transform_x: 0.0,
             transform_y: 0.0,
             transform_scale: 1.0,
@@ -1605,7 +1614,14 @@ mod platform {
         let mut detached = false;
         if state.acrylic.is_some() {
             let stale = match (&want_spec, state.acrylic.as_ref()) {
-                (Some(want), Some(engine)) => engine.spec() != want,
+                (Some(want), Some(engine)) => {
+                    // Blur is baked into the effect: a blur change
+                    // rebuilds the engine like a shape change. Tint
+                    // color/opacity update live below (no rebuild).
+                    engine.spec() != want
+                        || (engine.blur_amount() - state.options.backdrop_blur).abs()
+                            > f32::EPSILON
+                }
                 _ => want_spec.is_none(),
             };
             if stale {
@@ -1619,7 +1635,15 @@ mod platform {
         }
         if want_spec.is_some() && state.acrylic.is_none() {
             let spec = want_spec.clone().unwrap();
-            match acrylic::AcrylicEngine::new(state.hwnd, spec, state.width, state.height) {
+            match acrylic::AcrylicEngine::new(
+                state.hwnd,
+                spec,
+                state.width,
+                state.height,
+                state.options.backdrop_blur,
+                state.options.backdrop_tint,
+                state.options.backdrop_opacity,
+            ) {
                 Ok(engine) => {
                     tracing::info!(window_id = state.id.0, spec = ?engine.spec(), "shaped acrylic attached (Composition backdrop)");
                     state.acrylic = Some(engine);
@@ -1648,6 +1672,8 @@ mod platform {
             }
         } else if want_spec.is_some() {
             if let Some(engine) = &mut state.acrylic {
+                // Tint color/opacity are live: apply without rebuild.
+                engine.set_tint(state.options.backdrop_tint, state.options.backdrop_opacity);
                 if let Err(e) = engine.resize(state.width, state.height) {
                     tracing::warn!(window_id = state.id.0, error = %e, "acrylic resize failed");
                 }
@@ -1671,6 +1697,33 @@ mod platform {
         unsafe {
             let _ = InvalidateRect(hwnd, None, true);
         }
+        Ok(())
+    }
+
+    /// Updates shaped-acrylic style knobs (any subset). Tint updates
+    /// live; a blur change rebuilds the engine via refresh_acrylic.
+    /// Ignored entirely unless the acrylic engine is (re)created —
+    /// DWM-material windows keep OS-controlled tint/blur.
+    pub fn set_backdrop_style(
+        id: WindowId,
+        tint: Option<Color>,
+        opacity: Option<f32>,
+        blur: Option<f32>,
+    ) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                if let Some(c) = tint {
+                    state.options.backdrop_tint = c;
+                }
+                if let Some(o) = opacity {
+                    state.options.backdrop_opacity = o.clamp(0.0, 1.0);
+                }
+                if let Some(b) = blur {
+                    state.options.backdrop_blur = b.max(0.0);
+                }
+                refresh_acrylic(state);
+            }
+        });
         Ok(())
     }
 
