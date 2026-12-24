@@ -1593,12 +1593,13 @@ mod platform {
         Ok(())
     }
 
-    /// Shaped acrylic is served by the Composition engine (acrylic.rs)
+    /// Acrylic is served by the Composition engine (acrylic.rs)
     /// instead of DWM: DWM backdrop falls back to a flat white tint
-    /// whenever a window region is present. Scope: any non-rectangle
-    /// shape (rounded/ellipse/custom incl. flattened SVG), acrylic
-    /// backdrop, opaque window alpha, not click-through. Rectangles
-    /// keep the proven DWM path.
+    /// whenever a window region is present, and only the engine
+    /// honours user tint/opacity/blur knobs. Scope: acrylic backdrop,
+    /// opaque window alpha, not click-through, any shape (rectangle
+    /// included — ClipSpec::Rect is the unclipped engine). DWM stays
+    /// as the fallback when engine creation fails (refresh_acrylic).
     fn shaped_acrylic_wanted(options: &WindowOptions) -> bool {
         matches!(options.backdrop, Some(BackdropKind::TransientWindow))
             && options.alpha == 255
@@ -1606,11 +1607,12 @@ mod platform {
             && acrylic_clip_spec(&options.shape).is_some()
     }
 
-    /// The Composition clip for a shape, or None when the shape keeps
-    /// the DWM path (rectangle — DWM acrylic already works there).
+    /// The Composition clip for a shape. Every shape has a spec now
+    /// (rectangle included); None only for degenerate custom polygons
+    /// (<3 points), which keep the DWM path.
     fn acrylic_clip_spec(shape: &WindowShape) -> Option<acrylic::ClipSpec> {
         match shape {
-            WindowShape::Rectangle => None,
+            WindowShape::Rectangle => Some(acrylic::ClipSpec::Rect),
             WindowShape::Rounded { radius } => Some(acrylic::ClipSpec::Rounded(*radius)),
             WindowShape::Ellipse => Some(acrylic::ClipSpec::Ellipse),
             WindowShape::Custom(points) if points.len() >= 3 => {
