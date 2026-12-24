@@ -62,7 +62,7 @@ fn main() {
     #[cfg(windows)]
     unsafe {
         let _ = windows::Win32::System::WinRT::RoInitialize(
-            windows::Win32::System::WinRT::RO_INIT_TYPE::RO_INIT_MULTITHREADED,
+            windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
         );
     }
     match run() {
