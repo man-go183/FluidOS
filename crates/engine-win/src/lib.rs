@@ -252,6 +252,25 @@ pub fn set_backdrop(id: WindowId, backdrop: BackdropKind) -> CoreResult<()> {
     }
 }
 
+/// Update shaped-acrylic style knobs (tint/opacity live; blur rebuilds
+/// the engine). Composition path only; see platform::set_backdrop_style.
+pub fn set_backdrop_style(
+    id: WindowId,
+    tint: Option<Color>,
+    opacity: Option<f32>,
+    blur: Option<f32>,
+) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_backdrop_style(id, tint, opacity, blur)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, tint, opacity, blur);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
 /// Set a DComp window's visual transform (translation + uniform scale).
 /// DComp only; HWND-backend windows have no visual tree to transform.
 pub fn set_window_transform(id: WindowId, x: f32, y: f32, scale: f32) -> CoreResult<()> {
