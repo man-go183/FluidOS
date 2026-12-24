@@ -182,25 +182,26 @@ fn build_path(
     width: u32,
     height: u32,
 ) -> Result<CompositionPath, String> {
-    let fail = |e: windows::core::Error| e.to_string();
     let pt = |p: &(f32, f32)| D2D_POINT_2F {
         X: p.0 * width as f32,
         Y: p.1 * height as f32,
     };
     let geometry: ID2D1PathGeometry =
-        unsafe { factory.CreatePathGeometry() }.map_err(fail)?;
-    let sink = unsafe { geometry.Open() }.map_err(fail)?;
+        unsafe { factory.CreatePathGeometry() }.map_err(|e| format!("path sink: CreatePathGeometry failed: {e}"))?;
+    let sink = unsafe { geometry.Open() }.map_err(|e| format!("path sink: Open failed: {e}"))?;
     unsafe {
         sink.BeginFigure(pt(&points[0]), D2D1_FIGURE_BEGIN_FILLED);
         for p in &points[1..] {
             sink.AddLine(pt(p));
         }
         sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink.Close().map_err(fail)?;
+        sink.Close().map_err(|e| format!("path sink: Close failed: {e}"))?;
     }
     drop(sink);
-    let source: IGeometrySource2D = geometry.cast().map_err(fail)?;
-    CompositionPath::Create(&source).map_err(fail)
+    let source: IGeometrySource2D = geometry
+        .cast()
+        .map_err(|e| format!("path sink: ID2D1PathGeometry -> IGeometrySource2D cast failed: {e}"))?;
+    CompositionPath::Create(&source).map_err(|e| format!("path sink: CompositionPath::Create failed: {e}"))
 }
 
 /// The shaped acrylic backdrop for one window: blurred backdrop sprite plus
@@ -256,16 +257,16 @@ impl AcrylicEngine {
                 BOOL(0),
             )
         }
-        .map_err(fail)?;
+        .map_err(|e| format!("backdrop: CreateDesktopWindowTarget failed: {e}"))?;
         let root = compositor.CreateContainerVisual().map_err(fail)?;
         target.SetRoot(&root).map_err(fail)?;
 
         // The blur: the system's blurred backdrop, blurred some more.
         let backdrop: CompositionBrush = compositor
             .CreateHostBackdropBrush()
-            .map_err(fail)?
+            .map_err(|e| format!("backdrop: CreateHostBackdropBrush failed: {e}"))?
             .cast()
-            .map_err(fail)?;
+            .map_err(|e| format!("backdrop: HostBackdropBrush cast failed: {e}"))?;
         let source: IGraphicsEffectSource = CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))
             .map_err(fail)?
             .cast()
@@ -273,9 +274,9 @@ impl AcrylicEngine {
         let effect = gaussian_blur(BLUR_AMOUNT_PX, source);
         let brush = compositor
             .CreateEffectFactory(&effect)
-            .map_err(fail)?
+            .map_err(|e| format!("backdrop: CreateEffectFactory failed: {e}"))?
             .CreateBrush()
-            .map_err(fail)?;
+            .map_err(|e| format!("backdrop: effect CreateBrush failed: {e}"))?;
         brush
             .SetSourceParameter(&HSTRING::from("backdrop"), &backdrop)
             .map_err(fail)?;
@@ -287,25 +288,31 @@ impl AcrylicEngine {
 
         let geometry = match &spec {
             ClipSpec::Rounded(_) => ClipGeometry::Rounded(
-                compositor.CreateRoundedRectangleGeometry().map_err(fail)?,
+                compositor
+                    .CreateRoundedRectangleGeometry()
+                    .map_err(|e| format!("geometry: CreateRoundedRectangleGeometry failed: {e}"))?,
             ),
             ClipSpec::Ellipse => ClipGeometry::Ellipse(
-                compositor.CreateEllipseGeometry().map_err(fail)?,
+                compositor
+                    .CreateEllipseGeometry()
+                    .map_err(|e| format!("geometry: CreateEllipseGeometry failed: {e}"))?,
             ),
             ClipSpec::Custom(_) => ClipGeometry::Path(
-                compositor.CreatePathGeometry().map_err(fail)?,
+                compositor
+                    .CreatePathGeometry()
+                    .map_err(|e| format!("geometry: CreatePathGeometry (Composition) failed: {e}"))?,
             ),
         };
         let clip = match &geometry {
             ClipGeometry::Rounded(g) => compositor
                 .CreateGeometricClipWithGeometry(g)
-                .map_err(fail)?,
+                .map_err(|e| format!("clip: rounded geometric clip failed: {e}"))?,
             ClipGeometry::Ellipse(g) => compositor
                 .CreateGeometricClipWithGeometry(g)
-                .map_err(fail)?,
+                .map_err(|e| format!("clip: ellipse geometric clip failed: {e}"))?,
             ClipGeometry::Path(g) => compositor
                 .CreateGeometricClipWithGeometry(g)
-                .map_err(fail)?,
+                .map_err(|e| format!("clip: path geometric clip failed: {e}"))?,
         };
         let d2d_factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }
@@ -346,6 +353,7 @@ impl AcrylicEngine {
             hwnd,
         };
         engine.place(width, height)?;
+        tracing::info!(spec = ?engine.spec, width, height, "acrylic engine created (backdrop + clip placed)");
         Ok(engine)
     }
 
@@ -369,26 +377,36 @@ impl AcrylicEngine {
         width: u32,
         height: u32,
     ) -> Result<(), String> {
-        let fail = |e: windows::core::Error| e.to_string();
-        let interop: ICompositorInterop = self.compositor.cast().map_err(fail)?;
+        let interop: ICompositorInterop = self
+            .compositor
+            .cast()
+            .map_err(|e| format!("content: ICompositorInterop cast failed: {e}"))?;
         let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swapchain) }
-            .map_err(fail)?;
+            .map_err(|e| format!("content: CreateCompositionSurfaceForSwapChain failed: {e}"))?;
         let brush = self
             .compositor
             .CreateSurfaceBrushWithSurface(&surface)
-            .map_err(fail)?;
-        let sprite = self.compositor.CreateSpriteVisual().map_err(fail)?;
+            .map_err(|e| format!("content: CreateSurfaceBrushWithSurface failed: {e}"))?;
+        let sprite = self
+            .compositor
+            .CreateSpriteVisual()
+            .map_err(|e| format!("content: CreateSpriteVisual failed: {e}"))?;
         sprite
-            .SetBrush(&brush.cast::<CompositionBrush>().map_err(fail)?)
-            .map_err(fail)?;
+            .SetBrush(
+                &brush
+                    .cast::<CompositionBrush>()
+                    .map_err(|e| format!("content: surface brush cast failed: {e}"))?,
+            )
+            .map_err(|e| format!("content: sprite SetBrush failed: {e}"))?;
         sprite
             .SetSize(Vector2 { X: width as f32, Y: height as f32 })
-            .map_err(fail)?;
+            .map_err(|e| format!("content: sprite SetSize failed: {e}"))?;
         self.root
             .Children()
-            .map_err(fail)?
+            .map_err(|e| format!("content: root Children failed: {e}"))?
             .InsertAtTop(&sprite)
-            .map_err(fail)?;
+            .map_err(|e| format!("content: InsertAtTop failed: {e}"))?;
+        tracing::info!(width, height, "acrylic content sprite inserted above backdrop");
         self.content_sprite = Some(sprite);
         self._content_brush = Some(brush);
         Ok(())
@@ -411,7 +429,9 @@ impl AcrylicEngine {
                 M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0,
                 M41: x, M42: y, M43: 0.0, M44: 1.0,
             };
-            let _ = sprite.SetTransform(m);
+            if let Err(e) = sprite.SetTransform(m) {
+                tracing::warn!(error = %e, x, y, scale, "acrylic content SetTransform failed");
+            }
         }
     }
 
