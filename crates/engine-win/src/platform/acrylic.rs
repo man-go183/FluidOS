@@ -767,7 +767,7 @@ impl AcrylicEngine {
                 &target,
                 &geometry,
                 &white,
-                None::<&windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush>,
+                None::<&windows::Win32::Graphics::Direct2D::ID2D1Brush>,
             );
             target
                 .EndDraw(None, None)
