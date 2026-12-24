@@ -27,10 +27,12 @@ use windows::UI::Composition::{
 };
 use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_FIGURE_BEGIN_FILLED,
-    D2D1_FIGURE_END_CLOSED, ID2D1Factory, ID2D1PathGeometry, CLSID_D2D1GaussianBlur,
+    D2D1CreateFactory, D2D1_FACTORY_TYPE_SINGLE_THREADED, ID2D1Factory, ID2D1PathGeometry,
+    CLSID_D2D1GaussianBlur,
 };
-use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D_POINT_2F,
+};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
 use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
 use windows::Win32::System::WinRT::Graphics::Direct2D::{
@@ -183,8 +185,8 @@ fn build_path(
     height: u32,
 ) -> Result<CompositionPath, String> {
     let pt = |p: &(f32, f32)| D2D_POINT_2F {
-        X: p.0 * width as f32,
-        Y: p.1 * height as f32,
+        x: p.0 * width as f32,
+        y: p.1 * height as f32,
     };
     let geometry: ID2D1PathGeometry =
         unsafe { factory.CreatePathGeometry() }.map_err(|e| format!("path sink: CreatePathGeometry failed: {e}"))?;
@@ -429,7 +431,7 @@ impl AcrylicEngine {
                 M31: 0.0, M32: 0.0, M33: 1.0, M34: 0.0,
                 M41: x, M42: y, M43: 0.0, M44: 1.0,
             };
-            if let Err(e) = sprite.SetTransform(m) {
+            if let Err(e) = sprite.SetTransformMatrix(m) {
                 tracing::warn!(error = %e, x, y, scale, "acrylic content SetTransform failed");
             }
         }
