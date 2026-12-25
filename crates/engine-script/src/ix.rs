@@ -35,8 +35,8 @@ pub fn ix_write_line(json: &str) -> bool {
     };
     let mut buf = json.as_bytes().to_vec();
     buf.push(b'\n');
+    let mut written: u32 = 0;
     let ok = unsafe {
-        let mut written: u32 = 0;
         WriteFile(
             HANDLE(handle as *mut core::ffi::c_void),
             Some(buf.as_slice()),
@@ -45,6 +45,7 @@ pub fn ix_write_line(json: &str) -> bool {
         )
         .is_ok()
     };
+    tracing::info!(target: "js", handle = handle, bytes = buf.len(), written = written, ok = ok, "ix_write_line result");
     if !ok {
         tracing::warn!(target: "js", bytes = buf.len(), "inter-experience pipe write failed; message lost");
     }
