@@ -1310,6 +1310,7 @@ fn make_storage_object<'js>(
 ) -> Result<Object<'js>, Error> {
     let obj = Object::new(ctx.clone())?;
     let set_path = state.storage_path.clone();
+    let set_state = state.clone();
     obj.set(
         "set",
         Function::new(
@@ -1317,6 +1318,15 @@ fn make_storage_object<'js>(
             move |ctx: Ctx<'_>, key: String, value: String| -> Result<bool, Error> {
                 let mut map = storage_load(&set_path);
                 map.insert(key, value);
+                let new_size = serde_json::to_string(&map).map(|t| t.len() as u64).unwrap_or(0);
+                let quota = effective_disk_quota_bytes(&set_state);
+                if new_size > quota {
+                    tracing::warn!(target: "js", experience = %set_state.name, size = new_size, quota, "storage.set rejected: data disk quota exceeded");
+                    return Err(js_err(
+                        &ctx,
+                        &format!("storage.set failed: data disk quota exceeded ({new_size} bytes; limit {quota} bytes) — delete some storage or raise the Disk limit in the launcher"),
+                    ));
+                }
                 storage_save(&set_path, &map)
                     .map_err(|e| js_err(&ctx, &format!("storage.set failed: {e}")))?;
                 Ok(true)
@@ -2148,15 +2158,15 @@ struct NetLimits {
     stream: u64,
 }
 
-fn parse_limits_value(v: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>) {
+fn parse_limits_value(v: &serde_json::Value) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
     let get = |k: &str| v.get("limits").and_then(|l| l.get(k)).and_then(|n| n.as_u64());
-    (get("fetch_mb"), get("download_mb"), get("stream_mb"))
+    (get("fetch_mb"), get("download_mb"), get("stream_mb"), get("disk_mb"))
 }
 
 fn effective_net_limits(state: &ScriptState) -> NetLimits {
     let text = std::fs::read_to_string(&state.grants_path).unwrap_or_default();
     let per: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
-    let (pf, pd, ps) = parse_limits_value(&per);
+    let (pf, pd, ps, _pk) = parse_limits_value(&per);
     let global = engine_core::settings::AppSettings::load_or_default(
         &engine_core::settings::AppSettings::path_next_to_exe(),
     );
@@ -2168,6 +2178,30 @@ fn effective_net_limits(state: &ScriptState) -> NetLimits {
         disk: pick(pd, 1024, global.download_mb),
         stream: pick(ps, 1024, global.stream_mb),
     }
+}
+
+/// Effective per-experience data-disk quota in bytes: the
+/// per-experience `disk_mb` preset (permissions.json limits)
+/// clamped by the global Settings ceiling. Presets only
+/// (64/256/1024 MiB); enforced on storage.set.
+fn effective_disk_quota_bytes(state: &ScriptState) -> u64 {
+    let text = std::fs::read_to_string(&state.grants_path).unwrap_or_default();
+    let per: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let (_, _, _, pk) = parse_limits_value(&per);
+    let global = engine_core::settings::AppSettings::load_or_default(
+        &engine_core::settings::AppSettings::path_next_to_exe(),
+    );
+    let mb = pk
+        .unwrap_or(256)
+        .min(global.disk_limit_mb.max(64))
+        .clamp(64, 1024);
+    mb * 1024 * 1024
+}
+
+/// Audit trail for sensitive APIs: one INFO line per call into the
+/// experience log (visible in launcher/log files, never on windows).
+fn audit_call(state: &ScriptState, api: &str) {
+    tracing::info!(target: "js", api = %api, experience = %state.name, "AUDIT sensitive API called");
 }
 
 fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
@@ -3937,6 +3971,7 @@ fn make_system_object<'js>(
         "clipboardSet",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, text: String| -> Result<bool, Error> {
             require_permission(&ctx, &clipboard_set_state, "clipboard")?;
+            audit_call(&clipboard_set_state, "clipboardSet");
             use windows::Win32::Foundation::HANDLE;
             use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
             use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -4046,6 +4081,7 @@ fn make_system_object<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, path: Opt<String>| -> Result<String, Error> {
                 require_permission(&ctx, &screenshot_state, "screenshot")?;
+                audit_call(&screenshot_state, "screenshot");
                 let target = match path.0 {
                     Some(p) => resolve_asset(&screenshot_state, &p),
                     None => screenshot_state.base_dir.join("screenshot.bmp"),
@@ -4062,6 +4098,7 @@ fn make_system_object<'js>(
         "openUrl",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String| -> Result<bool, Error> {
             require_permission(&ctx, &shell_state, "shell")?;
+            audit_call(&shell_state, "openUrl");
             use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
             use windows_core::PCWSTR;
@@ -4085,6 +4122,7 @@ fn make_system_object<'js>(
         "openPath",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> Result<bool, Error> {
             require_permission(&ctx, &open_path_state, "shell")?;
+            audit_call(&open_path_state, "openPath");
             use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
             use windows_core::PCWSTR;
@@ -4326,6 +4364,7 @@ fn make_system_object<'js>(
             move |ctx: Ctx<'js>, rel: String, text: String| -> Result<bool, Error> {
                 require_permission(&ctx, &write_file_state, "files")?;
                 require_write_allowed(&ctx, &write_file_state)?;
+                audit_call(&write_file_state, "writeFile");
                 let path = scoped_path(&write_file_state, &rel).map_err(|m| js_err(&ctx, &m))?;
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)
@@ -4425,6 +4464,7 @@ fn make_system_object<'js>(
                   -> Result<bool, Error> {
                 require_permission(&ctx, &registry_write_state, "registry")?;
                 require_write_allowed(&ctx, &registry_write_state)?;
+                audit_call(&registry_write_state, "registryWriteString");
                 registry_write_string(&root, &path, &name, &value)
                     .map(|_| true)
                     .map_err(|m| js_err(&ctx, &format!("registryWriteString failed: {m}")))
@@ -4515,6 +4555,7 @@ fn make_system_object<'js>(
             ctx.clone(),
             move |ctx: Ctx<'js>, exe_name: String| -> Result<bool, Error> {
                 require_permission(&ctx, &kill_state, "processes")?;
+                audit_call(&kill_state, "killProcess");
                 Ok(kill_process_name(&exe_name))
             },
         )?,
@@ -4561,6 +4602,7 @@ fn make_system_object<'js>(
                   path: Opt<String>|
                   -> Result<String, Error> {
                 require_permission(&ctx, &screenshot_region_state, "screenshot")?;
+                audit_call(&screenshot_region_state, "screenshotRegion");
                 let target = match path.0 {
                     Some(p) => resolve_asset(&screenshot_region_state, &p),
                     None => screenshot_region_state.base_dir.join("screenshot.bmp"),
@@ -4741,6 +4783,7 @@ fn setup_globals<'js>(ctx: Ctx<'js>, state: &Arc<ScriptState>) -> Result<(), Err
              -> Result<Value<'js>, Error> {
                 require_permission(&ctx, &download_state, "network")?;
                 require_write_allowed(&ctx, &download_state)?;
+                audit_call(&download_state, "download");
                 let opts = parse_net_opts(&ctx, rest.first()).map_err(|m| js_err(&ctx, &m))?;
                 let limits = effective_net_limits(&download_state);
                 let path = download_path(&download_state, &dest.clone())
