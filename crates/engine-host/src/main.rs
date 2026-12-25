@@ -1854,6 +1854,8 @@ impl Supervisor {
                                 logged_pong = true;
                             }
                             let _ = tx.send(ChildEvent::Pong(line_name.clone()));
+                        } else if trimmed.contains("\"t\":") {
+                            tracing::warn!(experience = %line_name, line = %trimmed.chars().take(80).collect::<String>(), "ix-like up-pipe line NOT classified (possible interleave/corruption)");
                         } else {
                             tracing::debug!(experience = %line_name, line = %trimmed.chars().take(48).collect::<String>(), "up-pipe line not classified");
                         }
