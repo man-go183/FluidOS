@@ -5302,6 +5302,7 @@ fn tick_js() {
             {
                 match ctx.globals().get::<_, Function>("__fluidosIxPump") {
                     Ok(func) => {
+                        tracing::info!(target: "js", count = ix_batch.len(), "dispatching inter-experience batch to JS pump");
                         if let Ok(json) = serde_json::to_string(&ix_batch) {
                             let _ = func.call::<_, Value>((json,));
                             drain_jobs(&ctx);
