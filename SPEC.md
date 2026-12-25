@@ -62,8 +62,13 @@ already outdated — the full network extension shipped and is proven):
    selfName; supervisor-brokered, Messaging permission chip, mailbox
    for stopped experiences; code in engine-host/src/ix.rs +
    engine-script/src/ix.rs).
-4. Security strengthening (AppContainer before public distribution) and
-   formal extension architecture — later, dedicated passes.
+4. Security strengthening + formal extension architecture — later,
+   dedicated passes. (2026-12-25 partial: pipe hardening — token in
+   pipe name, all reader branches auth-gated; sandbox fail-closed
+   setting; per-experience CPU/disk quotas as preset cycles clamped
+   by Settings ceilings, no free numeric entry; AUDIT log lines for
+   sensitive APIs. Still open: AppContainer tokens — needs
+   `CreateAppContainerToken`, undocumented/absent in windows 0.58.)
 
 Deferred Build 4 UI bits (panel scan-filtering, launcher theme lag) ride
 along with the launcher UI work whenever that happens; they are not the
