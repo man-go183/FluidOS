@@ -74,6 +74,21 @@ Deferred Build 4 UI bits (panel scan-filtering, launcher theme lag) ride
 along with the launcher UI work whenever that happens; they are not the
 next feature.
 
+**Build 4 launcher technology (decided by user, 2026-12-25): Slint.**
+The launcher UI moves from hand-drawn Win32 canvas (engine-win) to
+Slint declarative UI compiled into the `fluidos` binary (single exe,
+no browser runtime, fast initial launch — WebView2 was rejected by
+the user mainly on initial-launch time despite easier preview
+iteration). Rust owns all launcher state (Supervisor, permissions,
+settings, launch/stop); Slint owns presentation, following the
+properties + callbacks pattern (Rust → Slint properties/models,
+Slint → Rust callbacks). Modularisation during Build 4 splits
+Supervisor state/handlers/persistence into modules; the canvas
+drawing code (`draw_launcher`/`draw_settings`/`chip`) is retired,
+not extracted. Experience windows stay on engine-win canvas (their
+rendering is experience-defined, not launcher UI). The WebView2
+code editor (`webedit.rs`) is unaffected.
+
 ## Modularisation stance (decided 2026-12-23)
 
 No standalone modularise-first/refactor phase (disagreed with the review's
