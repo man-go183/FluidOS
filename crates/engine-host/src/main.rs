@@ -1827,6 +1827,7 @@ impl Supervisor {
                             if trimmed.len() > 1_048_576 {
                                 tracing::warn!(experience = %line_name, len = trimmed.len(), "oversize inter-experience line dropped");
                             } else {
+                                tracing::info!(experience = %line_name, len = trimmed.len(), "inter-experience line received by supervisor reader");
                                 let rest = &trimmed[3..];
                                 let _ = tx.send(ChildEvent::InterExp(line_name.clone(), rest.to_string()));
                             }
@@ -1853,6 +1854,8 @@ impl Supervisor {
                                 logged_pong = true;
                             }
                             let _ = tx.send(ChildEvent::Pong(line_name.clone()));
+                        } else {
+                            tracing::debug!(experience = %line_name, line = %trimmed.chars().take(48).collect::<String>(), "up-pipe line not classified");
                         }
                     }
                 }
@@ -2330,6 +2333,7 @@ impl Supervisor {
         let Some(sender_idx) = self.running_by_name(from_instance) else { return };
         let sender_folder = self.ix_folder_of(sender_idx);
         let t = obj.get("t").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        tracing::info!(experience = %from_instance, folder = %sender_folder, kind = %t, "inter-experience message entered supervisor routing");
         let corr = obj.get("corr").and_then(|v| v.as_u64());
         let data = obj.get("data").cloned().unwrap_or(serde_json::Value::Null);
         if ix::payload_too_large(&data) {
@@ -4183,6 +4187,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
         match down_handle {
             Some(down) => {
                 let down_usize = down.0 as usize;
+                let ix_name = name.clone();
                 std::thread::spawn(move || {
                     let handle = HANDLE(down_usize as *mut core::ffi::c_void);
             let mut buffer = [0u8; 4096];
@@ -4201,6 +4206,7 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                         // a tracing call here would block and never exit.
                         exit_process_zero();
                     } else if let Some(rest) = trimmed.strip_prefix("IX ") {
+                        tracing::info!(experience = %ix_name, len = rest.len(), "inter-experience envelope received on down-pipe");
                         engine_script::push_ix_incoming(rest);
                     }
                 }
