@@ -1,0 +1,97 @@
+# FluidOS — design decisions record
+
+## Experience lifecycle (decided 2026-12-23)
+
+Current behavior being replaced: closing an experience's last visible
+window ends its runtime process. No headless mode exists.
+
+Decisions:
+
+1. **Ask the experience.** When an experience's last window closes, the
+   engine asks the experience whether to stay alive (callback). Silence
+   (no callback registered) means stop. A callback that throws means stop.
+2. **Declaration is an actual API call in the JS:** `Engine.setAlive(true)`
+   (name/shape finalized in the implementation proposal). The host scans
+   the JS for used gated APIs and shows only the requested permission
+   chips in the launcher panel (plus always-visible general chips, e.g.
+   Sandbox), with a "show all" fallback so dynamically-dispatched APIs
+   remain grantable. Static scan is a display filter only; runtime gating
+   stays the enforcement.
+3. **Headless toggle defaults ON when declared** (`setAlive` detected):
+   declared = granted unless the user turns the chip off. Persisted per
+   experience in `data/<experience>/permissions.json` like other toggles.
+   User-off always overrides declaration.
+4. **"Last window" means zero existing windows.** Headless state begins
+   at that moment; a hidden-but-existing window means the experience is
+   still windowed, not headless. (Headless-ness is decided *by* the
+   last-window-close, not counted into it.)
+5. **Callback contract (final, implemented):** `Engine.onLastWindowClosed(fn)`
+   registers the callback (re-registering replaces it). When the window count
+   reaches zero, the engine asks once: return exactly `true` = stay alive
+   headless; no callback, a non-`true` return, or a throw = stop. The
+   decision may be re-asked if windows reopen and close again.
+6. **Launcher state (Build 4 renders it; state model decided now):** a
+   running headless experience is shown as running with a headless
+   marker; Stop remains available for every running experience. The
+   supervisor tracks a per-experience "headless-alive" flag reported by
+   the runtime when the callback votes to stay.
+7. **No idle limits for now.** A headless-alive runtime still heartbeats
+   over the pipe (liveness proof). Idle caps revisited only if abuse
+   appears.
+
+Not decided yet: inter-experience wake-up triggers for headless
+experiences (future comms work).
+
+## Roadmap order (from friend's review discussion, 2026-12-23)
+
+The friend's review (`note_4_.txt`) recommended: modularise → verify →
+lifecycle → expand window/rendering → network + inter-experience →
+security → extension architecture. Our agreed reordering (network §C was
+already outdated — the full network extension shipped and is proven):
+
+1. **Lifecycle** — done (implemented; awaiting build/test verdict).
+2. **Shapes / window-system expansion** (review §B: arbitrary custom paths,
+   SVG shapes, clipping/masking, custom hit-testing, independent window
+   visibility, multi-monitor positioning, blur/backdrop, popup/anchored
+   positioning, flexible interaction modes) — done (runtime-proven:
+   shaped acrylic via mask route, setShape/setBackdrop + style knobs,
+   1px region dilation for smooth edges; rect-acrylic engine treatment
+   included).
+3. **Inter-experience communication** — done (runtime-proven 2026-12-25:
+   Engine.send/broadcast/request/onMessage/onRequest/listExperiences/
+   selfName; supervisor-brokered, Messaging permission chip, mailbox
+   for stopped experiences; code in engine-host/src/ix.rs +
+   engine-script/src/ix.rs).
+4. Security strengthening (AppContainer before public distribution) and
+   formal extension architecture — later, dedicated passes.
+
+Deferred Build 4 UI bits (panel scan-filtering, launcher theme lag) ride
+along with the launcher UI work whenever that happens; they are not the
+next feature.
+
+## Modularisation stance (decided 2026-12-23)
+
+No standalone modularise-first/refactor phase (disagreed with the review's
+step 1 ordering). Extract modules **incrementally, in parts, area by area
+as the upcoming work touches them** — e.g. engine-win window code splits
+while doing shapes work; launcher code splits during the launcher UI
+work. Same destination as the review's module tree, no big-bang split of
+the two large files (`engine-host/src/main.rs`, `engine-script/src/lib.rs`)
+with zero behaviour change. Already-split areas (engine-core modules,
+engine-win UIA/test runner, engine-host sandbox/webedit/diagnostics) stay
+as-is.
+
+## Implementation status (2026-12-23)
+
+Lifecycle implemented, built, and **runtime-proven** (supervisor-81:
+last window closed, `onLastWindowClosed` voted stay, JS ticks continued
+headless indefinitely; shapes expansion — custom polygon + SVG path masks
++ `w.setShape()` — also runtime-proven same build). Repo head at proof
+time: `99f64bd` + README doc commit. **Panel scan-filter implemented**
+(same build round, after user correction — it is host logic, not UI work
+to defer): entry scan → requested chips only + Sandbox + show-all
+fallback, cached by (path, mtime).
+
+Update 2026-12-25: shapes + inter-experience communication both
+runtime-proven (see roadmap items 2–3). Next per roadmap: security
+strengthening and formal extension architecture passes.
