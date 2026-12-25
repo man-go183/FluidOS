@@ -1857,7 +1857,7 @@ impl Supervisor {
                         } else if trimmed.contains("\"t\":") {
                             tracing::warn!(experience = %line_name, line = %trimmed.chars().take(80).collect::<String>(), "ix-like up-pipe line NOT classified (possible interleave/corruption)");
                         } else {
-                            tracing::debug!(experience = %line_name, line = %trimmed.chars().take(48).collect::<String>(), "up-pipe line not classified");
+                            tracing::warn!(experience = %line_name, line = %trimmed.chars().take(48).collect::<String>(), "up-pipe line NOT classified (no HELLO/IX/STATS/HEADLESS/PONG match)");
                         }
                     }
                 }
@@ -4210,6 +4210,8 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     } else if let Some(rest) = trimmed.strip_prefix("IX ") {
                         tracing::info!(experience = %ix_name, len = rest.len(), "inter-experience envelope received on down-pipe");
                         engine_script::push_ix_incoming(rest);
+                    } else {
+                        tracing::warn!(experience = %ix_name, line = %trimmed.chars().take(48).collect::<String>(), "down-pipe line NOT classified (expected STOP or IX)");
                     }
                 }
             }
