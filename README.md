@@ -97,9 +97,18 @@ w.setAlpha(150); w.setClickThrough(true); w.setAlwaysOnTop(true);
 w.setPosition(x, y); w.setSize(w, h); w.close();
 w.setShape("rounded", { radius: 12 }); // re-mask at runtime: rect|rounded|ellipse|custom|svg; resize keeps the shape
 w.setBackdrop("acrylic"); // DWM system backdrop: auto|none|mica|acrylic|tabbed (visible through alpha=0 pixels; colors accept #AARRGGBB)
+w.setBackdrop("acrylic", { tint: "#0A0A0E", opacity: 0.45, blur: 16 }); // style knobs: tint/opacity live, blur rebuilds (shaped windows only)
 w.setVisible(false); w.hide(); w.show();   // independent visibility (hidden window still exists; see lifecycle)
 w.getState();            // {id,x,y,width,height,alpha,clickThrough,alwaysOnTop} | null
 Engine.closeWindow(w); Engine.getWindowState(w);
+// Inter-experience messaging (needs the Messaging toggle in the launcher; supervisor-brokered):
+Engine.send("other-experience", { any: "json" });        // to all running instances of that folder; mailboxed if stopped (cap 100)
+Engine.broadcast({ hello: "all" });                      // to every other running experience (never mailboxed)
+await Engine.request("other-experience", { q: 1 }, 8000); // first responder wins; rejects on timeout (default 10s) / errors
+Engine.onMessage((data, from, at) => {});                // from/at stamped by supervisor; held until handler registers
+Engine.onRequest((data, from) => valueOrPromise);        // return value (or resolved promise) becomes the reply
+await Engine.listExperiences();                          // [{name, instance, running, headless}]
+Engine.selfName();                                       // this experience's folder name
 // Placement extras on createWindow: monitor: 1 (index into Engine.system.displays()
 // order) or "primary" — given x/y are relative to that monitor, omitted axes center.
 // Anchored popup: anchor: other.getState(), placement: "below"|"above"|"left"|"right", offsetX/offsetY gaps.
