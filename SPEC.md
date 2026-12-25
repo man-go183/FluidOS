@@ -74,6 +74,20 @@ Deferred Build 4 UI bits (panel scan-filtering, launcher theme lag) ride
 along with the launcher UI work whenever that happens; they are not the
 next feature.
 
+**Build 4 launcher technology (decided 2026-12-25):** the launcher UI
+moves from hand-drawn Win32 canvas (engine-win) to **WebView2 HTML**
+(vendored assets under `assets/launcher/`, new `weblauncher` module in
+engine-host reusing the proven `webedit.rs` pattern for the editor).
+Rust remains the host language and owns all state (Supervisor,
+permissions, settings, launch/stop) — the choice was never "Rust vs
+WebView2", it was Win32-canvas vs WebView2 for rendering the launcher.
+Modularisation during Build 4 therefore splits Supervisor
+state/handlers/persistence into modules; the canvas drawing code
+(`draw_launcher`/`draw_settings`/`chip`) is retired, not extracted.
+Experience windows stay on engine-win canvas. The native launcher
+remains as fallback until the WebView2 launcher is proven, following
+the editor's WebView2-or-RichEdit pattern.
+
 ## Modularisation stance (decided 2026-12-23)
 
 No standalone modularise-first/refactor phase (disagreed with the review's
