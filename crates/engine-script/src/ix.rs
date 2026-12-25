@@ -10,6 +10,20 @@ static IX_UP_HANDLE: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(Non
 static IX_INCOMING: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// Serializes ALL writes to the up-pipe handle (heartbeat thread in
+/// the host + JS thread here). The pipe is byte-type: per Microsoft's
+/// "Named Pipe Type, Read, and Wait Modes" doc, a byte pipe is an
+/// undifferentiated byte stream — concurrent WriteFile calls from two
+/// threads are not guaranteed to stay intact as units and can
+/// interleave byte-wise, corrupting line framing on the reader side.
+static UP_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Lock held across a batch of up-pipe writes (one WriteFile, or the
+/// heartbeat STATS+PONG pair) so batches cannot interleave.
+pub fn lock_up_write() -> std::sync::MutexGuard<'static, ()> {
+    UP_WRITE_LOCK.lock().unwrap()
+}
+
 /// Host entry point: register the up-pipe handle for IX writes.
 pub fn set_ix_up_handle(handle: usize) {
     *IX_UP_HANDLE.lock().unwrap() = Some(handle);
@@ -36,6 +50,7 @@ pub fn ix_write_line(json: &str) -> bool {
     let mut buf = json.as_bytes().to_vec();
     buf.push(b'\n');
     let mut written: u32 = 0;
+    let _write_guard = lock_up_write();
     let ok = unsafe {
         WriteFile(
             HANDLE(handle as *mut core::ffi::c_void),
