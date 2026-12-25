@@ -59,6 +59,19 @@ pub struct AppSettings {
     /// (chunked-callback) response.
     #[serde(default = "default_stream_mb")]
     pub stream_mb: u64,
+    /// Global ceiling for per-experience CPU quota, in hundredths of
+    /// a core (200 = 2 cores). Per-experience caps sit at or below
+    /// this; enforced as a Job Object CPU-rate hard cap.
+    #[serde(default = "default_cpu_limit")]
+    pub cpu_limit: u64,
+    /// Global ceiling (MiB) for per-experience data-folder disk
+    /// quota. Per-experience caps sit at or below this.
+    #[serde(default = "default_disk_limit_mb")]
+    pub disk_limit_mb: u64,
+    /// When true, a failed sandbox spawn aborts the launch instead
+    /// of falling back to the weaker Job-only (full-token) spawn.
+    #[serde(default)]
+    pub sandbox_fail_closed: bool,
 }
 
 fn default_language_mode() -> String {
@@ -85,6 +98,12 @@ fn default_download_mb() -> u64 {
 fn default_stream_mb() -> u64 {
     1024
 }
+fn default_cpu_limit() -> u64 {
+    200
+}
+fn default_disk_limit_mb() -> u64 {
+    256
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -99,6 +118,9 @@ impl Default for AppSettings {
             fetch_mb: default_fetch_mb(),
             download_mb: default_download_mb(),
             stream_mb: default_stream_mb(),
+            cpu_limit: default_cpu_limit(),
+            disk_limit_mb: default_disk_limit_mb(),
+            sandbox_fail_closed: false,
         }
     }
 }
@@ -236,6 +258,9 @@ pub fn ui_string(key: &str, _lang: &str) -> &'static str {
         "settings.fetch_cap" => "Max fetch (memory)",
         "settings.download_cap" => "Max download (disk)",
         "settings.stream_cap" => "Max stream total",
+        "settings.cpu_cap" => "Max CPU per experience",
+        "settings.disk_cap" => "Max disk data per experience",
+        "settings.fail_closed" => "Sandbox fail-closed (no fallback launch)",
         "settings.diagnostics" => "Export diagnostics bundle",
         "settings.log_tail" => "Export log tail",
         "settings.restart_note" => "Backend/sandbox/editor changes apply to experiences and editors started afterwards. Data folder applies on next FluidOS start.",
