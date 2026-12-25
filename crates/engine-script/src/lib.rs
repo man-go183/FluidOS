@@ -104,7 +104,7 @@ pub fn stay_alive() -> bool {
 }
 
 pub mod ix;
-pub use ix::{push_ix_incoming, set_ix_up_handle};
+pub use ix::{lock_up_write, push_ix_incoming, set_ix_up_handle};
 use ix::ix_write_line;
 
 const TIMERS_AND_EVENTS_JS: &str = r#"
