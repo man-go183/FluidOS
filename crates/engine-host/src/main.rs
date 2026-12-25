@@ -892,6 +892,10 @@ enum HitAction {
     DeleteExp,
     ScrollUp,
     ScrollDown,
+    PanelScrollUp,
+    PanelScrollDown,
+    SettingsScrollUp,
+    SettingsScrollDown,
     PasteRun,
     SaveAsPaste,
     /// Per-experience "Launch at startup" mark toggle.
@@ -945,6 +949,9 @@ struct Supervisor {
     paste_hwnd: usize,
     query: String,
     scroll: usize,
+    panel_scroll: usize,
+    panel_scroll_entry: usize,
+    settings_scroll: usize,
     delete_armed: Option<String>,
     hits: Vec<Hit>,
     status: String,
@@ -2663,6 +2670,7 @@ impl Supervisor {
                         HitAction::Permission(cap) => self.toggle_permission(entry, cap),
                         HitAction::ToggleShowAllCaps => {
                             self.show_all_caps = !self.show_all_caps;
+                            self.panel_scroll = 0;
                             self.dirty = true;
                         }
                         HitAction::CycleExpFetchCap => self.cycle_exp_limit(entry, 0),
@@ -2704,6 +2712,22 @@ impl Supervisor {
                         }
                         HitAction::ScrollDown => {
                             self.scroll += 1;
+                            self.dirty = true;
+                        }
+                        HitAction::PanelScrollUp => {
+                            self.panel_scroll = self.panel_scroll.saturating_sub(1);
+                            self.dirty = true;
+                        }
+                        HitAction::PanelScrollDown => {
+                            self.panel_scroll += 1;
+                            self.dirty = true;
+                        }
+                        HitAction::SettingsScrollUp => {
+                            self.settings_scroll = self.settings_scroll.saturating_sub(1);
+                            self.dirty = true;
+                        }
+                        HitAction::SettingsScrollDown => {
+                            self.settings_scroll += 1;
                             self.dirty = true;
                         }
                         HitAction::PasteRun => self.run_pasted(false),
@@ -3397,14 +3421,30 @@ impl Supervisor {
                     color: pal.muted,
                 });
                 let cols = if CAPABILITIES.len() > 12 { 6 } else { 4 };
-                let chip_pitch = if cols == 6 { 120.0 } else { 180.0 };
-                let chip_w = if cols == 6 { 110.0 } else { 170.0 };
+                let chip_pitch = if cols == 6 { 112.0 } else { 168.0 };
+                let chip_w = if cols == 6 { 104.0 } else { 160.0 };
                 // Scan-filter: by default only the chips this entry's
                 // code actually requests are shown (Sandbox stays in the
                 // header row); the toggle reveals all 19 as the fallback
                 // for dynamically-dispatched APIs the scan can't see.
                 let requested = self.requested_capabilities(&entry);
                 let filtering = !self.show_all_caps;
+                // The chips grid scrolls like the experience list:
+                // 3 rows visible in the band above the limit chips,
+                // so "Show all" (19 caps) can never run into them.
+                let total_rows = CAPABILITIES
+                    .iter()
+                    .filter(|(cap, _)| !filtering || requested.iter().any(|r| r == *cap))
+                    .count()
+                    .div_ceil(cols);
+                if self.panel_scroll_entry != selected_index {
+                    self.panel_scroll = 0;
+                    self.panel_scroll_entry = selected_index;
+                }
+                let max_panel_scroll = total_rows.saturating_sub(3);
+                if self.panel_scroll > max_panel_scroll {
+                    self.panel_scroll = max_panel_scroll;
+                }
                 commands.push(DrawCommand::FillRoundedRectangle {
                     x: 330.0,
                     y: 396.0,
@@ -3440,10 +3480,13 @@ impl Supervisor {
                         continue;
                     }
                     let col = (disp_index % cols) as f32;
-                    let row = (disp_index / cols) as f32;
+                    let row = disp_index / cols;
                     disp_index += 1;
+                    if row < self.panel_scroll || row >= self.panel_scroll + 3 {
+                        continue;
+                    }
                     let x = 24.0 + col * chip_pitch;
-                    let y = 424.0 + row * 34.0;
+                    let y = 424.0 + (row - self.panel_scroll) as f32 * 33.0;
                     let on = if *capability == "headless" {
                         self.headless_effective_host(&entry)
                     } else {
@@ -3479,6 +3522,38 @@ impl Supervisor {
                         h: 28.0,
                     });
                 }
+                // Scroll gutter for the chips band (right edge, clear
+                // of the grid which now ends at x=688).
+                for (label, y, action) in [
+                    ("▲", 424.0, HitAction::PanelScrollUp),
+                    ("▼", 457.0, HitAction::PanelScrollDown),
+                ] {
+                    commands.push(DrawCommand::FillRoundedRectangle {
+                        x: 704.0,
+                        y,
+                        width: 32.0,
+                        height: 28.0,
+                        radius: 8.0,
+                        color: pal.slate,
+                    });
+                    commands.push(DrawCommand::Text {
+                        content: label.to_string(),
+                        x: 713.0,
+                        y: y + 5.0,
+                        width: 14.0,
+                        height: 18.0,
+                        size: 12.0,
+                        color: pal.text,
+                    });
+                    hits.push(Hit {
+                        entry: selected_index,
+                        action,
+                        x: 704.0,
+                        y,
+                        w: 32.0,
+                        h: 28.0,
+                    });
+                }
                 // Network size-limit chips (per-experience caps;
                 // the runtime clamps them to the global ceilings).
                 {
@@ -3506,7 +3581,7 @@ impl Supervisor {
                     for (label, action, x, w) in limit_chips {
                         commands.push(DrawCommand::FillRoundedRectangle {
                             x,
-                            y: 528.0,
+                            y: 522.0,
                             width: w,
                             height: 28.0,
                             radius: 8.0,
@@ -3515,7 +3590,7 @@ impl Supervisor {
                         commands.push(DrawCommand::Text {
                             content: label,
                             x: x + 12.0,
-                            y: 533.0,
+                            y: 527.0,
                             width: w - 16.0,
                             height: 20.0,
                             size: 13.0,
@@ -3525,7 +3600,7 @@ impl Supervisor {
                             entry: selected_index,
                             action,
                             x,
-                            y: 528.0,
+                            y: 522.0,
                             w,
                             h: 28.0,
                         });
@@ -3551,7 +3626,7 @@ impl Supervisor {
                     for (label, action, x, w) in quota_chips {
                         commands.push(DrawCommand::FillRoundedRectangle {
                             x,
-                            y: 562.0,
+                            y: 554.0,
                             width: w,
                             height: 28.0,
                             radius: 8.0,
@@ -3560,7 +3635,7 @@ impl Supervisor {
                         commands.push(DrawCommand::Text {
                             content: label,
                             x: x + 12.0,
-                            y: 567.0,
+                            y: 559.0,
                             width: w - 16.0,
                             height: 20.0,
                             size: 13.0,
@@ -3570,7 +3645,7 @@ impl Supervisor {
                             entry: selected_index,
                             action,
                             x,
-                            y: 562.0,
+                            y: 554.0,
                             w,
                             h: 28.0,
                         });
@@ -3627,13 +3702,13 @@ impl Supervisor {
             }
         }
 
-        // Pasted-JS row: native EDIT at (24,552); Save-as uses the search
+        // Pasted-JS row: native EDIT at (24,606); Save-as uses the search
         // box text as the experience name.
         commands.push(DrawCommand::Text {
             content: "Pasted JavaScript — Run executes it; Save as installs it under the search-box name:"
                 .to_string(),
             x: 24.0,
-            y: 596.0,
+            y: 586.0,
             width: 712.0,
             height: 20.0,
             size: 12.0,
@@ -3645,7 +3720,7 @@ impl Supervisor {
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
                 x,
-                y: 618.0,
+                y: 634.0,
                 width: 84.0,
                 height: 24.0,
                 radius: 8.0,
@@ -3654,7 +3729,7 @@ impl Supervisor {
             commands.push(DrawCommand::Text {
                 content: label.to_string(),
                 x: x + 10.0,
-                y: 622.0,
+                y: 638.0,
                 width: 64.0,
                 height: 18.0,
                 size: 12.0,
@@ -3664,7 +3739,7 @@ impl Supervisor {
                 entry: usize::MAX,
                 action,
                 x,
-                y: 618.0,
+                y: 634.0,
                 w: 84.0,
                 h: 24.0,
             });
@@ -3991,17 +4066,20 @@ impl Supervisor {
         action: HitAction,
     ) {
         let slate = pal.slate;
+        // Pill width scales with the row width so half-width rows
+        // (Sandbox + Fail-closed side by side) still get a sane pill
+        // instead of a negative one past the row's right edge.
+        let chip_w = (w * 0.34).clamp(84.0, 320.0);
+        let chip_x = x + w - chip_w;
         commands.push(DrawCommand::Text {
             content: label.to_string(),
             x,
             y: y + 5.0,
-            width: 380.0,
+            width: chip_x - x - 10.0,
             height: 20.0,
             size: 13.0,
             color: pal.text,
         });
-        let chip_x = x + 392.0;
-        let chip_w = w - 392.0;
         commands.push(DrawCommand::FillRoundedRectangle {
             x: chip_x,
             y,
@@ -4072,53 +4150,15 @@ impl Supervisor {
         Self::push_text(commands, ui_string("settings.save", "en").to_string(), 642.0, 176.0, 90.0, 13.0, pal.dark_text);
         hits.push(Hit { entry: usize::MAX, action: HitAction::SaveSettings, x: 632.0, y: 172.0, w: 100.0, h: 24.0 });
 
-        Self::chip(pal, commands, hits, 24.0, 246.0, 712.0,
-            ui_string("settings.autostart", "en"),
-            if self.settings.autostart { "ON" } else { "OFF" },
-            self.settings.autostart, HitAction::ToggleAutostart);
-
+        // Settings rows are one scrollable list (33 px pitch, same
+        // pattern as the experience list): rows outside the visible
+        // band are skipped, never drawn over the buttons below, so
+        // adding a row can never stack onto them.
         let lang_value = if self.settings.language == "auto" {
             ui_string("settings.language.auto", "en")
         } else {
             ui_string("settings.language.en", "en")
         };
-        Self::chip(pal, commands, hits, 24.0, 279.0, 712.0,
-            ui_string("settings.language", "en"),
-            lang_value,
-            self.settings.language != "auto", HitAction::CycleLanguage);
-
-        Self::chip(pal, commands, hits, 24.0, 312.0, 712.0,
-            ui_string("settings.render", "en"),
-            if self.settings.wants_dcomp() {
-                ui_string("settings.render.dcomp", "en")
-            } else {
-                ui_string("settings.render.hwnd", "en")
-            },
-            self.settings.wants_dcomp(), HitAction::CycleRender);
-
-        Self::chip(pal, commands, hits, 24.0, 345.0, 348.0,
-            ui_string("settings.sandbox", "en"),
-            if self.settings.wants_restricted_sandbox() {
-                ui_string("settings.sandbox.restricted", "en")
-            } else {
-                ui_string("settings.sandbox.job", "en")
-            },
-            self.settings.wants_restricted_sandbox(), HitAction::CycleSandbox);
-
-        Self::chip(pal, commands, hits, 384.0, 345.0, 352.0,
-            ui_string("settings.fail_closed", "en"),
-            if self.settings.sandbox_fail_closed { "ON" } else { "OFF" },
-            self.settings.sandbox_fail_closed, HitAction::ToggleFailClosed);
-
-        Self::chip(pal, commands, hits, 24.0, 378.0, 712.0,
-            ui_string("settings.editor", "en"),
-            if self.settings.wants_webview2_editor() {
-                ui_string("settings.editor.webview2", "en")
-            } else {
-                ui_string("settings.editor.richedit", "en")
-            },
-            self.settings.wants_webview2_editor(), HitAction::CycleEditor);
-
         let theme_value = match self.settings.theme_mode() {
             "dark" => ui_string("settings.theme.dark", "en").to_string(),
             "light" => ui_string("settings.theme.light", "en").to_string(),
@@ -4128,30 +4168,155 @@ impl Supervisor {
                 if windows_system_dark() { "dark" } else { "light" }
             ),
         };
-        Self::chip(pal, commands, hits, 24.0, 411.0, 712.0,
-            ui_string("settings.theme", "en"),
-            &theme_value,
-            self.settings.theme_mode() != "light", HitAction::CycleTheme);
-
-        Self::chip(pal, commands, hits, 24.0, 444.0, 712.0,
-            ui_string("settings.fetch_cap", "en"),
-            &fmt_mb(self.settings.fetch_mb), true, HitAction::CycleFetchCap);
-
-        Self::chip(pal, commands, hits, 24.0, 477.0, 712.0,
-            ui_string("settings.download_cap", "en"),
-            &fmt_mb(self.settings.download_mb), true, HitAction::CycleDownloadCap);
-
-        Self::chip(pal, commands, hits, 24.0, 510.0, 712.0,
-            ui_string("settings.stream_cap", "en"),
-            &fmt_mb(self.settings.stream_mb), true, HitAction::CycleStreamCap);
-
-        Self::chip(pal, commands, hits, 24.0, 543.0, 712.0,
-            ui_string("settings.cpu_cap", "en"),
-            &fmt_cores(self.settings.cpu_limit), true, HitAction::CycleCpuCap);
-
-        Self::chip(pal, commands, hits, 24.0, 576.0, 712.0,
-            ui_string("settings.disk_cap", "en"),
-            &fmt_mb(self.settings.disk_limit_mb), true, HitAction::CycleDiskCap);
+        let rows: Vec<(String, String, bool, HitAction, f32, f32)> = vec![
+            (
+                ui_string("settings.autostart", "en").to_string(),
+                if self.settings.autostart { "ON" } else { "OFF" }.to_string(),
+                self.settings.autostart,
+                HitAction::ToggleAutostart,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.language", "en").to_string(),
+                lang_value.to_string(),
+                self.settings.language != "auto",
+                HitAction::CycleLanguage,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.render", "en").to_string(),
+                if self.settings.wants_dcomp() {
+                    ui_string("settings.render.dcomp", "en")
+                } else {
+                    ui_string("settings.render.hwnd", "en")
+                }
+                .to_string(),
+                self.settings.wants_dcomp(),
+                HitAction::CycleRender,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.sandbox", "en").to_string(),
+                if self.settings.wants_restricted_sandbox() {
+                    ui_string("settings.sandbox.restricted", "en")
+                } else {
+                    ui_string("settings.sandbox.job", "en")
+                }
+                .to_string(),
+                self.settings.wants_restricted_sandbox(),
+                HitAction::CycleSandbox,
+                24.0,
+                332.0,
+            ),
+            (
+                ui_string("settings.fail_closed", "en").to_string(),
+                if self.settings.sandbox_fail_closed { "ON" } else { "OFF" }.to_string(),
+                self.settings.sandbox_fail_closed,
+                HitAction::ToggleFailClosed,
+                364.0,
+                332.0,
+            ),
+            (
+                ui_string("settings.editor", "en").to_string(),
+                if self.settings.wants_webview2_editor() {
+                    ui_string("settings.editor.webview2", "en")
+                } else {
+                    ui_string("settings.editor.richedit", "en")
+                }
+                .to_string(),
+                self.settings.wants_webview2_editor(),
+                HitAction::CycleEditor,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.theme", "en").to_string(),
+                theme_value.clone(),
+                self.settings.theme_mode() != "light",
+                HitAction::CycleTheme,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.fetch_cap", "en").to_string(),
+                fmt_mb(self.settings.fetch_mb),
+                true,
+                HitAction::CycleFetchCap,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.download_cap", "en").to_string(),
+                fmt_mb(self.settings.download_mb),
+                true,
+                HitAction::CycleDownloadCap,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.stream_cap", "en").to_string(),
+                fmt_mb(self.settings.stream_mb),
+                true,
+                HitAction::CycleStreamCap,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.cpu_cap", "en").to_string(),
+                fmt_cores(self.settings.cpu_limit),
+                true,
+                HitAction::CycleCpuCap,
+                24.0,
+                672.0,
+            ),
+            (
+                ui_string("settings.disk_cap", "en").to_string(),
+                fmt_mb(self.settings.disk_limit_mb),
+                true,
+                HitAction::CycleDiskCap,
+                24.0,
+                672.0,
+            ),
+        ];
+        let max_settings_scroll = rows.len().saturating_sub(1);
+        if self.settings_scroll > max_settings_scroll {
+            self.settings_scroll = max_settings_scroll;
+        }
+        for (i, (label, value, on, action, x, w)) in rows.iter().enumerate() {
+            let visible = i as i32 - self.settings_scroll as i32;
+            if !(0..=10).contains(&visible) {
+                continue;
+            }
+            let y = 246.0 + visible as f32 * 33.0;
+            Self::chip(pal, commands, hits, *x, y, *w, label, value, *on, *action);
+        }
+        // Scroll gutter (rows end at x=696; buttons sit clear of them).
+        for (label, y, action) in [
+            ("▲", 246.0, HitAction::SettingsScrollUp),
+            ("▼", 282.0, HitAction::SettingsScrollDown),
+        ] {
+            commands.push(DrawCommand::FillRoundedRectangle {
+                x: 704.0,
+                y,
+                width: 32.0,
+                height: 28.0,
+                radius: 8.0,
+                color: slate,
+            });
+            commands.push(DrawCommand::Text {
+                content: label.to_string(),
+                x: 713.0,
+                y: y + 5.0,
+                width: 14.0,
+                height: 18.0,
+                size: 12.0,
+                color: pal.text,
+            });
+            hits.push(Hit { entry: usize::MAX, action, x: 704.0, y, w: 32.0, h: 28.0 });
+        }
 
         for (label, x, action) in [
             (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
@@ -4209,6 +4374,9 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             paste_hwnd: 0,
             query: String::new(),
             scroll: 0,
+            panel_scroll: 0,
+            panel_scroll_entry: usize::MAX,
+            settings_scroll: 0,
             delete_armed: None,
             hits: Vec::new(),
             status: String::new(),
@@ -4279,7 +4447,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
     // Native EDIT children on the launcher (search box + paste-JS box).
     // The engine has no text-input widget, so these are plain child
     // controls polled on tick. Positions match draw(): search at
-    // (84,52,300x24) beside the "Search" label; paste at (24,584,520x24).
+    // (84,52,300x24) beside the "Search" label; paste at (24,606,520x24).
     #[cfg(windows)]
     if let Some(launcher_hwnd) = engine_win::hwnd_of(launcher) {
         unsafe {
@@ -4338,7 +4506,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
                 }
             };
             let search_hwnd = make_edit(84, 52, 300, 24, 0);
-            let paste_hwnd = make_edit(24, 584, 520, 24, ES_MULTILINE);
+            let paste_hwnd = make_edit(24, 606, 520, 24, ES_MULTILINE);
             let _ = paste_hwnd; // WS_VSCROLL unused: single-row paste box
             // Settings-view data-folder field (hidden until Settings opens).
             let settings_hwnd = make_edit(24, 172, 600, 24, ES_AUTOHSCROLL);
