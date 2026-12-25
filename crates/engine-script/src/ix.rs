@@ -65,7 +65,7 @@ pub fn ix_write_line(json: &str) -> bool {
         )
         .is_ok()
     };
-    tracing::info!(target: "js", handle = handle, bytes = buf.len(), written = written, ok = ok, "ix_write_line result");
+    tracing::debug!(target: "js", handle = handle, bytes = buf.len(), written = written, ok = ok, "ix_write_line result");
     if !ok {
         tracing::warn!(target: "js", bytes = buf.len(), "inter-experience pipe write failed; message lost");
     }
