@@ -47,7 +47,12 @@ pub fn ix_write_line(json: &str) -> bool {
         Some(h) => h,
         None => return false,
     };
-    let mut buf = json.as_bytes().to_vec();
+    // Wire format: the supervisor reader only classifies up-pipe
+    // lines starting with "IX " — the prefix is part of the frame
+    // and must be written here (its absence silently dropped every
+    // inter-experience message; caught by reader preview warns).
+    let mut buf = b"IX ".to_vec();
+    buf.extend_from_slice(json.as_bytes());
     buf.push(b'\n');
     let mut written: u32 = 0;
     let _write_guard = lock_up_write();
