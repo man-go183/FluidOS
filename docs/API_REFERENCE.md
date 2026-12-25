@@ -148,6 +148,11 @@ Mapping:
 | `devices` | `printers`, `bluetoothDevices` |
 | Sandbox (per-experience chip) | launch token: ON = restricted Low-integrity sandbox (default); OFF = full-user token with Job limits (confirmation required; explicit per-experience choice wins over the Settings default) |
 | Write files (chip, shown only while sandbox is OFF; reset OFF on every sandbox ON→OFF transition) | `writeFile`, `registryWriteString` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
+| CPU (per-experience chip, preset cycle) | Job Object CPU-rate hard cap in cores (0.5/1/2/4); per-experience value clamped by the Settings ceiling (default 2 cores, max 4) |
+| Disk data (per-experience chip, preset cycle) | `data/<experience>/` quota (64 MiB/256 MiB/1 GiB presets): `storage.set` rejects over-quota writes, supervisor warns on breach; clamped by the Settings ceiling (default 256 MiB) |
+| Sandbox fail-closed (Settings toggle) | ON: a failed sandbox spawn refuses to launch instead of falling back to the weaker Job-only spawn |
+
+Sensitive calls (`clipboardSet`, `screenshot`, `screenshotRegion`, `openUrl`, `openPath`, `registryWriteString`, `killProcess`, `writeFile`, `download`) write an `AUDIT` line (api + experience) to the experience log.
 
 ## Settings, profiling, sandbox (launcher)
 
