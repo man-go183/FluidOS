@@ -3609,6 +3609,7 @@ impl Supervisor {
                 // CPU / disk quota chips (per-experience presets;
                 // clamped by the global ceilings in Settings).
                 {
+                    let (_, _, _, lc, lk) = self.load_limits(&entry.name);
                     let quota_chips = [
                         (
                             format!("CPU: {}", fmt_cores(lc.unwrap_or(200))),
