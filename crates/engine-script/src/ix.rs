@@ -21,7 +21,7 @@ pub fn push_ix_incoming(line: &str) {
     match serde_json::from_str::<serde_json::Value>(line) {
         Ok(v) => IX_INCOMING.lock().unwrap().push_back(v),
         Err(_) => {
-            tracing::warn!(target: "js", line_len = line.len(), "ignoring malformed inter-experience message")
+            tracing::warn!(target: "js", line_len = line.len(), preview = %line.chars().take(80).collect::<String>(), "ignoring malformed inter-experience message")
         }
     }
 }
