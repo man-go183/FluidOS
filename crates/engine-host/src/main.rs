@@ -149,15 +149,17 @@ fn read_edit_text(hwnd_usize: usize) -> String {
 /// the child, and the OS reclaims it when the supervisor exits.
 /// Returns false when any step failed (callers log it — a child running
 /// without kernel limits must never be silent).
-fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
+fn assign_job_limits(process_raw: *mut std::ffi::c_void, cpu_rate: u32) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::System::JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
-            JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-            JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+            JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation,
+            JOBOBJECT_CPU_RATE_CONTROL_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_CPU_RATE_CONTROL,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
         };
         use windows_core::PCWSTR;
         let job = match CreateJobObjectW(None, PCWSTR::null()) {
@@ -165,17 +167,37 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
             Err(_) => return false,
         };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let cpu_flag = if cpu_rate > 0 {
+            JOB_OBJECT_LIMIT_CPU_RATE_CONTROL
+        } else {
+            JOB_OBJECT_LIMIT(0)
+        };
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
             | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            | JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+            | JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | cpu_flag;
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
         limits.ProcessMemoryLimit = 1_073_741_824; // 1 GiB
-        let ok = SetInformationJobObject(
+        let mut ok = SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
             &limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION as *const core::ffi::c_void,
             std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         );
+        if ok.is_ok() && cpu_rate > 0 {
+            // Kernel hard cap: CpuRate is percent-of-total-cpu x 100.
+            let mut rate_info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            rate_info.ControlFlags =
+                JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+            rate_info.Anonymous.CpuRate = cpu_rate;
+            ok = SetInformationJobObject(
+                job,
+                JobObjectCpuRateControlInformation,
+                &rate_info as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION
+                    as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            );
+        }
         if ok.is_ok() {
             AssignProcessToJobObject(job, HANDLE(process_raw)).is_ok()
         } else {
@@ -185,6 +207,7 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void) -> bool {
     }
     #[cfg(not(windows))]
     {
+        let _ = cpu_rate;
         let _ = process_raw;
         false
     }
@@ -821,6 +844,9 @@ struct Running {
     js_last_ms: f64,
     js_max_ms: f64,
     last_profile: Instant,
+    /// Disk-quota sweep state (30 s cadence, warn-once per breach).
+    last_disk_check: Instant,
+    disk_warned: bool,
     /// Runtime reported it is staying alive headless (last window
     /// closed, lifecycle callback voted stay).
     headless: bool,
@@ -884,9 +910,14 @@ enum HitAction {
     CycleFetchCap,
     CycleDownloadCap,
     CycleStreamCap,
+    CycleCpuCap,
+    CycleDiskCap,
+    ToggleFailClosed,
     CycleExpFetchCap,
     CycleExpDownloadCap,
     CycleExpStreamCap,
+    CycleExpCpuCap,
+    CycleExpDiskCap,
     SaveSettings,
     ExportDiagnostics,
     ExportLogTail,
@@ -1029,6 +1060,12 @@ const CAPABILITIES: [(&str, &str); 20] = [
 /// ceilings and per-experience operative caps share the ladders.
 const FETCH_MB_LADDER: [u64; 4] = [1, 5, 10, 25];
 const DOWNLOAD_MB_LADDER: [u64; 5] = [100, 500, 1024, 5120, 20480];
+/// CPU quota ladder in hundredths of a core (50 = 0.5 core ... 400 =
+/// 4 cores, the hard ceiling). Preset cycle only — no free numbers.
+const CPU_X100_LADDER: [u64; 4] = [50, 100, 200, 400];
+/// Per-experience data-folder disk quota ladder (MiB); 1024 is the
+/// hard ceiling.
+const DISK_MB_LADDER: [u64; 3] = [64, 256, 1024];
 
 fn next_ladder(cur: u64, ladder: &[u64]) -> u64 {
     ladder.iter().copied().find(|v| *v > cur).unwrap_or(ladder[0])
@@ -1040,6 +1077,58 @@ fn fmt_mb(mb: u64) -> String {
     } else {
         format!("{mb} MB")
     }
+}
+
+fn fmt_cores(x100: u64) -> String {
+    match x100 {
+        50 => "0.5 core".to_string(),
+        100 => "1 core".to_string(),
+        _ => format!("{} cores", x100 / 100),
+    }
+}
+
+/// Logical processor count for CPU-rate conversion (Job CPU rate is
+/// a percentage of TOTAL cpu; presets are expressed in cores).
+fn logical_cores() -> u64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as u64)
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Effective CPU quota (hundredths of a core) for an experience:
+/// per-experience preset clamped by the global ceiling; the result
+/// never exceeds the preset ladder maximum or the machine size.
+fn effective_cpu_x100(per_exp: Option<u64>, ceiling_x100: u64) -> u64 {
+    let v = per_exp.unwrap_or(200).min(ceiling_x100.max(50)).max(50);
+    v.min(CPU_X100_LADDER[CPU_X100_LADDER.len() - 1])
+}
+
+/// Effective disk quota (MiB) for an experience: per-experience
+/// preset clamped by the global ceiling (1 GiB max).
+fn effective_disk_mb(per_exp: Option<u64>, ceiling_mb: u64) -> u64 {
+    per_exp
+        .unwrap_or(256)
+        .min(ceiling_mb.max(64))
+        .clamp(64, DISK_MB_LADDER[DISK_MB_LADDER.len() - 1])
+}
+
+/// Recursive byte size of a directory tree (0 when missing).
+fn dir_size_bytes(root: &Path) -> u64 {
+    fn walk(p: &Path, total: &mut u64) {
+        let Ok(rd) = std::fs::read_dir(p) else { return };
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.is_dir() {
+                walk(&path, total);
+            } else if let Ok(m) = e.metadata() {
+                *total = total.saturating_add(m.len());
+            }
+        }
+    }
+    let mut total: u64 = 0;
+    walk(root, &mut total);
+    total
 }
 
 /// Recursively copy a dropped experience folder into Experiences/<name>/.
@@ -1138,14 +1227,14 @@ impl Supervisor {
     fn load_permissions_file(
         &self,
         entry_name: &str,
-    ) -> (Vec<String>, (Option<u64>, Option<u64>, Option<u64>)) {
+    ) -> (Vec<String>, (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>)) {
         let text = match std::fs::read_to_string(self.permissions_path(entry_name)) {
             Ok(t) => t,
-            Err(_) => return (Vec::new(), (None, None, None)),
+            Err(_) => return (Vec::new(), (None, None, None, None, None)),
         };
         let v: serde_json::Value = match serde_json::from_str(&text) {
             Ok(v) => v,
-            Err(_) => return (Vec::new(), (None, None, None)),
+            Err(_) => return (Vec::new(), (None, None, None, None, None)),
         };
         let grants = match &v {
             serde_json::Value::Array(a) => a
@@ -1164,7 +1253,16 @@ impl Supervisor {
             _ => Vec::new(),
         };
         let lim = |k: &str| v.get("limits").and_then(|l| l.get(k)).and_then(|n| n.as_u64());
-        (grants, (lim("fetch_mb"), lim("download_mb"), lim("stream_mb")))
+        (
+            grants,
+            (
+                lim("fetch_mb"),
+                lim("download_mb"),
+                lim("stream_mb"),
+                lim("cpu_x100"),
+                lim("disk_mb"),
+            ),
+        )
     }
 
     fn load_toggles(&self, entry_name: &str) -> Vec<String> {
@@ -1193,7 +1291,10 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
-    fn load_limits(&self, entry_name: &str) -> (Option<u64>, Option<u64>, Option<u64>) {
+    fn load_limits(
+        &self,
+        entry_name: &str,
+    ) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
         self.load_permissions_file(entry_name).1
     }
 
@@ -1201,14 +1302,18 @@ impl Supervisor {
         &self,
         entry_name: &str,
         toggles: &[String],
-        limits: (Option<u64>, Option<u64>, Option<u64>),
+        limits: (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>),
         denies: &[String],
     ) -> Option<()> {
         let path = self.permissions_path(entry_name);
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let no_limits = limits.0.is_none() && limits.1.is_none() && limits.2.is_none();
+        let no_limits = limits.0.is_none()
+            && limits.1.is_none()
+            && limits.2.is_none()
+            && limits.3.is_none()
+            && limits.4.is_none();
         let text = if no_limits && denies.is_empty() {
             serde_json::to_string(toggles).ok()?
         } else {
@@ -1227,6 +1332,12 @@ impl Supervisor {
                 }
                 if let Some(v) = limits.2 {
                     lim.insert("stream_mb".to_string(), serde_json::Value::from(v));
+                }
+                if let Some(v) = limits.3 {
+                    lim.insert("cpu_x100".to_string(), serde_json::Value::from(v));
+                }
+                if let Some(v) = limits.4 {
+                    lim.insert("disk_mb".to_string(), serde_json::Value::from(v));
                 }
                 obj.insert("limits".to_string(), serde_json::Value::Object(lim));
             }
@@ -1250,7 +1361,7 @@ impl Supervisor {
     fn save_limits(
         &self,
         entry_name: &str,
-        limits: (Option<u64>, Option<u64>, Option<u64>),
+        limits: (Option<u64>, Option<u64>, Option<u64>, Option<u64>, Option<u64>),
     ) -> Option<()> {
         let toggles = self.load_toggles(entry_name);
         let denies = self.load_denies(entry_name);
@@ -1318,32 +1429,44 @@ impl Supervisor {
         let Some(entry_data) = self.entries.get(entry).cloned() else {
             return;
         };
-        let (mut f, mut d, mut s) = self.load_limits(&entry_data.name);
-        let (label, value, ceiling) = match kind {
+        let (mut f, mut d, mut s, mut c, mut k) = self.load_limits(&entry_data.name);
+        let (label, value_text, ceiling_text) = match kind {
             0 => {
                 let v = next_ladder(f.unwrap_or(10), &FETCH_MB_LADDER);
                 f = Some(v);
-                ("Fetch mem", v, self.settings.fetch_mb)
+                ("Fetch mem", fmt_mb(v), fmt_mb(self.settings.fetch_mb))
             }
             1 => {
                 let v = next_ladder(d.unwrap_or(1024), &DOWNLOAD_MB_LADDER);
                 d = Some(v);
-                ("Download", v, self.settings.download_mb)
+                ("Download", fmt_mb(v), fmt_mb(self.settings.download_mb))
             }
-            _ => {
+            2 => {
                 let v = next_ladder(s.unwrap_or(1024), &DOWNLOAD_MB_LADDER);
                 s = Some(v);
-                ("Stream total", v, self.settings.stream_mb)
+                ("Stream total", fmt_mb(v), fmt_mb(self.settings.stream_mb))
+            }
+            3 => {
+                let v = next_ladder(c.unwrap_or(200), &CPU_X100_LADDER)
+                    .min(self.settings.cpu_limit.max(50));
+                c = Some(v);
+                ("CPU", fmt_cores(v), fmt_cores(self.settings.cpu_limit))
+            }
+            _ => {
+                let v = next_ladder(k.unwrap_or(256), &DISK_MB_LADDER)
+                    .min(self.settings.disk_limit_mb.max(64));
+                k = Some(v);
+                ("Disk data", fmt_mb(v), fmt_mb(self.settings.disk_limit_mb))
             }
         };
-        match self.save_limits(&entry_data.name, (f, d, s)) {
+        match self.save_limits(&entry_data.name, (f, d, s, c, k)) {
             Some(()) => {
                 self.status = format!(
                     "{} limit {} for {} (global ceiling {})",
                     label,
-                    fmt_mb(value),
+                    value_text,
                     entry_data.name,
-                    fmt_mb(ceiling),
+                    ceiling_text,
                 )
             }
             None => {
@@ -1597,14 +1720,21 @@ impl Supervisor {
             return;
         }
         self.counter += 1;
-        let pipe_name = format!("FluidOS-{}-{}", std::process::id(), self.counter);
+        let token = make_ipc_token(self.counter);
+        // Pipe name embeds the per-launch token: names are not
+        // guessable/enumerable from pid+counter alone (pipe DACL
+        // for sandboxed runtimes is necessarily broad).
+        let pipe_name = format!("FluidOS-{}-{}-{}", std::process::id(), self.counter, token);
         // Two pipes, one per direction: concurrent synchronous ops on a
         // single pipe endpoint serialize (a write blocks behind a
         // pending read), so heartbeat (up) and STOP commands (down)
         // never share an endpoint in either process.
         let down_pipe_name = format!("{pipe_name}-down");
-        let token = make_ipc_token(self.counter);
         let exp_toggles = self.load_toggles(&name);
+        let exp_limits = self.load_limits(&name);
+        let cpu_x100 = effective_cpu_x100(exp_limits.3, self.settings.cpu_limit);
+        // Job CPU rate: percent-of-total x 100 (5000 = 50%).
+        let cpu_rate = ((cpu_x100 * 100) / logical_cores()).min(10_000) as u32;
         let want_sandbox = effective_sandboxed(&exp_toggles, self.settings.wants_restricted_sandbox())
             && !matches!(std::env::var("FLUIDOS_SANDBOX").as_deref(), Ok("job"));
         if !want_sandbox {
@@ -1705,7 +1835,7 @@ impl Supervisor {
             match sandbox::spawn_restricted(&exe, &runtime_args, &env_overrides, &exp_dir) {
                 Ok(spawn) => {
                     // Job first, resume second: no unfenced window.
-                    if !assign_job_limits(spawn.process_handle as *mut core::ffi::c_void) {
+                    if !assign_job_limits(spawn.process_handle as *mut core::ffi::c_void, cpu_rate) {
                         self.append_log(&name, "sandbox: Job assignment failed; aborting sandboxed start");
                         sandbox::abandon_sandboxed(&spawn);
                     } else {
@@ -1732,6 +1862,18 @@ impl Supervisor {
                 }
             }
         }
+        if proc_handle.is_none() && want_sandbox && self.settings.sandbox_fail_closed {
+            self.append_log(
+                &name,
+                "sandbox: FAIL-CLOSED (Settings) — refusing to launch unsandboxed after sandbox spawn failure",
+            );
+            self.status =
+                format!("could not start {name}: sandbox spawn failed and fail-closed is ON");
+            self.dirty = true;
+            close_handle_usize(server_handle);
+            close_handle_usize(down_handle);
+            return;
+        }
         if proc_handle.is_none() {
             let mut command = Command::new(&exe);
             command
@@ -1754,7 +1896,7 @@ impl Supervisor {
             // Resource limits (job object) before any output handling.
             {
                 use std::os::windows::io::AsRawHandle;
-                if !assign_job_limits(child.as_raw_handle() as *mut core::ffi::c_void) {
+                if !assign_job_limits(child.as_raw_handle() as *mut core::ffi::c_void, cpu_rate) {
                     self.append_log(
                         &name,
                         "warning: Job assignment failed — process runs without kernel resource limits",
@@ -1831,7 +1973,8 @@ impl Supervisor {
                                 let rest = &trimmed[3..];
                                 let _ = tx.send(ChildEvent::InterExp(line_name.clone(), rest.to_string()));
                             }
-                        } else if let Some(rest) = trimmed.strip_prefix("STATS") {
+                        } else if authed && trimmed.starts_with("STATS") {
+                            let rest = &trimmed[5..];
                             // frame_ms fps js_last_ms js_max_ms
                             let nums: Vec<f64> = rest
                                 .split_whitespace()
@@ -1846,7 +1989,7 @@ impl Supervisor {
                                     nums[3],
                                 ));
                             }
-                        } else if trimmed == "HEADLESS" {
+                        } else if authed && trimmed == "HEADLESS" {
                             let _ = tx.send(ChildEvent::Headless(line_name.clone()));
                         } else if authed && trimmed.contains("PONG") {
                             if !logged_pong {
@@ -1885,6 +2028,8 @@ impl Supervisor {
             last_profile: Instant::now()
                 .checked_sub(Duration::from_millis(600))
                 .unwrap_or_else(Instant::now),
+            last_disk_check: Instant::now(),
+            disk_warned: false,
         });
         self.status = if sandboxed {
             format!("{name} starting (sandboxed)")
@@ -2523,6 +2668,8 @@ impl Supervisor {
                         HitAction::CycleExpFetchCap => self.cycle_exp_limit(entry, 0),
                         HitAction::CycleExpDownloadCap => self.cycle_exp_limit(entry, 1),
                         HitAction::CycleExpStreamCap => self.cycle_exp_limit(entry, 2),
+                        HitAction::CycleExpCpuCap => self.cycle_exp_limit(entry, 3),
+                        HitAction::CycleExpDiskCap => self.cycle_exp_limit(entry, 4),
                         HitAction::ToggleSandbox => self.toggle_sandbox(entry),
                         HitAction::ToggleWrite => self.toggle_write(entry),
                         HitAction::Edit => {
@@ -2671,6 +2818,43 @@ impl Supervisor {
                                 self.status = format!(
                                     "max stream total: {} (per-experience caps clamp to this)",
                                     fmt_mb(self.settings.stream_mb),
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleCpuCap => {
+                            self.settings.cpu_limit =
+                                next_ladder(self.settings.cpu_limit, &CPU_X100_LADDER);
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "max CPU per experience: {} (per-experience caps clamp to this)",
+                                    fmt_cores(self.settings.cpu_limit),
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::CycleDiskCap => {
+                            self.settings.disk_limit_mb =
+                                next_ladder(self.settings.disk_limit_mb, &DISK_MB_LADDER);
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "max disk data per experience: {} (per-experience caps clamp to this)",
+                                    fmt_mb(self.settings.disk_limit_mb),
+                                );
+                            }
+                            self.dirty = true;
+                        }
+                        HitAction::ToggleFailClosed => {
+                            self.settings.sandbox_fail_closed =
+                                !self.settings.sandbox_fail_closed;
+                            if self.persist_settings() {
+                                self.status = format!(
+                                    "sandbox fail-closed: {} (failed sandbox spawns refuse to launch instead of falling back)",
+                                    if self.settings.sandbox_fail_closed {
+                                        "ON"
+                                    } else {
+                                        "OFF"
+                                    },
                                 );
                             }
                             self.dirty = true;
@@ -3298,7 +3482,7 @@ impl Supervisor {
                 // Network size-limit chips (per-experience caps;
                 // the runtime clamps them to the global ceilings).
                 {
-                    let (lf, ld, ls) = self.load_limits(&entry.name);
+                    let (lf, ld, ls, lc, lk) = self.load_limits(&entry.name);
                     let limit_chips = [
                         (
                             format!("Fetch mem: {}", fmt_mb(lf.unwrap_or(10))),
@@ -3342,6 +3526,51 @@ impl Supervisor {
                             action,
                             x,
                             y: 528.0,
+                            w,
+                            h: 28.0,
+                        });
+                    }
+                }
+                // CPU / disk quota chips (per-experience presets;
+                // clamped by the global ceilings in Settings).
+                {
+                    let quota_chips = [
+                        (
+                            format!("CPU: {}", fmt_cores(lc.unwrap_or(200))),
+                            HitAction::CycleExpCpuCap,
+                            24.0,
+                            225.0,
+                        ),
+                        (
+                            format!("Disk data: {}", fmt_mb(lk.unwrap_or(256))),
+                            HitAction::CycleExpDiskCap,
+                            257.0,
+                            225.0,
+                        ),
+                    ];
+                    for (label, action, x, w) in quota_chips {
+                        commands.push(DrawCommand::FillRoundedRectangle {
+                            x,
+                            y: 562.0,
+                            width: w,
+                            height: 28.0,
+                            radius: 8.0,
+                            color: pal.slate,
+                        });
+                        commands.push(DrawCommand::Text {
+                            content: label,
+                            x: x + 12.0,
+                            y: 567.0,
+                            width: w - 16.0,
+                            height: 20.0,
+                            size: 13.0,
+                            color: pal.text,
+                        });
+                        hits.push(Hit {
+                            entry: selected_index,
+                            action,
+                            x,
+                            y: 562.0,
                             w,
                             h: 28.0,
                         });
@@ -3404,7 +3633,7 @@ impl Supervisor {
             content: "Pasted JavaScript — Run executes it; Save as installs it under the search-box name:"
                 .to_string(),
             x: 24.0,
-            y: 564.0,
+            y: 596.0,
             width: 712.0,
             height: 20.0,
             size: 12.0,
@@ -3416,7 +3645,7 @@ impl Supervisor {
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
                 x,
-                y: 584.0,
+                y: 618.0,
                 width: 84.0,
                 height: 24.0,
                 radius: 8.0,
@@ -3425,7 +3654,7 @@ impl Supervisor {
             commands.push(DrawCommand::Text {
                 content: label.to_string(),
                 x: x + 10.0,
-                y: 588.0,
+                y: 622.0,
                 width: 64.0,
                 height: 18.0,
                 size: 12.0,
@@ -3435,7 +3664,7 @@ impl Supervisor {
                 entry: usize::MAX,
                 action,
                 x,
-                y: 584.0,
+                y: 618.0,
                 w: 84.0,
                 h: 24.0,
             });
@@ -3595,10 +3824,37 @@ impl Supervisor {
     /// Sample every running process whose sample is due (~2/s).
     fn sample_profiles(&mut self) -> bool {
         let mut changed = false;
-        for running in &mut self.running {
+        // Disk-quota sweep (30 s cadence): warn once per breach.
+        // Enforcement itself is runtime-side (storage.set rejects
+        // over-quota writes); the supervisor only observes.
+        let disk_quotas: Vec<(String, u64)> = self
+            .running
+            .iter()
+            .map(|r| {
+                (
+                    r.name.clone(),
+                    effective_disk_mb(self.load_limits(&r.name).4, self.settings.disk_limit_mb)
+                        * 1024
+                        * 1024,
+                )
+            })
+            .collect();
+        for (i, running) in self.running.iter_mut().enumerate() {
             if running.last_profile.elapsed() >= Duration::from_millis(500) {
                 sample_process_profile(running);
                 changed = true;
+            }
+            if running.last_disk_check.elapsed() >= Duration::from_secs(30) {
+                running.last_disk_check = Instant::now();
+                let dir = self.data_root.join(sanitize_name(&running.name));
+                let size = dir_size_bytes(&dir);
+                let quota = disk_quotas.get(i).map(|q| q.1).unwrap_or(256 * 1024 * 1024);
+                if size > quota && !running.disk_warned {
+                    running.disk_warned = true;
+                    tracing::warn!(experience = %running.name, size, quota, "data disk quota exceeded (runtime rejects over-quota storage writes)");
+                } else if size <= quota {
+                    running.disk_warned = false;
+                }
             }
         }
         changed
@@ -3659,6 +3915,9 @@ impl Supervisor {
                 "language": self.settings.language,
                 "render_backend": self.settings.render_backend,
                 "sandbox": self.settings.sandbox,
+                "sandbox_fail_closed": self.settings.sandbox_fail_closed,
+                "cpu_limit_x100": self.settings.cpu_limit,
+                "disk_limit_mb": self.settings.disk_limit_mb,
                 "editor": self.settings.editor,
                 "data_dir_override_set": self.settings.data_dir_override.is_some(),
                 "data_root": self.data_root.to_string_lossy(),
@@ -3823,12 +4082,12 @@ impl Supervisor {
         } else {
             ui_string("settings.language.en", "en")
         };
-        Self::chip(pal, commands, hits, 24.0, 282.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 279.0, 712.0,
             ui_string("settings.language", "en"),
             lang_value,
             self.settings.language != "auto", HitAction::CycleLanguage);
 
-        Self::chip(pal, commands, hits, 24.0, 318.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 312.0, 712.0,
             ui_string("settings.render", "en"),
             if self.settings.wants_dcomp() {
                 ui_string("settings.render.dcomp", "en")
@@ -3837,7 +4096,7 @@ impl Supervisor {
             },
             self.settings.wants_dcomp(), HitAction::CycleRender);
 
-        Self::chip(pal, commands, hits, 24.0, 354.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 345.0, 348.0,
             ui_string("settings.sandbox", "en"),
             if self.settings.wants_restricted_sandbox() {
                 ui_string("settings.sandbox.restricted", "en")
@@ -3846,7 +4105,12 @@ impl Supervisor {
             },
             self.settings.wants_restricted_sandbox(), HitAction::CycleSandbox);
 
-        Self::chip(pal, commands, hits, 24.0, 390.0, 712.0,
+        Self::chip(pal, commands, hits, 384.0, 345.0, 352.0,
+            ui_string("settings.fail_closed", "en"),
+            if self.settings.sandbox_fail_closed { "ON" } else { "OFF" },
+            self.settings.sandbox_fail_closed, HitAction::ToggleFailClosed);
+
+        Self::chip(pal, commands, hits, 24.0, 378.0, 712.0,
             ui_string("settings.editor", "en"),
             if self.settings.wants_webview2_editor() {
                 ui_string("settings.editor.webview2", "en")
@@ -3864,38 +4128,46 @@ impl Supervisor {
                 if windows_system_dark() { "dark" } else { "light" }
             ),
         };
-        Self::chip(pal, commands, hits, 24.0, 426.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 411.0, 712.0,
             ui_string("settings.theme", "en"),
             &theme_value,
             self.settings.theme_mode() != "light", HitAction::CycleTheme);
 
-        Self::chip(pal, commands, hits, 24.0, 462.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 444.0, 712.0,
             ui_string("settings.fetch_cap", "en"),
             &fmt_mb(self.settings.fetch_mb), true, HitAction::CycleFetchCap);
 
-        Self::chip(pal, commands, hits, 24.0, 498.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 477.0, 712.0,
             ui_string("settings.download_cap", "en"),
             &fmt_mb(self.settings.download_mb), true, HitAction::CycleDownloadCap);
 
-        Self::chip(pal, commands, hits, 24.0, 534.0, 712.0,
+        Self::chip(pal, commands, hits, 24.0, 510.0, 712.0,
             ui_string("settings.stream_cap", "en"),
             &fmt_mb(self.settings.stream_mb), true, HitAction::CycleStreamCap);
+
+        Self::chip(pal, commands, hits, 24.0, 543.0, 712.0,
+            ui_string("settings.cpu_cap", "en"),
+            &fmt_cores(self.settings.cpu_limit), true, HitAction::CycleCpuCap);
+
+        Self::chip(pal, commands, hits, 24.0, 576.0, 712.0,
+            ui_string("settings.disk_cap", "en"),
+            &fmt_mb(self.settings.disk_limit_mb), true, HitAction::CycleDiskCap);
 
         for (label, x, action) in [
             (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
             (ui_string("settings.log_tail", "en"), 256.0, HitAction::ExportLogTail),
         ] {
             commands.push(DrawCommand::FillRoundedRectangle {
-                x, y: 578.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
+                x, y: 616.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
             });
-            Self::push_text(commands, label.to_string(), x + 12.0, 583.0, 200.0, 13.0, pal.text);
-            hits.push(Hit { entry: usize::MAX, action, x, y: 578.0, w: 220.0, h: 28.0 });
+            Self::push_text(commands, label.to_string(), x + 12.0, 621.0, 200.0, 13.0, pal.text);
+            hits.push(Hit { entry: usize::MAX, action, x, y: 616.0, w: 220.0, h: 28.0 });
         }
 
-        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 622.0, 712.0, 11.0, pal.muted);
+        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 652.0, 712.0, 11.0, pal.muted);
         Self::push_text(commands, 
             format!("Settings file: {}", self.settings_path.display()),
-            24.0, 644.0, 712.0, 11.0, pal.muted,
+            24.0, 674.0, 712.0, 11.0, pal.muted,
         );
     }
 }
