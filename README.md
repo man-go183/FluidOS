@@ -414,10 +414,16 @@ permission chips.
      export as a separate file/button.
    - **Sandbox:** runtimes spawn suspended under a restricted LUA token with
      Low integrity (private data folder labelled Low), placed in their Job
-     Object (1 process / 1 GiB / kill-on-close) *before* resuming; any
-     failure falls back loudly to a Job-only spawn. Full AppContainer tokens
-     are **not** done: token creation would need `CreateAppContainerToken`,
-     which is not a documented export and is absent from windows 0.58.
+     Object (1 process / 1 GiB / kill-on-close / CPU-rate hard cap) *before*
+     resuming; any failure falls back loudly to a Job-only spawn unless
+     Settings → Sandbox fail-closed is ON (then the launch is refused).
+     Per-experience CPU (0.5–4 cores) and disk-data (64 MiB–1 GiB) quotas
+     are preset cycles clamped by Settings ceilings — no free numeric
+     entry anywhere; `storage.set` rejects over-quota writes. Sensitive
+     API calls leave an `AUDIT` line in the experience log. Full
+     AppContainer tokens are **not** done: token creation would need
+     `CreateAppContainerToken`, which is not a documented export and is
+     absent from windows 0.58.
    - **Rendering backend:** DirectComposition + DXGI swap chain behind
      `FLUIDOS_RENDER_BACKEND=dcomp` / Settings (D3D11 device → swap chain →
      DComp visual → D2D DXGI-surface target), with automatic HWND fallback
