@@ -4250,6 +4250,10 @@ fn run_runtime(path: PathBuf, pipe_name: String, ipc_token: String) -> CoreResul
                     "STATS {:.3} {:.2} {:.3} {:.3}\n",
                     frame.frame_ms, frame.fps, js_last, js_max
                 );
+                // Serialize with JS-thread IX writes: byte-type pipe
+                // writes from two threads can interleave (MS docs:
+                // byte pipes do not preserve write boundaries).
+                let _up_guard = engine_script::lock_up_write();
                 let stats_ok = pipe_write(heartbeat_handle, stats.as_bytes());
                 let pong_ok = pipe_write(heartbeat_handle, b"PONG\n");
                 if engine_script::stay_alive() {
