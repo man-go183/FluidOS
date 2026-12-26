@@ -546,7 +546,6 @@ export component LauncherWindow inherits Window {
                                         y: 0px;
                                         width: parent.width;
                                         height: parent.height;
-                                        content-height: exp-lay.height;
                                         exp-lay := VerticalLayout {
                                             padding-left: 4px;
                                             padding-right: 12px;
@@ -697,13 +696,13 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if exp-flick.content-height > exp-flick.visible-height: Rectangle {
+                                    if exp-flick.content-height > exp-flick.height: Rectangle {
                                         width: 8px;
                                         border-radius: 4px;
                                         background: Palette.thumb-c;
                                         x: parent.width - 8px;
-                                        y: exp-flick.content-height > 0px ? max(0px, -exp-flick.viewport-y * exp-flick.visible-height / exp-flick.content-height) : 0px;
-                                        height: exp-flick.content-height > 0px ? max(24px, exp-flick.visible-height * exp-flick.visible-height / exp-flick.content-height) : 0px;
+                                        y: exp-flick.content-height > 0px ? max(0px, -exp-flick.content-y * exp-flick.height / exp-flick.content-height) : 0px;
+                                        height: exp-flick.content-height > 0px ? max(24px, exp-flick.height * exp-flick.height / exp-flick.content-height) : 0px;
                                     }
                                 }
                             }
@@ -716,7 +715,6 @@ export component LauncherWindow inherits Window {
                                     y: 0px;
                                     width: parent.width;
                                     height: parent.height;
-                                    content-height: detail-lay.height;
                                     detail-lay := VerticalLayout {
                                         padding-right: 12px;
                                         spacing: 20px;
@@ -1137,7 +1135,7 @@ export component LauncherWindow inherits Window {
                                     y: 0px;
                                     width: parent.width - 8px;
                                     height: 14px;
-                                    opacity: -detail-flick.viewport-y > 2px ? 1 : 0;
+                                    opacity: -detail-flick.content-y > 2px ? 1 : 0;
                                     animate opacity { duration: 180ms; easing: ease-out; }
                                     VerticalLayout {
                                         spacing: 0px;
@@ -1155,7 +1153,7 @@ export component LauncherWindow inherits Window {
                                     y: parent.height - 14px;
                                     width: parent.width - 8px;
                                     height: 14px;
-                                    opacity: (-detail-flick.viewport-y + detail-flick.visible-height < detail-flick.content-height - 2px) ? 1 : 0;
+                                    opacity: (-detail-flick.content-y + detail-flick.height < detail-flick.content-height - 2px) ? 1 : 0;
                                     animate opacity { duration: 180ms; easing: ease-out; }
                                     VerticalLayout {
                                         spacing: 0px;
@@ -1168,13 +1166,13 @@ export component LauncherWindow inherits Window {
                                         Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
                                     }
                                 }
-                                if detail-flick.content-height > detail-flick.visible-height: Rectangle {
+                                if detail-flick.content-height > detail-flick.height: Rectangle {
                                     width: 8px;
                                     border-radius: 4px;
                                     background: Palette.thumb-c;
                                     x: parent.width - 8px;
-                                    y: detail-flick.content-height > 0px ? max(0px, -detail-flick.viewport-y * detail-flick.visible-height / detail-flick.content-height) : 0px;
-                                    height: detail-flick.content-height > 0px ? max(24px, detail-flick.visible-height * detail-flick.visible-height / detail-flick.content-height) : 0px;
+                                    y: detail-flick.content-height > 0px ? max(0px, -detail-flick.content-y * detail-flick.height / detail-flick.content-height) : 0px;
+                                    height: detail-flick.content-height > 0px ? max(24px, detail-flick.height * detail-flick.height / detail-flick.content-height) : 0px;
                                 }
                             }
                         }
@@ -1220,7 +1218,6 @@ export component LauncherWindow inherits Window {
                                 y: 0px;
                                 width: parent.width;
                                 height: parent.height;
-                                content-height: set-lay.height;
                                 set-lay := VerticalLayout {
                                     padding-left: 20px;
                                     padding-right: 32px;
@@ -1408,7 +1405,7 @@ export component LauncherWindow inherits Window {
                                 y: 0px;
                                 width: parent.width - 8px;
                                 height: 14px;
-                                opacity: -set-flick.viewport-y > 2px ? 1 : 0;
+                                opacity: -set-flick.content-y > 2px ? 1 : 0;
                                 animate opacity { duration: 180ms; easing: ease-out; }
                                 VerticalLayout {
                                     spacing: 0px;
@@ -1426,7 +1423,7 @@ export component LauncherWindow inherits Window {
                                 y: parent.height - 14px;
                                 width: parent.width - 8px;
                                 height: 14px;
-                                opacity: (-set-flick.viewport-y + set-flick.visible-height < set-flick.content-height - 2px) ? 1 : 0;
+                                opacity: (-set-flick.content-y + set-flick.height < set-flick.content-height - 2px) ? 1 : 0;
                                 animate opacity { duration: 180ms; easing: ease-out; }
                                 VerticalLayout {
                                     spacing: 0px;
@@ -1439,13 +1436,13 @@ export component LauncherWindow inherits Window {
                                     Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
                                 }
                             }
-                            if set-flick.content-height > set-flick.visible-height: Rectangle {
+                            if set-flick.content-height > set-flick.height: Rectangle {
                                 width: 8px;
                                 border-radius: 4px;
                                 background: Palette.thumb-c;
                                 x: parent.width - 8px;
-                                y: set-flick.content-height > 0px ? max(0px, -set-flick.viewport-y * set-flick.visible-height / set-flick.content-height) : 0px;
-                                height: set-flick.content-height > 0px ? max(24px, set-flick.visible-height * set-flick.visible-height / set-flick.content-height) : 0px;
+                                y: set-flick.content-height > 0px ? max(0px, -set-flick.content-y * set-flick.height / set-flick.content-height) : 0px;
+                                height: set-flick.content-height > 0px ? max(24px, set-flick.height * set-flick.height / set-flick.content-height) : 0px;
                             }
                         }
                     }
@@ -1484,7 +1481,6 @@ export component LauncherWindow inherits Window {
                         }
                         add-flick := Flickable {
                             vertical-stretch: 1;
-                            content-height: add-lay.height;
                             add-lay := VerticalLayout {
                                 padding-left: 20px;
                                 padding-right: 32px;
