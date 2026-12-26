@@ -37,6 +37,11 @@ use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
+// show/hide/window/as_weak/global are ComponentHandle trait methods
+// (docs.rs slint trait.ComponentHandle) — the trait must be in scope at
+// every call site (tray helpers, sync fn, run_slint_launcher).
+use slint::ComponentHandle;
+
 /// `APP_MESSAGE` (WM_USER+2137) is owned by engine-win and imported above,
 /// so the editor's PostMessageW and engine-win's dispatch arm can't drift.
 const APP_CODE_EDITOR_RUN: u32 = 1;
@@ -5310,7 +5315,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         let state = state.clone();
         ui.on_save_data_dir(move || {
             let Some(ui) = weak.upgrade() else { return };
-            let text = ui.get_data_dir_text().trim().to_string();
+            let text = ui.get_data_dir().to_string().trim().to_string();
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.settings.data_dir_override =
