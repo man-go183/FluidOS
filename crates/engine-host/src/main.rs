@@ -224,7 +224,8 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, HINSTANCE, IDI_APPLICATION};
+        use windows::Win32::Foundation::HINSTANCE;
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
         // Custom app icon (resource 1, embedded from assets/fluidos.ico);
         // fall back to the generic application icon if it cannot load.
         let icon = GetModuleHandleW(None)
@@ -4762,10 +4763,11 @@ fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
             use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
             use windows::Win32::Graphics::Gdi::HBRUSH;
             use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::Foundation::HINSTANCE;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
             use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, RegisterHotKey,
-                HCURSOR, HICON, HINSTANCE, HOT_KEY_MODIFIERS, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WNDCLASS_STYLES, WNDCLASSW,
+                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, HCURSOR, HICON,
+                MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASS_STYLES, WNDCLASSW,
             };
             let class_name: Vec<u16> = "FluidOSSlintTray\0".encode_utf16().collect();
             let hinstance = GetModuleHandleW(None)
@@ -4881,6 +4883,23 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
     let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
     let weak = ui.as_weak();
+
+    // Close hides to the tray (Rust-side window API; the .slint Window
+    // element has no close-requested callback).
+    #[cfg(windows)]
+    let slint_tray_state = std::sync::Arc::new(SlintTrayState {
+        weak: weak.clone(),
+        visible: std::sync::atomic::AtomicBool::new(!autostart_hidden),
+        hwnd: std::sync::atomic::AtomicUsize::new(0),
+    });
+    #[cfg(windows)]
+    {
+        let tray_state = slint_tray_state.clone();
+        ui.window().on_close_requested(move || {
+            slint_window_hide(&tray_state);
+            slint::CloseRequestResponse::HideWindow
+        });
+    }
 
     {
         let weak = weak.clone();
@@ -5353,30 +5372,23 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         });
     }
 
-    #[cfg(windows)]
-    let slint_tray_state = std::sync::Arc::new(SlintTrayState {
-        weak: weak.clone(),
-        visible: std::sync::atomic::AtomicBool::new(!autostart_hidden),
-        hwnd: std::sync::atomic::AtomicUsize::new(0),
-    });
-    #[cfg(windows)]
-    {
-        let tray_state = slint_tray_state.clone();
-        ui.on_hide_window(move || slint_window_hide(&tray_state));
-    }
-    #[cfg(not(windows))]
-    ui.on_hide_window(|| {});
+    ui.on_can_drop_transfer(|transfer: slint::DataTransfer| transfer.has_file_paths());
     {
         let weak = weak.clone();
         let state = state.clone();
-        ui.on_dropped_path(move |path: String| {
-            let path = PathBuf::from(path);
-            if path.exists() {
-                SUPERVISOR.with(|cell| {
-                    if let Some(sup) = cell.borrow_mut().as_mut() {
-                        sup.install_and_launch(path);
-                    }
-                });
+        ui.on_dropped_transfer(move |transfer: slint::DataTransfer| {
+            let first_path = transfer
+                .file_paths()
+                .ok()
+                .and_then(|mut paths| paths.next().map(|p| p.to_path_buf()));
+            if let Some(path) = first_path {
+                if path.exists() {
+                    SUPERVISOR.with(|cell| {
+                        if let Some(sup) = cell.borrow_mut().as_mut() {
+                            sup.install_and_launch(path);
+                        }
+                    });
+                }
             }
             sync_with(&weak, &state);
         });
