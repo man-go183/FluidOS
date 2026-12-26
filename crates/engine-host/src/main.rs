@@ -4558,7 +4558,8 @@ fn exp_initial(name: &str) -> String {
 /// Push Supervisor state into the Slint window's properties/models.
 fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
     SUPERVISOR.with(|cell| {
-        let Some(sup) = cell.borrow_mut().as_mut() else {
+        let mut borrowed = cell.borrow_mut();
+        let Some(sup) = borrowed.as_mut() else {
             return;
         };
         ui.global::<Palette>()
