@@ -35,6 +35,8 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+slint::include_modules!();
+
 /// `APP_MESSAGE` (WM_USER+2137) is owned by engine-win and imported above,
 /// so the editor's PostMessageW and engine-win's dispatch arm can't drift.
 const APP_CODE_EDITOR_RUN: u32 = 1;
@@ -969,6 +971,8 @@ struct Supervisor {
     settings_edit_hwnd: usize,
     settings_edit_shown: bool,
     paste_edit_shown: bool,
+    /// Slint path: pasted-script text supplied by the UI (paste_hwnd stays 0 there).
+    paste_override: String,
     /// Experiences marked "Launch at startup" (explicit; default none).
     startup_names: Vec<String>,
     /// Permissions panel: false = show only scan-requested chips,
@@ -2175,7 +2179,11 @@ impl Supervisor {
     }
 
     fn run_pasted(&mut self, save_as: bool) {
-        let text = read_edit_text(self.paste_hwnd);
+        let text = if self.paste_hwnd != 0 {
+            read_edit_text(self.paste_hwnd)
+        } else {
+            self.paste_override.clone()
+        };
         if text.trim().is_empty() {
             self.status = "paste JavaScript in the box first".to_string();
             self.dirty = true;
@@ -2246,7 +2254,11 @@ impl Supervisor {
     fn on_tick(&mut self) {
         let mut changed = false;
         // Poll the native search box; a changed query resets scrolling.
-        let searched = read_edit_text(self.search_hwnd);
+        let searched = if self.search_hwnd != 0 {
+            read_edit_text(self.search_hwnd)
+        } else {
+            self.query.clone()
+        };
         if searched != self.query {
             self.query = searched;
             self.scroll = 0;
@@ -4338,6 +4350,755 @@ impl Supervisor {
     }
 }
 
+/// Sync state kept beside the Slint window (status-change detection for
+/// the footer toaster, data-dir field overwrite guard while typing).
+#[derive(Default)]
+struct SlintSyncState {
+    last_status: String,
+    last_data_dir: Option<String>,
+}
+
+fn fmt_trim1(v: f64) -> String {
+    let s = format!("{v:.1}");
+    s.strip_suffix(".0").map(|x| x.to_string()).unwrap_or(s)
+}
+
+fn exp_initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// Push Supervisor state into the Slint window's properties/models.
+fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
+    SUPERVISOR.with(|cell| {
+        let Some(sup) = cell.borrow_mut().as_mut() else {
+            return;
+        };
+        ui.global::<Palette>()
+            .set_dark(sup.settings.editor_effective_dark(windows_system_dark()));
+        let indices = sup.display_indices();
+        let mut exps: Vec<Exp> = Vec::new();
+        for idx in indices {
+            let Some(entry) = sup.entries.get(idx).cloned() else {
+                continue;
+            };
+            let running = sup.running_by_name(&entry.name);
+            let (cpu_pct, mem_mb) = match running {
+                Some(ri) => {
+                    let r = &sup.running[ri];
+                    (
+                        (r.cpu_percent.round() as i32).clamp(0, 100),
+                        (r.mem_working_bytes / 1_048_576) as i32,
+                    )
+                }
+                None => (0, 0),
+            };
+            exps.push(Exp {
+                name: entry.name.as_str().into(),
+                idx: idx as i32,
+                running: running.is_some(),
+                state: if running.is_some() { "Running" } else { "Stopped" }.into(),
+                cpu_t: if running.is_some() {
+                    format!("{cpu_pct}% CPU").into()
+                } else {
+                    "".into()
+                },
+                mem_t: if running.is_some() {
+                    format!("{mem_mb} MB").into()
+                } else {
+                    "".into()
+                },
+                cpu: cpu_pct,
+                initial: exp_initial(&entry.name).into(),
+            });
+        }
+        ui.set_exps(slint::ModelRc::new(slint::VecModel::from(exps)));
+        ui.set_exp_count(sup.entries.len() as i32);
+        let sel = sup
+            .selected
+            .filter(|&i| i < sup.entries.len());
+        ui.set_selected(sel.map(|i| i as i32).unwrap_or(-1));
+        ui.set_has_selection(sel.is_some());
+        if let Some(sel_idx) = sel {
+            let entry = sup.entries[sel_idx].clone();
+            let toggles = sup.load_toggles(&entry.name);
+            let limits = sup.load_limits(&entry.name);
+            let requested = sup.requested_capabilities(&entry);
+            let running = sup.running_by_name(&entry.name);
+            ui.set_d_name(entry.name.as_str().into());
+            ui.set_d_initial(exp_initial(&entry.name).into());
+            ui.set_d_running(running.is_some());
+            if let Some(ri) = running {
+                let r = &sup.running[ri];
+                ui.set_d_cpu_val(format!("{}", r.cpu_percent.round() as i64).into());
+                ui.set_d_cpu_unit("% of 1 core".into());
+                ui.set_d_mem_val(format!("{}", r.mem_working_bytes / 1_048_576).into());
+                ui.set_d_mem_unit("MB".into());
+                ui.set_d_frame_val(fmt_trim1(r.frame_ms).into());
+                ui.set_d_js_val(fmt_trim1(r.js_last_ms).into());
+            }
+            ui.set_d_startup(sup.startup_names.iter().any(|n| n == &entry.name));
+            ui.set_d_sandbox(effective_sandboxed(
+                &toggles,
+                sup.settings.wants_restricted_sandbox(),
+            ));
+            ui.set_d_write(toggles.iter().any(|g| g == "write"));
+            ui.set_show_all(sup.show_all_caps);
+            let mut caps: Vec<Cap> = Vec::new();
+            for (id, label) in CAPABILITIES.iter() {
+                let on = if *id == "headless" {
+                    sup.headless_effective_host(&entry)
+                } else {
+                    toggles.iter().any(|g| g == id)
+                };
+                if sup.show_all_caps || on || *id == "headless" {
+                    caps.push(Cap {
+                        id: (*id).into(),
+                        label: (*label).into(),
+                        on,
+                    });
+                }
+            }
+            let _ = requested;
+            ui.set_caps(slint::ModelRc::new(slint::VecModel::from(caps)));
+            ui.set_lim_fetch(fmt_mb(limits.0.unwrap_or(10)).into());
+            ui.set_lim_download(fmt_mb(limits.1.unwrap_or(1024)).into());
+            ui.set_lim_stream(fmt_mb(limits.2.unwrap_or(1024)).into());
+            ui.set_lim_cpu(fmt_cores(limits.3.unwrap_or(200)).into());
+            ui.set_lim_disk(fmt_mb(limits.4.unwrap_or(256)).into());
+        }
+        ui.set_set_autostart(sup.settings.autostart);
+        ui.set_set_failclosed(sup.settings.sandbox_fail_closed);
+        ui.set_set_language(
+            if sup.settings.language == "auto" {
+                "Automatic"
+            } else {
+                "English"
+            }
+            .into(),
+        );
+        ui.set_set_theme(
+            match sup.settings.theme_mode() {
+                "dark" => "Dark",
+                "light" => "Light",
+                _ => "System",
+            }
+            .into(),
+        );
+        ui.set_set_render(
+            if sup.settings.wants_dcomp() {
+                "DirectComposition"
+            } else {
+                "HWND"
+            }
+            .into(),
+        );
+        ui.set_set_sandboxmode(
+            if sup.settings.wants_restricted_sandbox() {
+                "Restricted token"
+            } else {
+                "Job limits only"
+            }
+            .into(),
+        );
+        ui.set_set_editor(
+            if sup.settings.wants_webview2_editor() {
+                "WebView2 + Monaco"
+            } else {
+                "RichEdit"
+            }
+            .into(),
+        );
+        ui.set_set_fetchcap(fmt_mb(sup.settings.fetch_mb).into());
+        ui.set_set_downloadcap(fmt_mb(sup.settings.download_mb).into());
+        ui.set_set_streamcap(fmt_mb(sup.settings.stream_mb).into());
+        ui.set_set_cpucap(fmt_cores(sup.settings.cpu_limit).into());
+        ui.set_set_diskcap(fmt_mb(sup.settings.disk_limit_mb).into());
+        let dd = sup.settings.data_dir_override.clone().unwrap_or_default();
+        {
+            let mut st = state.borrow_mut();
+            if st.last_data_dir.as_ref() != Some(&dd) {
+                ui.set_data_dir(dd.clone().into());
+                st.last_data_dir = Some(dd);
+            }
+            if st.last_status != sup.status {
+                st.last_status = sup.status.clone();
+                ui.set_status_text(sup.status.as_str().into());
+                if !sup.status.is_empty() {
+                    ui.set_status_shown(true);
+                }
+            }
+        }
+    });
+}
+
+/// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
+/// presentation, a 100 ms timer drives on_tick + state sync. Tray icon,
+/// global hotkey and close-to-tray are not wired in this path yet.
+fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
+    let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
+    let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
+    let weak = ui.as_weak();
+
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let state = state.clone();
+        ui.on_select_exp(move |idx: i32| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if idx >= 0 && (idx as usize) < sup.entries.len() {
+                        sup.selected = Some(idx as usize);
+                        sup.delete_armed = None;
+                        sup.ensure_selected_visible();
+                        sup.dirty = true;
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+            let _ = &state;
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_quick_toggle(move |idx: i32| {
+            if idx >= 0 {
+                SUPERVISOR.with(|cell| {
+                    if let Some(sup) = cell.borrow_mut().as_mut() {
+                        sup.toggle_entry(idx as usize);
+                    }
+                });
+            }
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_detail(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        sup.toggle_entry(sel);
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_edit_exp(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        if let Some(entry_data) = sup.entries.get(sel).cloned() {
+                            if entry_data.path.is_dir() {
+                                sup.open_editor(entry_data.path.clone());
+                            } else {
+                                sup.status = "editor works on experience folders; this is a single .js file".to_string();
+                                sup.dirty = true;
+                            }
+                        }
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_startup(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        sup.toggle_startup(sel);
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_sandbox(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        sup.toggle_sandbox(sel);
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_write(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        sup.toggle_write(sel);
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_cap(move |id: slint::SharedString| {
+            let id = id.to_string();
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        if let Some(pos) = CAPABILITIES.iter().position(|(cap, _)| *cap == id) {
+                            sup.toggle_permission(sel, pos);
+                        }
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_toggle_show_all(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.show_all_caps = !sup.show_all_caps;
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_lim_cycle(move |kind: i32| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(sel) = sup.selected {
+                        sup.cycle_exp_limit(sel, kind.clamp(0, 4) as u8);
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_delete_exp(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.delete_selected();
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_refresh(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.entries = scan_entries(&sup.experiences_dir);
+                    if let Some(selected) = sup.selected {
+                        if selected >= sup.entries.len() {
+                            sup.selected = None;
+                        }
+                    }
+                    sup.scroll = 0;
+                    sup.delete_armed = None;
+                    sup.status = format!("found {} experience(s)", sup.entries.len());
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_new_exp(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.create_experience();
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_paste_run(move || {
+            paste_slint_text(&weak, false);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_paste_save(move || {
+            paste_slint_text(&weak, true);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_install_pick(move || {
+            if let Some(path) = rfd::FileDialog::new().pick_file() {
+                SUPERVISOR.with(|cell| {
+                    if let Some(sup) = cell.borrow_mut().as_mut() {
+                        sup.install_and_launch(path);
+                    }
+                });
+            }
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_search_changed(move |text: slint::SharedString| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.query = text.to_string();
+                    sup.scroll = 0;
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_set_cycle(move |key: slint::SharedString| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    match key.as_str() {
+                        "language" => {
+                            sup.settings.language = if sup.settings.language == "auto" {
+                                "en".to_string()
+                            } else {
+                                "auto".to_string()
+                            };
+                            let effective = resolve_language(
+                                &sup.settings.language,
+                                unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() },
+                            );
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "language: {} (effective: {effective}; English only today)",
+                                    sup.settings.language
+                                );
+                            }
+                        }
+                        "render" => {
+                            sup.settings.render_backend = if sup.settings.wants_dcomp() {
+                                "hwnd".to_string()
+                            } else {
+                                "dcomp".to_string()
+                            };
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "render backend: {} (applies to experiences launched afterwards)",
+                                    sup.settings.render_backend
+                                );
+                            }
+                        }
+                        "sandbox_mode" => {
+                            sup.settings.sandbox = if sup.settings.wants_restricted_sandbox() {
+                                "job".to_string()
+                            } else {
+                                "restricted".to_string()
+                            };
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "sandbox: {} (applies to experiences launched afterwards)",
+                                    sup.settings.sandbox
+                                );
+                            }
+                        }
+                        "editor" => {
+                            sup.settings.editor = if sup.settings.wants_webview2_editor() {
+                                "richedit".to_string()
+                            } else {
+                                "webview2".to_string()
+                            };
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "editor: {} (applies to editors opened afterwards)",
+                                    sup.settings.editor
+                                );
+                            }
+                        }
+                        "theme" => {
+                            sup.settings.theme = match sup.settings.theme_mode() {
+                                "dark" => "light".to_string(),
+                                "light" => "system".to_string(),
+                                _ => "dark".to_string(),
+                            };
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "theme: {} (applied live to open editors)",
+                                    sup.settings.theme
+                                );
+                            }
+                            push_theme_to_editors(sup.settings.theme_mode());
+                            sup.theme_dirty = true;
+                        }
+                        "fetch" => {
+                            sup.settings.fetch_mb = next_ladder(sup.settings.fetch_mb, &FETCH_MB_LADDER);
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "max fetch (memory): {} (per-experience caps clamp to this)",
+                                    fmt_mb(sup.settings.fetch_mb)
+                                );
+                            }
+                        }
+                        "download" => {
+                            sup.settings.download_mb =
+                                next_ladder(sup.settings.download_mb, &DOWNLOAD_MB_LADDER);
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "max download (disk): {} (per-experience caps clamp to this)",
+                                    fmt_mb(sup.settings.download_mb)
+                                );
+                            }
+                        }
+                        "stream" => {
+                            sup.settings.stream_mb =
+                                next_ladder(sup.settings.stream_mb, &DOWNLOAD_MB_LADDER);
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "max stream total: {} (per-experience caps clamp to this)",
+                                    fmt_mb(sup.settings.stream_mb)
+                                );
+                            }
+                        }
+                        "cpu" => {
+                            sup.settings.cpu_limit = next_ladder(sup.settings.cpu_limit, &CPU_X100_LADDER);
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "max CPU per experience: {} (per-experience caps clamp to this)",
+                                    fmt_cores(sup.settings.cpu_limit)
+                                );
+                            }
+                        }
+                        "disk" => {
+                            sup.settings.disk_limit_mb =
+                                next_ladder(sup.settings.disk_limit_mb, &DISK_MB_LADDER);
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "max disk data per experience: {} (per-experience caps clamp to this)",
+                                    fmt_mb(sup.settings.disk_limit_mb)
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_set_toggle(move |key: slint::SharedString| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    match key.as_str() {
+                        "autostart" => sup.set_autostart_toggle(),
+                        "failclosed" => {
+                            sup.settings.sandbox_fail_closed = !sup.settings.sandbox_fail_closed;
+                            if sup.persist_settings() {
+                                sup.status = format!(
+                                    "sandbox fail-closed: {} (failed sandbox spawns refuse to launch instead of falling back)",
+                                    if sup.settings.sandbox_fail_closed { "ON" } else { "OFF" }
+                                );
+                            }
+                            sup.dirty = true;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        let state = state.clone();
+        ui.on_save_data_dir(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            let text = ui.get_data_dir_text().trim().to_string();
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.settings.data_dir_override =
+                        if text.is_empty() { None } else { Some(text.clone()) };
+                    if sup.persist_settings() {
+                        sup.status =
+                            "settings saved — restart FluidOS to apply a changed data folder".to_string();
+                    }
+                    sup.dirty = true;
+                }
+            });
+            state.borrow_mut().last_data_dir = None;
+            sync_slint_ui(&ui, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_export_diag(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.capture_diagnostics("manual-export", None);
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_export_log(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.export_log_tail();
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_export_all(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    sup.status = format!(
+                        "export all {} experiences (not wired yet)",
+                        sup.entries.len()
+                    );
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_export_exp(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    let name = sup
+                        .selected
+                        .and_then(|i| sup.entries.get(i))
+                        .map(|e| e.name.clone())
+                        .unwrap_or_else(|| "experience".to_string());
+                    sup.status = format!("export {name} (not wired yet)");
+                    sup.dirty = true;
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
+
+    sync_slint_ui(&ui, &state);
+
+    // Launch exactly the experiences marked "Launch at startup".
+    SUPERVISOR.with(|cell| {
+        if let Some(sup) = cell.borrow_mut().as_mut() {
+            let to_launch: Vec<PathBuf> = sup
+                .entries
+                .iter()
+                .filter(|e| sup.startup_names.iter().any(|n| n == &e.name))
+                .map(|e| e.path.clone())
+                .collect();
+            for path in to_launch {
+                sup.launch(path);
+            }
+            if autostart_hidden {
+                sup.status =
+                    "started hidden (autostart) — tray icon or Ctrl+Alt+Space to open".to_string();
+                sup.dirty = true;
+            }
+        }
+    });
+    sync_slint_ui(&ui, &state);
+
+    let timer_weak = ui.as_weak();
+    let timer_state = state.clone();
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
+        let Some(ui) = timer_weak.upgrade() else { return };
+        SUPERVISOR.with(|cell| {
+            if let Some(sup) = cell.borrow_mut().as_mut() {
+                sup.query = ui.get_search_text().to_string();
+                sup.on_tick();
+            }
+        });
+        sync_slint_ui(&ui, &timer_state);
+    });
+
+    tracing::info!("fluidos supervisor running (Slint launcher)");
+    if !autostart_hidden {
+        ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
+    }
+    slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
+    drop(timer);
+
+    // Stop all children so no orphan runtimes survive the supervisor.
+    SUPERVISOR.with(|cell| {
+        if let Some(sup) = cell.borrow_mut().as_mut() {
+            let names: Vec<String> = sup.running.iter().map(|r| r.name.clone()).collect();
+            for name in names {
+                sup.stop(&name);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn sync_with(weak: &slint::Weak<LauncherWindow>, state: &std::rc::Rc<RefCell<SlintSyncState>>) {
+    if let Some(ui) = weak.upgrade() {
+        sync_slint_ui(&ui, state);
+    }
+}
+
+fn paste_slint_text(weak: &slint::Weak<LauncherWindow>, save_as: bool) {
+    let Some(ui) = weak.upgrade() else { return };
+    let text = ui.get_paste_text().to_string();
+    SUPERVISOR.with(|cell| {
+        if let Some(sup) = cell.borrow_mut().as_mut() {
+            sup.paste_override = text;
+            sup.run_pasted(save_as);
+        }
+    });
+    // Sync with a scratch state (status text still refreshes via the timer).
+    let scratch = RefCell::new(SlintSyncState::default());
+    sync_slint_ui(&ui, &scratch);
+}
+
 fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: bool) -> CoreResult<()> {
     let base_dir = exe_dir();
     let experiences_dir = if config.experiences_dir.is_absolute() {
@@ -4391,6 +5152,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             settings_edit_hwnd: 0,
             settings_edit_shown: false,
             paste_edit_shown: true,
+            paste_override: String::new(),
             startup_names,
             show_all_caps: false,
             scan_cache_path: PathBuf::new(),
@@ -4400,6 +5162,13 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             ix_seq: 0,
         });
     });
+
+    // Build 4 Slint launcher (opt-in until it replaces the canvas UI):
+    // FLUIDOS_UI=slint runs the Slint presentation layer against the same
+    // thread-local Supervisor. Unset keeps the proven canvas launcher.
+    if std::env::var("FLUIDOS_UI").map(|v| v == "slint").unwrap_or(false) {
+        return run_slint_launcher(autostart_hidden);
+    }
 
     engine_win::set_event_handler(Some(Box::new(|ev: UiEvent| {
         SUPERVISOR.with(|cell| {
