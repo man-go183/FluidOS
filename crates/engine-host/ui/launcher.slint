@@ -98,8 +98,8 @@ component IconBtn inherits Rectangle {
     background: Palette.ctl-bg;
     animate background { duration: 180ms; easing: ease-out; }
     animate border-color { duration: 180ms; easing: ease-out; }
-    transform: scale(ta.pressed ? 0.94 : 1, ta.pressed ? 0.94 : 1);
-    animate transform { duration: 120ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.94 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
     Image {
         source: root.icon;
         width: root.icon-size;
@@ -107,8 +107,8 @@ component IconBtn inherits Rectangle {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         colorize: ta.has-hover ? Palette.text : Palette.icon-c;
-        transform: rotate(root.spin-flip ? 360deg : 0deg);
-        animate transform { duration: 450ms; easing: ease-out; }
+        transform-rotation: root.spin-flip ? 360deg : 0deg;
+        animate transform-rotation { duration: 450ms; easing: ease-out; }
     }
     ta := TouchArea {
         mouse-cursor: pointer;
@@ -135,8 +135,8 @@ component CycleBtn inherits Rectangle {
     background: Palette.ctl-bg;
     animate border-color { duration: 180ms; easing: ease-out; }
     animate background { duration: 180ms; easing: ease-out; }
-    transform: scale(ta.pressed ? 0.97 : 1, ta.pressed ? 0.97 : 1);
-    animate transform { duration: 120ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.97 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
@@ -150,9 +150,9 @@ component CycleBtn inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
             opacity: root.flipped ? 0.25 : 1;
-            transform: translate(0px, root.flipped ? 3px : 0px);
+            y: root.flipped ? 3px : 0px;
             animate opacity { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
-            animate transform { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
+            animate y { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
         }
         Image {
             source: @image-url("icons/chev.svg");
@@ -180,8 +180,8 @@ component GhostBtn inherits Rectangle {
     border-color: Palette.ctl-b1;
     background: Palette.ctl-bg;
     animate background { duration: 180ms; easing: ease-out; }
-    transform: scale(ta.pressed ? 0.97 : 1, ta.pressed ? 0.97 : 1);
-    animate transform { duration: 120ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.97 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
@@ -224,8 +224,8 @@ component PrimaryBtn inherits Rectangle {
     background: root.stop-mode ? Palette.ctl-bg : Palette.accent;
     animate background { duration: 180ms; easing: ease-out; }
     animate border-color { duration: 180ms; easing: ease-out; }
-    transform: scale(ta.pressed ? 0.98 : 1, ta.pressed ? 0.98 : 1);
-    animate transform { duration: 120ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.98 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
         spacing: 8px;
         alignment: center;
@@ -273,21 +273,6 @@ export component LauncherWindow inherits Window {
     background: Palette.win-bg;
     font-family: "Segoe UI Variable Text";
     animate background { duration: 250ms; easing: ease-out; }
-
-    // Close hides to the tray (Rust owns visibility state for tray/hotkey).
-    close-requested => {
-        root.hide-window();
-        CloseRequestResponse.hide
-    }
-    // Whole-window drop installs + launches (Rust: install_and_launch).
-    drop-event(event) => {
-        if event.paths.length > 0 {
-            root.dropped-path(event.paths[0]);
-            EventResult.accepted
-        } else {
-            EventResult.rejected
-        }
-    }
 
     // ---- state (Rust -> UI) ----
     in property <[Exp]> exps;
@@ -365,8 +350,8 @@ export component LauncherWindow inherits Window {
     callback export-log();
     callback export-all();
     callback export-exp();
-    callback hide-window();
-    callback dropped-path(string);
+    callback can-drop-transfer(data-transfer) -> bool;
+    callback dropped-transfer(data-transfer);
 
     Timer {
         interval: 2600ms;
@@ -377,6 +362,20 @@ export component LauncherWindow inherits Window {
     Timer { interval: 180ms; running: root.flip-sandbox-sub; triggered => { root.flip-sandbox-sub = false; } }
     Timer { interval: 160ms; running: root.flip-detail; triggered => { root.flip-detail = false; } }
     Timer { interval: 200ms; running: root.flip-chips; triggered => { root.flip-chips = false; } }
+
+    // Whole-window drop target: external file drops install + launch
+    // (Rust reads the transfer's paths and calls install_and_launch).
+    DropArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        can-drop(event) => { root.can-drop-transfer(event.data) ? DragAction.copy : DragAction.none }
+        dropped(event) => {
+            root.dropped-transfer(event.data);
+            event.proposed-action
+        }
+    }
 
     HorizontalLayout {
         // ---------- rail ----------
@@ -405,15 +404,15 @@ export component LauncherWindow inherits Window {
                     height: 18px;
                     background: transparent;
                 }
-                for nav-i in 0:3: Rectangle {
+                for nav-i in 3: Rectangle {
                     width: 42px;
                     height: 42px;
                     border-radius: 4px;
                     horizontal-alignment: center;
                     background: (nav-i == 0 && root.view == "exp") || (nav-i == 1 && root.view == "add") || (nav-i == 2 && root.view == "settings") ? Palette.hover-ctl : (nav-ta.has-hover ? Palette.hover-ctl : transparent);
                     animate background { duration: 180ms; easing: ease-out; }
-                    transform: scale(nav-ta.pressed ? 0.94 : 1, nav-ta.pressed ? 0.94 : 1);
-                    animate transform { duration: 120ms; easing: ease-out; }
+                    transform-scale: nav-ta.pressed ? 0.94 : 1;
+                    animate transform-scale { duration: 120ms; easing: ease-out; }
                     Image {
                         x: 11px;
                         y: 11px;
@@ -446,14 +445,13 @@ export component LauncherWindow inherits Window {
                     id: exp-view;
                     property <bool> v-in: false;
                     x: 0px;
-                    y: 0px;
+                    y: self.v-in ? 0px : 3px;
                     width: parent.width;
                     height: parent.height;
                     background: transparent;
                     opacity: self.v-in ? 1 : 0;
-                    transform: translate(0px, self.v-in ? 0px : 3px);
                     animate opacity { duration: 160ms; easing: ease-out; }
-                    animate transform { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
                     Timer { interval: 40ms; running: !exp-view.v-in; triggered => { exp-view.v-in = true; } }
                     VerticalLayout {
                         // header
@@ -479,9 +477,9 @@ export component LauncherWindow inherits Window {
                                         font-weight: 600;
                                         vertical-alignment: center;
                                         opacity: root.flip-count ? 0.25 : 1;
-                                        transform: translate(0px, root.flip-count ? 3px : 0px);
+                                        y: root.flip-count ? 3px : 0px;
                                         animate opacity { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
-                                        animate transform { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
+                                        animate y { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
                                     }
                                     Rectangle { horizontal-stretch: 1; background: transparent; }
                                     Rectangle {
@@ -508,7 +506,6 @@ export component LauncherWindow inherits Window {
                                             height: parent.height;
                                             text <=> root.search-text;
                                             placeholder-text: "Search experiences";
-                                            color: Palette.text;
                                             font-size: 13px;
                                             edited => { root.search-changed(root.search-text); }
                                         }
@@ -573,9 +570,9 @@ export component LauncherWindow inherits Window {
                                                 background: e.idx == root.selected ? Palette.card-sel : (card-ta.has-hover ? Palette.card-hover : transparent);
                                                 animate background { duration: 120ms; easing: ease-out; }
                                                 opacity: exp-view.v-in ? 1 : 0;
-                                                transform: translate(0px, exp-view.v-in ? 0px : 3px);
+                                                y: exp-view.v-in ? 0px : 3px;
                                                 animate opacity { duration: 160ms; easing: ease-out; }
-                                                animate transform { duration: 160ms; easing: ease-out; }
+                                                animate y { duration: 160ms; easing: ease-out; }
                                                 if e.idx == root.selected: Rectangle {
                                                     x: 0px;
                                                     y: 14px;
@@ -734,9 +731,9 @@ export component LauncherWindow inherits Window {
                                         padding-right: 12px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
-                                        transform: translate(0px, root.flip-detail ? 3px : 0px);
+                                        y: root.flip-detail ? 3px : 0px;
                                         animate opacity { duration: root.flip-detail ? 0ms : 160ms; easing: ease-out; }
-                                        animate transform { duration: root.flip-detail ? 0ms : 160ms; easing: ease-out; }
+                                        animate y { duration: root.flip-detail ? 0ms : 160ms; easing: ease-out; }
                                         if !root.has-selection: Text {
                                             text: "No experience selected";
                                             color: Palette.muted2;
@@ -894,9 +891,9 @@ export component LauncherWindow inherits Window {
                                                             color: Palette.muted2;
                                                             font-size: 12px;
                                                             opacity: root.flip-sandbox-sub ? 0.25 : 1;
-                                                            transform: translate(0px, root.flip-sandbox-sub ? 3px : 0px);
+                                                            y: root.flip-sandbox-sub ? 3px : 0px;
                                                             animate opacity { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
-                                                            animate transform { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
+                                                            animate y { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
                                                         }
                                                     }
                                                     Switch {
@@ -910,8 +907,8 @@ export component LauncherWindow inherits Window {
                                                     clip: true;
                                                     opacity: root.d-sandbox ? 0 : 1;
                                                     animate opacity { duration: 180ms; easing: ease-out; }
-                                                    transform: translate(0px, root.d-sandbox ? -4px : 0px);
-                                                    animate transform { duration: 200ms; easing: ease-out; }
+                                                    y: root.d-sandbox ? -4px : 0px;
+                                                    animate y { duration: 200ms; easing: ease-out; }
                                                     HorizontalLayout {
                                                         padding-top: 9px;
                                                         padding-bottom: 9px;
@@ -959,13 +956,13 @@ export component LauncherWindow inherits Window {
                                                     }
                                                 }
                                                 FlexboxLayout {
-                                                    wrap: true;
+                                                    flex-wrap: wrap;
                                                     spacing: 7px;
                                                     padding-top: 13px;
                                                     opacity: root.flip-chips ? 0 : 1;
-                                                    transform: translate(0px, root.flip-chips ? -4px : 0px);
+                                                    y: root.flip-chips ? -4px : 0px;
                                                     animate opacity { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
-                                                    animate transform { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
+                                                    animate y { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
                                                     for cap in root.caps: Rectangle {
                                                         height: 31px;
                                                         border-radius: 4px;
@@ -974,8 +971,8 @@ export component LauncherWindow inherits Window {
                                                         background: cap.on ? Palette.chip-on-bg : Palette.ctl-bg;
                                                         animate background { duration: 180ms; easing: ease-out; }
                                                         animate border-color { duration: 180ms; easing: ease-out; }
-                                                        transform: scale(chip-ta.pressed ? 0.97 : 1, chip-ta.pressed ? 0.97 : 1);
-                                                        animate transform { duration: 120ms; easing: ease-out; }
+                                                        transform-scale: chip-ta.pressed ? 0.97 : 1;
+                                                        animate transform-scale { duration: 120ms; easing: ease-out; }
                                                         HorizontalLayout {
                                                             padding-left: 12px;
                                                             padding-right: 12px;
@@ -1119,8 +1116,8 @@ export component LauncherWindow inherits Window {
                                                         background: root.delete-armed ? #b91c1c : transparent;
                                                         animate background { duration: 180ms; easing: ease-out; }
                                                         animate border-color { duration: 180ms; easing: ease-out; }
-                                                        transform: scale(del-ta.pressed ? 0.97 : 1, del-ta.pressed ? 0.97 : 1);
-                                                        animate transform { duration: 120ms; easing: ease-out; }
+                                                        transform-scale: del-ta.pressed ? 0.97 : 1;
+                                                        animate transform-scale { duration: 120ms; easing: ease-out; }
                                                         HorizontalLayout {
                                                             padding-left: 16px;
                                                             padding-right: 16px;
@@ -1206,14 +1203,13 @@ export component LauncherWindow inherits Window {
                     id: settings-view;
                     property <bool> v-in: false;
                     x: 0px;
-                    y: 0px;
+                    y: self.v-in ? 0px : 3px;
                     width: parent.width;
                     height: parent.height;
                     background: transparent;
                     opacity: self.v-in ? 1 : 0;
-                    transform: translate(0px, self.v-in ? 0px : 3px);
                     animate opacity { duration: 160ms; easing: ease-out; }
-                    animate transform { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
                     Timer { interval: 40ms; running: !settings-view.v-in; triggered => { settings-view.v-in = true; } }
                     VerticalLayout {
                         Rectangle {
@@ -1409,7 +1405,6 @@ export component LauncherWindow inherits Window {
                                                     height: parent.height;
                                                     text <=> root.data-dir;
                                                     placeholder-text: "C:\\Users\\you\\fluidos\\data";
-                                                    color: Palette.text;
                                                     font-size: 13px;
                                                 }
                                             }
@@ -1481,14 +1476,13 @@ export component LauncherWindow inherits Window {
                     id: add-view;
                     property <bool> v-in: false;
                     x: 0px;
-                    y: 0px;
+                    y: self.v-in ? 0px : 3px;
                     width: parent.width;
                     height: parent.height;
                     background: transparent;
                     opacity: self.v-in ? 1 : 0;
-                    transform: translate(0px, self.v-in ? 0px : 3px);
                     animate opacity { duration: 160ms; easing: ease-out; }
-                    animate transform { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
                     Timer { interval: 40ms; running: !add-view.v-in; triggered => { add-view.v-in = true; } }
                     VerticalLayout {
                         Rectangle {
@@ -1551,7 +1545,6 @@ export component LauncherWindow inherits Window {
                                             height: parent.height;
                                             text <=> root.paste-text;
                                             placeholder-text: "Paste JavaScript";
-                                            color: Palette.text;
                                             font-size: 13px;
                                         }
                                     }
