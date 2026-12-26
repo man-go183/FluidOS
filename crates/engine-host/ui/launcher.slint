@@ -26,38 +26,38 @@ export struct Cap {
 
 global Palette {
     in-out property <bool> dark: true;
-    property <brush> win-bg: dark ? #202020 : #f3f3f3;
-    property <brush> rail-bg: dark ? #1c1c1c : #ececec;
-    property <brush> border: dark ? #2e2e2e : #e1e1e1;
-    property <brush> input-bg: dark ? #242424 : #f8f8f8;
-    property <brush> text: dark ? #ededed : #4a4a4a;
-    property <brush> muted: dark ? #8f8f8f : #6b6b6b;
-    property <brush> muted2: dark ? #9a9a9a : #707070;
-    property <brush> placeholder: dark ? #8a8a8a : #767676;
-    property <brush> icon-c: dark ? #a8a8a8 : #6b6b6b;
-    property <brush> ctl-bg: dark ? #2b2b2b : #f8f8f8;
-    property <brush> ctl-b1: dark ? #3a3a3a : #d9d9d9;
-    property <brush> ctl-b2: dark ? #3d3d3d : #d9d9d9;
-    property <brush> hover-ctl: dark ? #2e2e2e : #e7e7e7;
-    property <brush> card-hover: dark ? #2a2a2a : #f6f6f6;
-    property <brush> card-sel: dark ? #363636 : #fafafa;
-    property <brush> micro-track: dark ? #2e2e2e : #e0e0e0;
-    property <brush> thumb-c: dark ? #3d3d3d : #cccccc;
-    property <brush> accent: #e8781e;
-    property <brush> accent-text: dark ? #f08b3a : #9e4b06;
-    property <brush> on-accent: dark ? #211304 : #3a2a12;
-    property <brush> tile-off: dark ? #2b2b2b : #e9e9e9;
-    property <brush> switch-off: dark ? #3d3d3d : #d9d9d9;
-    property <brush> knob-off: dark ? #a8a8a8 : #6e6e6e;
-    property <brush> chip-hover-b: dark ? #565656 : #9a9a9a;
-    property <brush> cdot-off: dark ? #5c5c5c : #9a9a9a;
-    property <brush> chip-on-bg: rgba(232, 120, 30, 0.16);
-    property <brush> chip-on-text: dark ? #f5a65b : #8f4a08;
-    property <brush> danger: dark ? #f2555a : #b42318;
-    property <brush> danger-text: dark ? #f0a49c : #b42318;
-    property <brush> danger-border: dark ? #6e2b23 : #e0a79e;
-    property <brush> danger-hover: dark ? rgba(220, 60, 40, 0.12) : rgba(220, 60, 40, 0.08);
-    property <brush> stop-dot: dark ? #6a6a6a : #8a8a8a;
+    in-out property <brush> win-bg: dark ? #202020 : #f3f3f3;
+    in-out property <brush> rail-bg: dark ? #1c1c1c : #ececec;
+    in-out property <brush> border: dark ? #2e2e2e : #e1e1e1;
+    in-out property <brush> input-bg: dark ? #242424 : #f8f8f8;
+    in-out property <brush> text: dark ? #ededed : #4a4a4a;
+    in-out property <brush> muted: dark ? #8f8f8f : #6b6b6b;
+    in-out property <brush> muted2: dark ? #9a9a9a : #707070;
+    in-out property <brush> placeholder: dark ? #8a8a8a : #767676;
+    in-out property <brush> icon-c: dark ? #a8a8a8 : #6b6b6b;
+    in-out property <brush> ctl-bg: dark ? #2b2b2b : #f8f8f8;
+    in-out property <brush> ctl-b1: dark ? #3a3a3a : #d9d9d9;
+    in-out property <brush> ctl-b2: dark ? #3d3d3d : #d9d9d9;
+    in-out property <brush> hover-ctl: dark ? #2e2e2e : #e7e7e7;
+    in-out property <brush> card-hover: dark ? #2a2a2a : #f6f6f6;
+    in-out property <brush> card-sel: dark ? #363636 : #fafafa;
+    in-out property <brush> micro-track: dark ? #2e2e2e : #e0e0e0;
+    in-out property <brush> thumb-c: dark ? #3d3d3d : #cccccc;
+    in-out property <brush> accent: #e8781e;
+    in-out property <brush> accent-text: dark ? #f08b3a : #9e4b06;
+    in-out property <brush> on-accent: dark ? #211304 : #3a2a12;
+    in-out property <brush> tile-off: dark ? #2b2b2b : #e9e9e9;
+    in-out property <brush> switch-off: dark ? #3d3d3d : #d9d9d9;
+    in-out property <brush> knob-off: dark ? #a8a8a8 : #6e6e6e;
+    in-out property <brush> chip-hover-b: dark ? #565656 : #9a9a9a;
+    in-out property <brush> cdot-off: dark ? #5c5c5c : #9a9a9a;
+    in-out property <brush> chip-on-bg: rgba(232, 120, 30, 0.16);
+    in-out property <brush> chip-on-text: dark ? #f5a65b : #8f4a08;
+    in-out property <brush> danger: dark ? #f2555a : #b42318;
+    in-out property <brush> danger-text: dark ? #f0a49c : #b42318;
+    in-out property <brush> danger-border: dark ? #6e2b23 : #e0a79e;
+    in-out property <brush> danger-hover: dark ? rgba(220, 60, 40, 0.12) : rgba(220, 60, 40, 0.08);
+    in-out property <brush> stop-dot: dark ? #6a6a6a : #8a8a8a;
 }
 
 component Switch inherits Rectangle {
@@ -271,7 +271,6 @@ export component LauncherWindow inherits Window {
     min-width: 640px;
     min-height: 480px;
     background: Palette.win-bg;
-    font-family: "Segoe UI Variable Text";
     animate background { duration: 250ms; easing: ease-out; }
 
     // ---- state (Rust -> UI) ----
@@ -391,7 +390,6 @@ export component LauncherWindow inherits Window {
                     height: 38px;
                     border-radius: 6px;
                     background: Palette.accent;
-                    horizontal-alignment: center;
                     clip: true;
                     Image {
                         source: Palette.dark ? @image-url("logo-f.jpg") : @image-url("logo-f-light.png");
@@ -408,7 +406,6 @@ export component LauncherWindow inherits Window {
                     width: 42px;
                     height: 42px;
                     border-radius: 4px;
-                    horizontal-alignment: center;
                     background: (nav-i == 0 && root.view == "exp") || (nav-i == 1 && root.view == "add") || (nav-i == 2 && root.view == "settings") ? Palette.hover-ctl : (nav-ta.has-hover ? Palette.hover-ctl : transparent);
                     animate background { duration: 180ms; easing: ease-out; }
                     transform-scale: nav-ta.pressed ? 0.94 : 1;
@@ -441,8 +438,7 @@ export component LauncherWindow inherits Window {
                 animate background { duration: 250ms; easing: ease-out; }
 
                 // ===== Experiences view =====
-                if root.view == "exp": Rectangle {
-                    id: exp-view;
+                if root.view == "exp": undefined := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -545,15 +541,13 @@ export component LauncherWindow inherits Window {
                                 Rectangle {
                                     vertical-stretch: 1;
                                     background: transparent;
-                                    Flickable {
-                                        id: exp-flick;
+                                    undefined := Flickable {
                                         x: 0px;
                                         y: 0px;
                                         width: parent.width;
                                         height: parent.height;
-                                        viewport-height: exp-lay.height;
-                                        VerticalLayout {
-                                            id: exp-lay;
+                                        content-height: exp-lay.height;
+                                        undefined := VerticalLayout {
                                             padding-left: 4px;
                                             padding-right: 12px;
                                             padding-top: 4px;
@@ -705,13 +699,13 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                     }
-                                    if exp-flick.viewport-height > exp-flick.visible-height: Rectangle {
+                                    if exp-flick.content-height > exp-flick.visible-height: Rectangle {
                                         width: 8px;
                                         border-radius: 4px;
                                         background: Palette.thumb-c;
                                         x: parent.width - 8px;
-                                        y: exp-flick.viewport-height > 0px ? max(0px, -exp-flick.viewport-y * exp-flick.visible-height / exp-flick.viewport-height) : 0px;
-                                        height: exp-flick.viewport-height > 0px ? max(24px, exp-flick.visible-height * exp-flick.visible-height / exp-flick.viewport-height) : 0px;
+                                        y: exp-flick.content-height > 0px ? max(0px, -exp-flick.viewport-y * exp-flick.visible-height / exp-flick.content-height) : 0px;
+                                        height: exp-flick.content-height > 0px ? max(24px, exp-flick.visible-height * exp-flick.visible-height / exp-flick.content-height) : 0px;
                                     }
                                 }
                             }
@@ -719,15 +713,13 @@ export component LauncherWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1;
                                 background: transparent;
-                                Flickable {
-                                    id: detail-flick;
+                                undefined := Flickable {
                                     x: 0px;
                                     y: 0px;
                                     width: parent.width;
                                     height: parent.height;
-                                    viewport-height: detail-lay.height;
-                                    VerticalLayout {
-                                        id: detail-lay;
+                                    content-height: detail-lay.height;
+                                    undefined := VerticalLayout {
                                         padding-right: 12px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
@@ -983,7 +975,6 @@ export component LauncherWindow inherits Window {
                                                                 height: 7px;
                                                                 border-radius: 4px;
                                                                 background: cap.on ? Palette.accent : Palette.cdot-off;
-                                                                vertical-alignment: center;
                                                                 animate background { duration: 150ms; easing: ease-out; }
                                                             }
                                                             Text {
@@ -1172,7 +1163,7 @@ export component LauncherWindow inherits Window {
                                     y: parent.height - 14px;
                                     width: parent.width - 8px;
                                     height: 14px;
-                                    opacity: (-detail-flick.viewport-y + detail-flick.visible-height < detail-flick.viewport-height - 2px) ? 1 : 0;
+                                    opacity: (-detail-flick.viewport-y + detail-flick.visible-height < detail-flick.content-height - 2px) ? 1 : 0;
                                     animate opacity { duration: 180ms; easing: ease-out; }
                                     VerticalLayout {
                                         spacing: 0px;
@@ -1185,13 +1176,13 @@ export component LauncherWindow inherits Window {
                                         Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
                                     }
                                 }
-                                if detail-flick.viewport-height > detail-flick.visible-height: Rectangle {
+                                if detail-flick.content-height > detail-flick.visible-height: Rectangle {
                                     width: 8px;
                                     border-radius: 4px;
                                     background: Palette.thumb-c;
                                     x: parent.width - 8px;
-                                    y: detail-flick.viewport-height > 0px ? max(0px, -detail-flick.viewport-y * detail-flick.visible-height / detail-flick.viewport-height) : 0px;
-                                    height: detail-flick.viewport-height > 0px ? max(24px, detail-flick.visible-height * detail-flick.visible-height / detail-flick.viewport-height) : 0px;
+                                    y: detail-flick.content-height > 0px ? max(0px, -detail-flick.viewport-y * detail-flick.visible-height / detail-flick.content-height) : 0px;
+                                    height: detail-flick.content-height > 0px ? max(24px, detail-flick.visible-height * detail-flick.visible-height / detail-flick.content-height) : 0px;
                                 }
                             }
                         }
@@ -1199,8 +1190,7 @@ export component LauncherWindow inherits Window {
                 }
 
                 // ===== Settings view =====
-                if root.view == "settings": Rectangle {
-                    id: settings-view;
+                if root.view == "settings": undefined := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -1233,15 +1223,13 @@ export component LauncherWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
                             background: transparent;
-                            Flickable {
-                                id: set-flick;
+                            undefined := Flickable {
                                 x: 0px;
                                 y: 0px;
                                 width: parent.width;
                                 height: parent.height;
-                                viewport-height: set-lay.height;
-                                VerticalLayout {
-                                    id: set-lay;
+                                content-height: set-lay.height;
+                                undefined := VerticalLayout {
                                     padding-left: 20px;
                                     padding-right: 32px;
                                     padding-top: 18px;
@@ -1446,7 +1434,7 @@ export component LauncherWindow inherits Window {
                                 y: parent.height - 14px;
                                 width: parent.width - 8px;
                                 height: 14px;
-                                opacity: (-set-flick.viewport-y + set-flick.visible-height < set-flick.viewport-height - 2px) ? 1 : 0;
+                                opacity: (-set-flick.viewport-y + set-flick.visible-height < set-flick.content-height - 2px) ? 1 : 0;
                                 animate opacity { duration: 180ms; easing: ease-out; }
                                 VerticalLayout {
                                     spacing: 0px;
@@ -1459,21 +1447,20 @@ export component LauncherWindow inherits Window {
                                     Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
                                 }
                             }
-                            if set-flick.viewport-height > set-flick.visible-height: Rectangle {
+                            if set-flick.content-height > set-flick.visible-height: Rectangle {
                                 width: 8px;
                                 border-radius: 4px;
                                 background: Palette.thumb-c;
                                 x: parent.width - 8px;
-                                y: set-flick.viewport-height > 0px ? max(0px, -set-flick.viewport-y * set-flick.visible-height / set-flick.viewport-height) : 0px;
-                                height: set-flick.viewport-height > 0px ? max(24px, set-flick.visible-height * set-flick.visible-height / set-flick.viewport-height) : 0px;
+                                y: set-flick.content-height > 0px ? max(0px, -set-flick.viewport-y * set-flick.visible-height / set-flick.content-height) : 0px;
+                                height: set-flick.content-height > 0px ? max(24px, set-flick.visible-height * set-flick.visible-height / set-flick.content-height) : 0px;
                             }
                         }
                     }
                 }
 
                 // ===== Add view =====
-                if root.view == "add": Rectangle {
-                    id: add-view;
+                if root.view == "add": undefined := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -1503,12 +1490,10 @@ export component LauncherWindow inherits Window {
                                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
                             }
                         }
-                        Flickable {
-                            id: add-flick;
+                        undefined := Flickable {
                             vertical-stretch: 1;
-                            viewport-height: add-lay.height;
-                            VerticalLayout {
-                                id: add-lay;
+                            content-height: add-lay.height;
+                            undefined := VerticalLayout {
                                 padding-left: 20px;
                                 padding-right: 32px;
                                 padding-top: 18px;
