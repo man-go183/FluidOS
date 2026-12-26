@@ -438,7 +438,7 @@ export component LauncherWindow inherits Window {
                 animate background { duration: 250ms; easing: ease-out; }
 
                 // ===== Experiences view =====
-                if root.view == "exp": undefined := Rectangle {
+                if root.view == "exp": exp-view := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -541,13 +541,13 @@ export component LauncherWindow inherits Window {
                                 Rectangle {
                                     vertical-stretch: 1;
                                     background: transparent;
-                                    undefined := Flickable {
+                                    exp-flick := Flickable {
                                         x: 0px;
                                         y: 0px;
                                         width: parent.width;
                                         height: parent.height;
                                         content-height: exp-lay.height;
-                                        undefined := VerticalLayout {
+                                        exp-lay := VerticalLayout {
                                             padding-left: 4px;
                                             padding-right: 12px;
                                             padding-top: 4px;
@@ -564,9 +564,7 @@ export component LauncherWindow inherits Window {
                                                 background: e.idx == root.selected ? Palette.card-sel : (card-ta.has-hover ? Palette.card-hover : transparent);
                                                 animate background { duration: 120ms; easing: ease-out; }
                                                 opacity: exp-view.v-in ? 1 : 0;
-                                                y: exp-view.v-in ? 0px : 3px;
                                                 animate opacity { duration: 160ms; easing: ease-out; }
-                                                animate y { duration: 160ms; easing: ease-out; }
                                                 if e.idx == root.selected: Rectangle {
                                                     x: 0px;
                                                     y: 14px;
@@ -713,13 +711,13 @@ export component LauncherWindow inherits Window {
                             Rectangle {
                                 horizontal-stretch: 1;
                                 background: transparent;
-                                undefined := Flickable {
+                                detail-flick := Flickable {
                                     x: 0px;
                                     y: 0px;
                                     width: parent.width;
                                     height: parent.height;
                                     content-height: detail-lay.height;
-                                    undefined := VerticalLayout {
+                                    detail-lay := VerticalLayout {
                                         padding-right: 12px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
@@ -883,9 +881,7 @@ export component LauncherWindow inherits Window {
                                                             color: Palette.muted2;
                                                             font-size: 12px;
                                                             opacity: root.flip-sandbox-sub ? 0.25 : 1;
-                                                            y: root.flip-sandbox-sub ? 3px : 0px;
                                                             animate opacity { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
-                                                            animate y { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
                                                         }
                                                     }
                                                     Switch {
@@ -899,8 +895,6 @@ export component LauncherWindow inherits Window {
                                                     clip: true;
                                                     opacity: root.d-sandbox ? 0 : 1;
                                                     animate opacity { duration: 180ms; easing: ease-out; }
-                                                    y: root.d-sandbox ? -4px : 0px;
-                                                    animate y { duration: 200ms; easing: ease-out; }
                                                     HorizontalLayout {
                                                         padding-top: 9px;
                                                         padding-bottom: 9px;
@@ -952,9 +946,7 @@ export component LauncherWindow inherits Window {
                                                     spacing: 7px;
                                                     padding-top: 13px;
                                                     opacity: root.flip-chips ? 0 : 1;
-                                                    y: root.flip-chips ? -4px : 0px;
                                                     animate opacity { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
-                                                    animate y { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
                                                     for cap in root.caps: Rectangle {
                                                         height: 31px;
                                                         border-radius: 4px;
@@ -1190,7 +1182,7 @@ export component LauncherWindow inherits Window {
                 }
 
                 // ===== Settings view =====
-                if root.view == "settings": undefined := Rectangle {
+                if root.view == "settings": settings-view := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -1223,13 +1215,13 @@ export component LauncherWindow inherits Window {
                         Rectangle {
                             vertical-stretch: 1;
                             background: transparent;
-                            undefined := Flickable {
+                            set-flick := Flickable {
                                 x: 0px;
                                 y: 0px;
                                 width: parent.width;
                                 height: parent.height;
                                 content-height: set-lay.height;
-                                undefined := VerticalLayout {
+                                set-lay := VerticalLayout {
                                     padding-left: 20px;
                                     padding-right: 32px;
                                     padding-top: 18px;
@@ -1460,7 +1452,7 @@ export component LauncherWindow inherits Window {
                 }
 
                 // ===== Add view =====
-                if root.view == "add": undefined := Rectangle {
+                if root.view == "add": add-view := Rectangle {
                     property <bool> v-in: false;
                     x: 0px;
                     y: self.v-in ? 0px : 3px;
@@ -1490,10 +1482,10 @@ export component LauncherWindow inherits Window {
                                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
                             }
                         }
-                        undefined := Flickable {
+                        add-flick := Flickable {
                             vertical-stretch: 1;
                             content-height: add-lay.height;
-                            undefined := VerticalLayout {
+                            add-lay := VerticalLayout {
                                 padding-left: 20px;
                                 padding-right: 32px;
                                 padding-top: 18px;
