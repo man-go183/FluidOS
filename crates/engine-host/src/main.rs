@@ -220,12 +220,18 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void, cpu_rate: u32) -> bool 
 fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
     #[cfg(windows)]
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::HICON;
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION};
-        let Ok(icon) = LoadIconW(None, IDI_APPLICATION) else {
+        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, HINSTANCE, IDI_APPLICATION};
+        // Custom app icon (resource 1, embedded from assets/fluidos.ico);
+        // fall back to the generic application icon if it cannot load.
+        let icon = GetModuleHandleW(None)
+            .ok()
+            .and_then(|m| LoadIconW(Some(HINSTANCE(m.0)), windows_core::PCWSTR(1usize as *const u16)).ok())
+            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+        let Some(icon) = icon else {
             return;
         };
         let mut data: NOTIFYICONDATAW = core::mem::zeroed();
@@ -1162,6 +1168,137 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn downloads_dir() -> PathBuf {
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        if !profile.is_empty() {
+            return PathBuf::from(profile).join("Downloads");
+        }
+    }
+    exe_dir().join("Downloads")
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+fn collect_dir_files(root: &Path, arc_root: &str, out: &mut Vec<(String, PathBuf)>) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        let mut items: Vec<_> = read.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.is_file() {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let arc = format!("{arc_root}/{}", rel.to_string_lossy().replace('\\', "/"));
+                    out.push((arc, path));
+                }
+            }
+        }
+    }
+}
+
+/// Everything belonging to one experience: its folder (or single file)
+/// plus its runtime data under <data_root>/<name>/, mapped to "<name>/data/".
+fn collect_exp_files(data_root: &Path, entry: &ExpEntry, out: &mut Vec<(String, PathBuf)>) {
+    let prefix = sanitize_name(&entry.name);
+    if entry.path.is_dir() {
+        collect_dir_files(&entry.path, &prefix, out);
+    } else if entry.path.is_file() {
+        if let Some(file_name) = entry.path.file_name() {
+            out.push((
+                format!("{prefix}/{}", file_name.to_string_lossy()),
+                entry.path.clone(),
+            ));
+        }
+    }
+    let data_dir = data_root.join(&prefix);
+    if data_dir.is_dir() {
+        collect_dir_files(&data_dir, &format!("{prefix}/data"), out);
+    }
+}
+
+/// Minimal ZIP writer (stored, no compression): local headers, central
+/// directory, end record. UTF-8 flag set; entry names use '/' separators.
+fn write_stored_zip(path: &Path, files: &[(String, PathBuf)]) -> Result<(), String> {
+    if files.len() > u16::MAX as usize {
+        return Err("too many files to zip".to_string());
+    }
+    // Fixed DOS timestamp (2026-12-26) keeps exports byte-stable.
+    let dos_time: u16 = 0;
+    let dos_date: u16 = ((2026u16 - 1980) << 9) | (12 << 5) | 26;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    for (arc, src) in files {
+        let data = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if data.len() > u32::MAX as usize || arc.len() > u16::MAX as usize {
+            return Err(format!("{}: too large to zip", src.display()));
+        }
+        let crc = crc32(&data);
+        let name = arc.as_bytes();
+        let size = data.len() as u32;
+        let offset = buf.len() as u32;
+        buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        buf.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 names
+        buf.extend_from_slice(&0u16.to_le_bytes()); // stored
+        buf.extend_from_slice(&dos_time.to_le_bytes());
+        buf.extend_from_slice(&dos_date.to_le_bytes());
+        buf.extend_from_slice(&crc.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(name);
+        buf.extend_from_slice(&data);
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&dos_time.to_le_bytes());
+        central.extend_from_slice(&dos_date.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes()); // extra
+        central.extend_from_slice(&0u16.to_le_bytes()); // comment
+        central.extend_from_slice(&0u16.to_le_bytes()); // disk
+        central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        central.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name);
+    }
+    let cd_start = buf.len() as u32;
+    let cd_size = central.len() as u32;
+    buf.extend_from_slice(&central);
+    buf.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    buf.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&(files.len() as u16).to_le_bytes());
+    buf.extend_from_slice(&cd_size.to_le_bytes());
+    buf.extend_from_slice(&cd_start.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes());
+    std::fs::write(path, &buf).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
@@ -4032,6 +4169,45 @@ impl Supervisor {
     }
 
     /// Separate log-tail export (supervisor + running/selected logs).
+    fn export_entries_zip(&mut self, entries: &[ExpEntry], zip_name: &str, label: &str) {
+        let zip_path = downloads_dir().join(zip_name);
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries {
+            collect_exp_files(&self.data_root, entry, &mut files);
+        }
+        files.sort();
+        match write_stored_zip(&zip_path, &files) {
+            Ok(()) => self.status = format!("exported {label} to {}", zip_path.display()),
+            Err(e) => self.status = format!("export failed: {e}"),
+        }
+        self.dirty = true;
+    }
+
+    fn export_exp_zip(&mut self) {
+        let Some(selected) = self.selected else {
+            self.status = "export: nothing selected".to_string();
+            self.dirty = true;
+            return;
+        };
+        let Some(entry) = self.entries.get(selected).cloned() else {
+            self.status = "export: nothing selected".to_string();
+            self.dirty = true;
+            return;
+        };
+        let zip_name = format!("FluidOS-{}.zip", sanitize_name(&entry.name));
+        self.export_entries_zip(std::slice::from_ref(&entry), &zip_name, &entry.name.clone());
+    }
+
+    fn export_all_zip(&mut self) {
+        let entries = self.entries.clone();
+        let count = entries.len();
+        self.export_entries_zip(
+            &entries,
+            "FluidOS-all.zip",
+            &format!("all {count} experiences"),
+        );
+    }
+
     fn export_log_tail(&mut self) {
         let mut sections: Vec<(String, String)> = Vec::new();
         let sup_log = std::fs::read_to_string(self.data_root.join("supervisor.log"))
@@ -4534,9 +4710,173 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
     });
 }
 
+#[cfg(windows)]
+struct SlintTrayState {
+    weak: slint::Weak<LauncherWindow>,
+    visible: std::sync::atomic::AtomicBool,
+    hwnd: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(windows)]
+static SLINT_TRAY_STATE: std::sync::OnceLock<std::sync::Arc<SlintTrayState>> =
+    std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn slint_window_show(state: &SlintTrayState) {
+    if let Some(ui) = state.weak.upgrade() {
+        let _ = ui.show();
+        state
+            .visible
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn slint_window_hide(state: &SlintTrayState) {
+    if let Some(ui) = state.weak.upgrade() {
+        ui.hide();
+        state
+            .visible
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(windows)]
+fn slint_window_toggle(state: &SlintTrayState) {
+    if state.visible.load(std::sync::atomic::Ordering::SeqCst) {
+        slint_window_hide(state);
+    } else {
+        slint_window_show(state);
+    }
+}
+
+/// Tray icon + Ctrl+Alt+Space on a hidden helper window with its own
+/// message loop (the Slint/winit loop owns the visible window), reusing
+/// the canvas tray icon/menu helpers.
+#[cfg(windows)]
+fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
+    use std::sync::atomic::Ordering;
+    let _ = SLINT_TRAY_STATE.set(state.clone());
+    std::thread::spawn(move || {
+        unsafe {
+            use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+            use windows::Win32::Graphics::Gdi::HBRUSH;
+            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, RegisterHotKey,
+                HCURSOR, HICON, HINSTANCE, HOT_KEY_MODIFIERS, MSG, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WNDCLASS_STYLES, WNDCLASSW,
+            };
+            let class_name: Vec<u16> = "FluidOSSlintTray\0".encode_utf16().collect();
+            let hinstance = GetModuleHandleW(None)
+                .map(|m| HINSTANCE(m.0))
+                .unwrap_or(HINSTANCE(std::ptr::null_mut()));
+            let wc = WNDCLASSW {
+                style: WNDCLASS_STYLES(0),
+                lpfnWndProc: Some(slint_tray_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: HICON(std::ptr::null_mut()),
+                hCursor: HCURSOR(std::ptr::null_mut()),
+                hbrBackground: HBRUSH(std::ptr::null_mut()),
+                lpszMenuName: windows_core::PCWSTR::null(),
+                lpszClassName: windows_core::PCWSTR(class_name.as_ptr()),
+            };
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            let message_parent = HWND(-3isize as *mut core::ffi::c_void);
+            let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows_core::PCWSTR(class_name.as_ptr()),
+                windows_core::PCWSTR::null(),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(message_parent),
+                None,
+                Some(hinstance),
+                None,
+            ) else {
+                return;
+            };
+            let _ = (LPARAM(0), WPARAM(0), LRESULT(0));
+            state.hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
+            add_tray_icon(hwnd);
+            // Ctrl+Alt+Space (MOD_ALT | MOD_CONTROL, VK_SPACE).
+            let _ = RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20);
+            let mut msg: MSG = core::mem::zeroed();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn slint_tray_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::LRESULT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, PostQuitMessage, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
+    };
+    if msg == TRAY_CALLBACK_MSG {
+        let mouse = (lparam.0 & 0xFFFF) as u32;
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            if mouse == WM_RBUTTONUP {
+                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
+                match show_tray_menu(hwnd, visible) {
+                    TRAY_MENU_OPEN => {
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
+                    }
+                    TRAY_MENU_EXIT => {
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            let tray_hwnd =
+                                state.hwnd.load(std::sync::atomic::Ordering::SeqCst);
+                            if tray_hwnd != 0 {
+                                remove_tray_icon(windows::Win32::Foundation::HWND(
+                                    tray_hwnd as *mut core::ffi::c_void,
+                                ));
+                            }
+                            slint_window_hide(&state);
+                            slint::quit_event_loop();
+                        });
+                    }
+                    _ => {}
+                }
+            } else if mouse == WM_LBUTTONUP {
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+            }
+        }
+        LRESULT(0)
+    } else if msg == WM_HOTKEY {
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+        }
+        LRESULT(0)
+    } else if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        LRESULT(0)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
 /// presentation, a 100 ms timer drives on_tick + state sync. Tray icon,
-/// global hotkey and close-to-tray are not wired in this path yet.
+/// global hotkey and close-to-tray are wired via a helper window thread.
 fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
     let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
@@ -4994,11 +5334,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         ui.on_export_all(move || {
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
-                    sup.status = format!(
-                        "export all {} experiences (not wired yet)",
-                        sup.entries.len()
-                    );
-                    sup.dirty = true;
+                    sup.export_all_zip();
                 }
             });
             sync_with(&weak, &state);
@@ -5010,15 +5346,38 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         ui.on_export_exp(move || {
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
-                    let name = sup
-                        .selected
-                        .and_then(|i| sup.entries.get(i))
-                        .map(|e| e.name.clone())
-                        .unwrap_or_else(|| "experience".to_string());
-                    sup.status = format!("export {name} (not wired yet)");
-                    sup.dirty = true;
+                    sup.export_exp_zip();
                 }
             });
+            sync_with(&weak, &state);
+        });
+    }
+
+    #[cfg(windows)]
+    let slint_tray_state = std::sync::Arc::new(SlintTrayState {
+        weak: weak.clone(),
+        visible: std::sync::atomic::AtomicBool::new(!autostart_hidden),
+        hwnd: std::sync::atomic::AtomicUsize::new(0),
+    });
+    #[cfg(windows)]
+    {
+        let tray_state = slint_tray_state.clone();
+        ui.on_hide_window(move || slint_window_hide(&tray_state));
+    }
+    #[cfg(not(windows))]
+    ui.on_hide_window(|| {});
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_dropped_path(move |path: String| {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                SUPERVISOR.with(|cell| {
+                    if let Some(sup) = cell.borrow_mut().as_mut() {
+                        sup.install_and_launch(path);
+                    }
+                });
+            }
             sync_with(&weak, &state);
         });
     }
@@ -5061,6 +5420,8 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     });
 
     tracing::info!("fluidos supervisor running (Slint launcher)");
+    #[cfg(windows)]
+    spawn_slint_tray(slint_tray_state.clone());
     if !autostart_hidden {
         ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
     }
