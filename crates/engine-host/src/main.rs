@@ -228,10 +228,13 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
         use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
         // Custom app icon (resource 1, embedded from assets/fluidos.ico);
         // fall back to the generic application icon if it cannot load.
-        let icon = GetModuleHandleW(None)
+        let icon = GetModuleHandleW(windows_core::PCWSTR::null())
             .ok()
-            .and_then(|m| LoadIconW(Some(HINSTANCE(m.0)), windows_core::PCWSTR(1usize as *const u16)).ok())
-            .or_else(|| LoadIconW(None, IDI_APPLICATION).ok());
+            .and_then(|m| {
+                LoadIconW(HINSTANCE(m.0), windows_core::PCWSTR(1usize as *const u16))
+                    .or_else(|_| LoadIconW(HINSTANCE(m.0), IDI_APPLICATION))
+                    .ok()
+            });
         let Some(icon) = icon else {
             return;
         };
@@ -4767,10 +4770,10 @@ fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
             use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
             use windows::Win32::UI::WindowsAndMessaging::{
                 CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, HCURSOR, HICON,
-                MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASS_STYLES, WNDCLASSW,
+                HMENU, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASS_STYLES, WNDCLASSW,
             };
             let class_name: Vec<u16> = "FluidOSSlintTray\0".encode_utf16().collect();
-            let hinstance = GetModuleHandleW(None)
+            let hinstance = GetModuleHandleW(windows_core::PCWSTR::null())
                 .map(|m| HINSTANCE(m.0))
                 .unwrap_or(HINSTANCE(std::ptr::null_mut()));
             let wc = WNDCLASSW {
@@ -4798,9 +4801,9 @@ fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
                 0,
                 0,
                 0,
-                Some(message_parent),
-                None,
-                Some(hinstance),
+                message_parent,
+                HMENU(std::ptr::null_mut()),
+                hinstance,
                 None,
             ) else {
                 return;
@@ -4811,7 +4814,7 @@ fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
             // Ctrl+Alt+Space (MOD_ALT | MOD_CONTROL, VK_SPACE).
             let _ = RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20);
             let mut msg: MSG = core::mem::zeroed();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).as_bool() {
                 let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
