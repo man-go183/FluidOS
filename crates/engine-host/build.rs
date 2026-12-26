@@ -8,17 +8,20 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if let Err(message) = run() {
+    // Slint compilation must be fatal and visible (slint-build docs:
+    // unwrap the result). Swallowing it leaves SLINT_INCLUDE_GENERATED
+    // undefined and masks the real .slint errors.
+    slint_build::compile("ui/launcher.slint").expect("Slint compilation failed");
+    println!("cargo:rerun-if-changed=ui/launcher.slint");
+    if let Err(message) = embed_resources() {
         eprintln!("warning: FluidOS icon not embedded ({message})");
     }
 }
 
-fn run() -> Result<(), String> {
+fn embed_resources() -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR unset".to_string())?,
     );
-    slint_build::compile("ui/launcher.slint").map_err(|e| e.to_string())?;
-    println!("cargo:rerun-if-changed=ui/launcher.slint");
     let icon = manifest_dir.join("../../assets/fluidos.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     if !icon.exists() {
