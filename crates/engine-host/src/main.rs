@@ -1012,7 +1012,7 @@ thread_local! {
 /// as the editor, so flipping the Editor theme chip recolors
 /// the launcher live.
 #[derive(Debug, Clone, Copy)]
-struct Palette {
+struct CanvasPalette {
     bg: Color,
     panel: Color,
     panel_sel: Color,
@@ -1024,9 +1024,9 @@ struct Palette {
     slate: Color,
 }
 
-fn launcher_palette(dark: bool) -> Palette {
+fn launcher_palette(dark: bool) -> CanvasPalette {
     if dark {
-        Palette {
+        CanvasPalette {
             bg: Color::new(15, 23, 34, 255),
             panel: Color::new(30, 41, 59, 255),
             panel_sel: Color::new(44, 58, 82, 255),
@@ -1038,7 +1038,7 @@ fn launcher_palette(dark: bool) -> Palette {
             slate: Color::new(51, 65, 85, 255),
         }
     } else {
-        Palette {
+        CanvasPalette {
             bg: Color::new(248, 250, 252, 255),
             panel: Color::new(255, 255, 255, 255),
             panel_sel: Color::new(226, 232, 240, 255),
@@ -4252,7 +4252,7 @@ impl Supervisor {
     }
 
     fn chip(
-        pal: Palette,
+        pal: CanvasPalette,
         commands: &mut Vec<DrawCommand>,
         hits: &mut Vec<Hit>,
         x: f32,
