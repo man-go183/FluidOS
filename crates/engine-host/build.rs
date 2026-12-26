@@ -17,6 +17,8 @@ fn run() -> Result<(), String> {
     let manifest_dir = PathBuf::from(
         std::env::var("CARGO_MANIFEST_DIR").map_err(|_| "CARGO_MANIFEST_DIR unset".to_string())?,
     );
+    slint_build::compile("ui/launcher.slint").map_err(|e| e.to_string())?;
+    println!("cargo:rerun-if-changed=ui/launcher.slint");
     let icon = manifest_dir.join("../../assets/fluidos.ico");
     println!("cargo:rerun-if-changed={}", icon.display());
     if !icon.exists() {
