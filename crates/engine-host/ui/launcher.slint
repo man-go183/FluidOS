@@ -151,9 +151,7 @@ component CycleBtn inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
             opacity: root.flipped ? 0.25 : 1;
-            y: root.flipped ? 3px : 0px;
             animate opacity { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
-            animate y { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
         }
         Image {
             source: @image-url("icons/chev.svg");
@@ -256,7 +254,6 @@ component RowIcon inherits Rectangle {
     in property <image> icon;
     width: 20px;
     height: 20px;
-    cross-axis-self-alignment: center;
     Image {
         source: root.icon;
         width: 16px;
@@ -496,9 +493,7 @@ export component LauncherWindow inherits Window {
                                         font-weight: 600;
                                         vertical-alignment: center;
                                         opacity: root.flip-count ? 0.25 : 1;
-                                        y: root.flip-count ? 3px : 0px;
                                         animate opacity { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
-                                        animate y { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
                                     }
                                     Rectangle { horizontal-stretch: 1; background: transparent; }
                                     Rectangle {
@@ -569,7 +564,6 @@ export component LauncherWindow inherits Window {
                                     color: Palette.text;
                                     font-size: 14px;
                                     font-weight: 650;
-                                    x: 2px;
                                 }
                                 Rectangle {
                                     vertical-stretch: 1;
@@ -887,6 +881,7 @@ export component LauncherWindow inherits Window {
                                                 padding-left: 2px;
                                                 padding-right: 2px;
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -901,6 +896,7 @@ export component LauncherWindow inherits Window {
                                                     }
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -928,6 +924,7 @@ export component LauncherWindow inherits Window {
                                                     opacity: root.d-sandbox ? 0 : 1;
                                                     animate opacity { duration: 180ms; easing: ease-out; }
                                                     HorizontalLayout {
+                                                        cross-axis-alignment: center;
                                                         padding-top: 9px;
                                                         padding-bottom: 9px;
                                                         spacing: 13px;
@@ -1020,7 +1017,6 @@ export component LauncherWindow inherits Window {
                                                     text: "Only what this experience may use.";
                                                     color: Palette.muted2;
                                                     font-size: 12px;
-                                                    padding-top: 11px;
                                                 }
                                             }
                                             // resource limits panel
@@ -1034,6 +1030,7 @@ export component LauncherWindow inherits Window {
                                                     font-weight: 650;
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -1046,6 +1043,7 @@ export component LauncherWindow inherits Window {
                                                     CycleBtn { value: root.lim-fetch; clicked => { root.lim-cycle(0); } }
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -1058,6 +1056,7 @@ export component LauncherWindow inherits Window {
                                                     CycleBtn { value: root.lim-download; clicked => { root.lim-cycle(1); } }
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -1070,6 +1069,7 @@ export component LauncherWindow inherits Window {
                                                     CycleBtn { value: root.lim-stream; clicked => { root.lim-cycle(2); } }
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -1082,6 +1082,7 @@ export component LauncherWindow inherits Window {
                                                     CycleBtn { value: root.lim-cpu; clicked => { root.lim-cycle(3); } }
                                                 }
                                                 HorizontalLayout {
+                                                    cross-axis-alignment: center;
                                                     padding-top: 9px;
                                                     padding-bottom: 9px;
                                                     spacing: 13px;
@@ -1121,7 +1122,6 @@ export component LauncherWindow inherits Window {
                                                     VerticalLayout {
                                                         horizontal-stretch: 1;
                                                         Text { text: "Delete experience"; color: Palette.danger; font-size: 14px; font-weight: 600; }
-                                                        Text { text: "Cannot be undone."; color: Palette.muted2; font-size: 12px; padding-top: 2px; }
                                                     }
                                                     Rectangle {
                                                         height: 34px;
@@ -1260,8 +1260,8 @@ export component LauncherWindow inherits Window {
                                     padding-bottom: 18px;
                                     spacing: 20px;
                                     VerticalLayout {
-                                        Text { text: "General"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1278,6 +1278,7 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1291,6 +1292,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-language; btn-width: 176px; clicked => { root.set-cycle("language"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1305,8 +1307,8 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     VerticalLayout {
-                                        Text { text: "Engine"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1320,6 +1322,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-render; btn-width: 176px; clicked => { root.set-cycle("render"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1333,6 +1336,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-sandboxmode; btn-width: 176px; clicked => { root.set-cycle("sandbox_mode"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1349,6 +1353,7 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1362,8 +1367,8 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     VerticalLayout {
-                                        Text { text: "Resource ceilings"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1373,6 +1378,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-fetchcap; btn-width: 176px; clicked => { root.set-cycle("fetch"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1382,6 +1388,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-downloadcap; btn-width: 176px; clicked => { root.set-cycle("download"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1391,6 +1398,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-streamcap; btn-width: 176px; clicked => { root.set-cycle("stream"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1400,6 +1408,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-cpucap; btn-width: 176px; clicked => { root.set-cycle("cpu"); } }
                                         }
                                         HorizontalLayout {
+                                            cross-axis-alignment: center;
                                             alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
@@ -1412,8 +1421,6 @@ export component LauncherWindow inherits Window {
                                     VerticalLayout {
                                         VerticalLayout {
                                             spacing: 0px;
-                                        Text { text: "Data folder"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
-                                        Text { text: "Leave empty for the default next to the executable."; color: Palette.muted2; font-size: 12px; padding-bottom: 10px; }
                                         HorizontalLayout {
                                             alignment: center;
                                             spacing: 8px;
@@ -1551,8 +1558,8 @@ export component LauncherWindow inherits Window {
                                 spacing: 20px;
                                 alignment: start;
                                 VerticalLayout {
-                                    Text { text: "Install from disk"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                     HorizontalLayout {
+                                        cross-axis-alignment: center;
                                         padding-top: 10px;
                                         padding-bottom: 10px;
                                         spacing: 13px;
@@ -1567,7 +1574,6 @@ export component LauncherWindow inherits Window {
                                 }
                                 VerticalLayout {
                                     alignment: start;
-                                    Text { text: "Paste a script"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
                                     Rectangle {
                                         height: 38px;
                                         border-radius: 4px;
