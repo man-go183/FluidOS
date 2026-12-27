@@ -138,6 +138,7 @@ component CycleBtn inherits Rectangle {
     transform-scale: ta.pressed ? 0.97 : 1;
     animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
+        cross-axis-alignment: center;
         padding-left: 12px;
         padding-right: 12px;
         spacing: 10px;
@@ -183,6 +184,7 @@ component GhostBtn inherits Rectangle {
     transform-scale: ta.pressed ? 0.97 : 1;
     animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
+        cross-axis-alignment: center;
         padding-left: 16px;
         padding-right: 16px;
         spacing: 8px;
@@ -227,6 +229,7 @@ component PrimaryBtn inherits Rectangle {
     transform-scale: ta.pressed ? 0.98 : 1;
     animate transform-scale { duration: 120ms; easing: ease-out; }
     HorizontalLayout {
+        cross-axis-alignment: center;
         spacing: 8px;
         alignment: center;
         if root.has-icon: Image {
@@ -608,13 +611,13 @@ export component LauncherWindow inherits Window {
                                                             overflow: elide;
                                                         }
                                                         HorizontalLayout {
+                                                            cross-axis-alignment: center;
                                                             spacing: 10px;
                                                             if e.running: Rectangle {
                                                                 width: 7px;
                                                                 height: 7px;
                                                                 border-radius: 4px;
                                                                 background: Palette.accent;
-                                                                y: 4px;
                                                             }
                                                             if !e.running: Rectangle {
                                                                 width: 7px;
@@ -623,7 +626,6 @@ export component LauncherWindow inherits Window {
                                                                 border-width: 1.5px;
                                                                 border-color: Palette.stop-dot;
                                                                 background: transparent;
-                                                                y: 4px;
                                                             }
                                                             Text {
                                                                 text: e.state;
@@ -961,6 +963,7 @@ export component LauncherWindow inherits Window {
                                                         transform-scale: chip-ta.pressed ? 0.97 : 1;
                                                         animate transform-scale { duration: 120ms; easing: ease-out; }
                                                         HorizontalLayout {
+                                                            cross-axis-alignment: center;
                                                             padding-left: 12px;
                                                             padding-right: 12px;
                                                             spacing: 7px;
@@ -1588,6 +1591,7 @@ export component LauncherWindow inherits Window {
                 height: 36px;
                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
                 HorizontalLayout {
+                    cross-axis-alignment: center;
                     height: 35px;
                     padding-left: 20px;
                     padding-right: 20px;
@@ -1597,7 +1601,6 @@ export component LauncherWindow inherits Window {
                         height: 7px;
                         border-radius: 4px;
                         background: Palette.accent;
-                        y: 14px;
                     }
                     Text {
                         text: root.status-text;
