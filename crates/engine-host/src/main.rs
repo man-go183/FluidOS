@@ -64,14 +64,6 @@ fn push_theme_to_editors(mode: &str) {
     }
 }
 
-/// Slint is the default launcher. `FLUIDOS_UI=canvas` keeps the legacy
-/// canvas launcher available as an opt-out.
-fn slint_ui_requested() -> bool {
-    std::env::var("FLUIDOS_UI")
-        .map(|v| !v.trim().eq_ignore_ascii_case("canvas"))
-        .unwrap_or(true)
-}
-
 fn main() {
     // WinRT apartment for Windows.UI.Composition (shaped acrylic). The
     // supervisor and every runtime child enter through here.
@@ -79,8 +71,11 @@ fn main() {
     // this thread; RoInitialize(MTA) first makes that fail with
     // RPC_E_CHANGED_MODE. The Slint path needs no WinRT here (theme
     // detection is a registry read), so skip the MTA init in that mode.
+    let use_slint_ui = std::env::var("FLUIDOS_UI")
+        .map(|v| v.trim() == "slint")
+        .unwrap_or(false);
     #[cfg(windows)]
-    if !slint_ui_requested() {
+    if !use_slint_ui {
         unsafe {
             let _ = windows::Win32::System::WinRT::RoInitialize(
                 windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -4555,9 +4550,6 @@ impl Supervisor {
 struct SlintSyncState {
     last_status: String,
     last_data_dir: Option<String>,
-    last_exps: Vec<(String, i32, bool, String, String, String, i32, String)>,
-    last_caps: Vec<(String, String, bool)>,
-    last_dark: Option<bool>,
 }
 
 fn fmt_trim1(v: f64) -> String {
@@ -4579,31 +4571,8 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
         let Some(sup) = borrowed.as_mut() else {
             return;
         };
-        // Editor theme changes arrive through PENDING_THEME. The canvas
-        // launcher handles APP_CODE_THEME; the Slint launcher has no
-        // engine_win message loop, so drain it here instead.
-        if let Ok(mut pending) = PENDING_THEME.lock() {
-            if let Some(mode) = pending.take() {
-                sup.settings.theme = mode;
-                if sup.persist_settings() {
-                    sup.status = format!(
-                        "theme: {} (applied live to the launcher and open editors)",
-                        sup.settings.theme
-                    );
-                }
-                push_theme_to_editors(sup.settings.theme_mode());
-                sup.dirty = true;
-            }
-        }
-        let dark = sup.settings.editor_effective_dark(windows_system_dark());
-        ui.global::<Palette>().set_dark(dark);
-        #[cfg(windows)]
-        {
-            if state.borrow().last_dark != Some(dark) {
-                state.borrow_mut().last_dark = Some(dark);
-                apply_slint_titlebar_theme(dark);
-            }
-        }
+        ui.global::<Palette>()
+            .set_dark(sup.settings.editor_effective_dark(windows_system_dark()));
         let indices = sup.display_indices();
         let mut exps: Vec<Exp> = Vec::new();
         for idx in indices {
@@ -4640,25 +4609,7 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
                 initial: exp_initial(&entry.name).into(),
             });
         }
-        let exps_sig: Vec<(String, i32, bool, String, String, String, i32, String)> = exps
-            .iter()
-            .map(|e| {
-                (
-                    e.name.to_string(),
-                    e.idx,
-                    e.running,
-                    e.state.to_string(),
-                    e.cpu_t.to_string(),
-                    e.mem_t.to_string(),
-                    e.cpu,
-                    e.initial.to_string(),
-                )
-            })
-            .collect();
-        if state.borrow().last_exps != exps_sig {
-            ui.set_exps(slint::ModelRc::new(slint::VecModel::from(exps)));
-            state.borrow_mut().last_exps = exps_sig;
-        }
+        ui.set_exps(slint::ModelRc::new(slint::VecModel::from(exps)));
         ui.set_exp_count(sup.entries.len() as i32);
         let sel = sup
             .selected
@@ -4706,14 +4657,7 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
                 }
             }
             let _ = requested;
-            let caps_sig: Vec<(String, String, bool)> = caps
-                .iter()
-                .map(|c| (c.id.to_string(), c.label.to_string(), c.on))
-                .collect();
-            if state.borrow().last_caps != caps_sig {
-                ui.set_caps(slint::ModelRc::new(slint::VecModel::from(caps)));
-                state.borrow_mut().last_caps = caps_sig;
-            }
+            ui.set_caps(slint::ModelRc::new(slint::VecModel::from(caps)));
             ui.set_lim_fetch(fmt_mb(limits.0.unwrap_or(10)).into());
             ui.set_lim_download(fmt_mb(limits.1.unwrap_or(1024)).into());
             ui.set_lim_stream(fmt_mb(limits.2.unwrap_or(1024)).into());
@@ -4953,151 +4897,6 @@ unsafe extern "system" fn slint_tray_proc(
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
 /// presentation, a 100 ms timer drives on_tick + state sync. Tray icon,
 /// global hotkey and close-to-tray are wired via a helper window thread.
-/// Native OS file drop support for the Slint/winit window.
-/// Slint's winit backend (v1.19.1) does not wire Explorer drops into
-/// `DropArea`, so subclass the HWND and handle WM_DROPFILES directly.
-#[cfg(windows)]
-type WinProcFn = unsafe extern "system" fn(
-    windows::Win32::Foundation::HWND,
-    u32,
-    windows::Win32::Foundation::WPARAM,
-    windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT;
-
-#[cfg(windows)]
-static SLINT_DROP_WEAK: Mutex<Option<slint::Weak<LauncherWindow>>> = Mutex::new(None);
-#[cfg(windows)]
-static SLINT_PREV_WNDPROC: Mutex<Option<WinProcFn>> = Mutex::new(None);
-#[cfg(windows)]
-static SLINT_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[cfg(windows)]
-fn apply_slint_titlebar_theme(dark: bool) {
-    let hwnd_val = SLINT_HWND.load(std::sync::atomic::Ordering::Acquire);
-    if hwnd_val == 0 {
-        return;
-    }
-    apply_titlebar_theme(
-        windows::Win32::Foundation::HWND(hwnd_val as *mut core::ffi::c_void),
-        dark,
-    );
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn slint_drop_wndproc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC, HRGN, RedrawWindow, RDW_ERASE,
-        RDW_INVALIDATE,
-        RDW_UPDATENOW,
-    };
-    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, GetClientRect, WM_DROPFILES, WM_ERASEBKGND, WM_SIZING,
-    };
-    if msg == WM_ERASEBKGND {
-        // Fill the redirection bitmap with the launcher background so an
-        // interactive resize never flashes transparent/black.
-        let mut rect = RECT::default();
-        let eff_dark = SUPERVISOR.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
-                .unwrap_or_else(windows_system_dark)
-        });
-        let bg = if eff_dark { 0x0020_2020 } else { 0x00F3_F3F3 };
-        let brush = CreateSolidBrush(COLORREF(bg));
-        if GetClientRect(hwnd, &mut rect).is_ok() {
-            FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rect, HBRUSH(brush.0));
-        }
-        DeleteObject(brush);
-        return LRESULT(1);
-    }
-    if msg == WM_SIZING {
-        let _ = RedrawWindow(
-            HWND(hwnd.0),
-            None,
-            HRGN::default(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
-        );
-    }
-    if msg == WM_DROPFILES {
-        let hdrop = HDROP(lparam.0 as *mut std::ffi::c_void);
-        let len = DragQueryFileW(hdrop, 0, None) as usize;
-        let mut buf = vec![0u16; len + 1];
-        DragQueryFileW(hdrop, 0, Some(&mut buf));
-        DragFinish(hdrop);
-        let path = String::from_utf16_lossy(&buf[..len]);
-        if !path.is_empty() {
-            let weak = SLINT_DROP_WEAK.lock().ok().and_then(|g| g.clone());
-            let _ = slint::invoke_from_event_loop(move || {
-                let Some(ui) = weak.and_then(|w| w.upgrade()) else { return };
-                SUPERVISOR.with(|cell| {
-                    if let Some(sup) = cell.borrow_mut().as_mut() {
-                        sup.install_and_launch(PathBuf::from(&path));
-                    }
-                });
-                sync_slint_ui(&ui, &RefCell::new(SlintSyncState::default()));
-            });
-        }
-        return LRESULT(0);
-    }
-    let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
-    if let Some(prev_proc) = prev {
-        CallWindowProcW(Some(prev_proc), HWND(hwnd.0), msg, WPARAM(wparam.0), LPARAM(lparam.0))
-    } else {
-        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
-            HWND(hwnd.0),
-            msg,
-            WPARAM(wparam.0),
-            LPARAM(lparam.0),
-        )
-    }
-}
-
-#[cfg(windows)]
-fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWindow>) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::winit_030::WinitWindowAccessor;
-    use windows::Win32::Foundation::{BOOL, HWND};
-    use windows::Win32::UI::Shell::DragAcceptFiles;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_WNDPROC, SetWindowLongPtrW};
-    let Some(Some(hwnd_val)) = ui.window().with_winit_window(|w| {
-        let Ok(handle) = w.window_handle() else { return None };
-        match handle.as_ref() {
-            RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
-            _ => None,
-        }
-    }) else {
-        tracing::warn!("slint drop target: no winit window handle");
-        return;
-    };
-    let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-    SLINT_HWND.store(hwnd_val as usize, std::sync::atomic::Ordering::Release);
-    let dark = SUPERVISOR.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
-            .unwrap_or_else(windows_system_dark)
-    });
-    apply_slint_titlebar_theme(dark);
-    *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
-    unsafe {
-        let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
-        if prev != 0 {
-            *SLINT_PREV_WNDPROC.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some(std::mem::transmute::<isize, WinProcFn>(prev));
-        }
-        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, slint_drop_wndproc as isize);
-        DragAcceptFiles(hwnd, BOOL(1));
-    }
-}
-
 fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
     let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
@@ -5656,20 +5455,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     if !autostart_hidden {
         ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
     }
-    #[cfg(windows)]
-    let drop_timer = {
-        let weak = weak.clone();
-        let t = slint::Timer::default();
-        t.start(slint::TimerMode::SingleShot, Duration::from_millis(150), move || {
-            if let Some(ui) = weak.upgrade() {
-                install_slint_drop_target(&ui, ui.as_weak());
-            }
-        });
-        t
-    };
     slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
-    #[cfg(windows)]
-    drop(drop_timer);
     drop(timer);
 
     // Stop all children so no orphan runtimes survive the supervisor.
@@ -5768,9 +5554,10 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
         });
     });
 
-    // Slint is the default launcher; FLUIDOS_UI=canvas opts back into the
-    // legacy canvas presentation layer (same thread-local Supervisor).
-    if slint_ui_requested() {
+    // Build 4 Slint launcher (opt-in until it replaces the canvas UI):
+    // FLUIDOS_UI=slint runs the Slint presentation layer against the same
+    // thread-local Supervisor. Unset keeps the proven canvas launcher.
+    if std::env::var("FLUIDOS_UI").map(|v| v.trim() == "slint").unwrap_or(false) {
         return run_slint_launcher(autostart_hidden);
     }
 
@@ -6732,20 +6519,12 @@ fn windows_system_dark() -> bool {
 /// repaint the caption until a resize/reopen forces it.
 fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
-        DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    };
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, SendMessageW, SetWindowPos, HWND_TOP, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCACTIVATE,
     };
     let value: i32 = if dark { 1 } else { 0 };
-    // Match the launcher palette (Palette.win-bg / text / border).
-    // COLORREF is 0x00BBGGRR; these are neutral grays.
-    let caption: u32 = if dark { 0x0020_2020 } else { 0x00F3_F3F3 };
-    let text: u32 = if dark { 0x00ED_ED_ED } else { 0x004A_4A_4A };
-    let border: u32 = if dark { 0x002E_2E_2E } else { 0x00E1_E1_E1 };
     unsafe {
         if let Err(e) = DwmSetWindowAttribute(
             hwnd,
@@ -6754,20 +6533,6 @@ fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         ) {
             tracing::warn!(dark, error = %e, "titlebar: DwmSetWindowAttribute failed");
-        }
-        // Windows 11 Build 22000+ only; ignored on older systems where
-        // immersive dark mode above remains the titlebar theme fallback.
-        for (attr, color) in [
-            (DWMWA_CAPTION_COLOR, caption),
-            (DWMWA_TEXT_COLOR, text),
-            (DWMWA_BORDER_COLOR, border),
-        ] {
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                attr,
-                &color as *const u32 as *const core::ffi::c_void,
-                std::mem::size_of::<u32>() as u32,
-            );
         }
         let _ = SetWindowPos(
             hwnd,
