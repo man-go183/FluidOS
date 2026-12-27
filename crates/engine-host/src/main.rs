@@ -5193,6 +5193,23 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     {
         let weak = weak.clone();
         let state = state.clone();
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_arm_delete(move || {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if let Some(idx) = sup.selected {
+                        if let Some(entry) = sup.entries.get(idx) {
+                            sup.status = format!("Click delete again to permanently remove {}", entry.name);
+                            sup.dirty = true;
+                        }
+                    }
+                }
+            });
+            sync_with(&weak, &state);
+        });
+    }
         ui.on_delete_exp(move || {
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {

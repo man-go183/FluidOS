@@ -327,6 +327,7 @@ export component LauncherWindow inherits Window {
     changed exp-count => { root.flip-count = true; }
     changed d-sandbox => { root.flip-sandbox-sub = true; }
     changed selected => { root.delete-armed = false; root.flip-detail = true; }
+    Timer { interval: 3500ms; running: root.delete-armed; triggered => { root.delete-armed = false; } }
 
     callback select-exp(int);
     callback quick-toggle(int);
@@ -338,6 +339,7 @@ export component LauncherWindow inherits Window {
     callback toggle-cap(string);
     callback toggle-show-all();
     callback lim-cycle(int);
+    callback arm-delete();
     callback delete-exp();
     callback refresh();
     callback new-exp();
@@ -1129,7 +1131,7 @@ export component LauncherWindow inherits Window {
                                                             padding-right: 16px;
                                                             alignment: center;
                                                             Text {
-                                                                text: root.delete-armed ? "Click again to confirm" : "Delete";
+                                                                text: root.delete-armed ? "Confirm delete" : "Delete";
                                                                 color: root.delete-armed ? #ffffff : Palette.danger-text;
                                                                 font-size: 13px;
                                                                 font-weight: 600;
@@ -1142,10 +1144,11 @@ export component LauncherWindow inherits Window {
                                                             clicked => {
                                                                 if (!root.delete-armed) {
                                                                     root.delete-armed = true;
+                                                                    root.arm-delete();
                                                                 } else {
                                                                     root.delete-armed = false;
+                                                                    root.delete-exp();
                                                                 }
-                                                                root.delete-exp();
                                                             }
                                                         }
                                                     }
