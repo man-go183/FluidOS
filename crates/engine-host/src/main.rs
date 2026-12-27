@@ -4897,6 +4897,97 @@ unsafe extern "system" fn slint_tray_proc(
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
 /// presentation, a 100 ms timer drives on_tick + state sync. Tray icon,
 /// global hotkey and close-to-tray are wired via a helper window thread.
+/// Native OS file drop support for the Slint/winit window.
+/// Slint's winit backend (v1.19.1) does not wire Explorer drops into
+/// `DropArea`, so subclass the HWND and handle WM_DROPFILES directly.
+#[cfg(windows)]
+type WinProcFn = unsafe extern "system" fn(
+    windows::Win32::Foundation::HWND,
+    u32,
+    windows::Win32::Foundation::WPARAM,
+    windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT;
+
+#[cfg(windows)]
+static SLINT_DROP_WEAK: Mutex<Option<slint::Weak<LauncherWindow>>> = Mutex::new(None);
+#[cfg(windows)]
+static SLINT_PREV_WNDPROC: Mutex<Option<WinProcFn>> = Mutex::new(None);
+
+#[cfg(windows)]
+unsafe extern "system" fn slint_drop_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
+    use windows::Win32::UI::WindowsAndMessaging::CallWindowProcW;
+    const WM_DROPFILES: u32 = 0x0233;
+    if msg == WM_DROPFILES {
+        let hdrop = HDROP(lparam.0 as *mut std::ffi::c_void);
+        let len = DragQueryFileW(hdrop, 0, None) as usize;
+        let mut buf = vec![0u16; len + 1];
+        DragQueryFileW(hdrop, 0, Some(&mut buf));
+        DragFinish(hdrop);
+        let path = String::from_utf16_lossy(&buf[..len]);
+        if !path.is_empty() {
+            let weak = SLINT_DROP_WEAK.lock().ok().and_then(|g| g.clone());
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(ui) = weak.and_then(|w| w.upgrade()) else { return };
+                SUPERVISOR.with(|cell| {
+                    if let Some(sup) = cell.borrow_mut().as_mut() {
+                        sup.install_and_launch(PathBuf::from(&path));
+                    }
+                });
+                sync_slint_ui(&ui, &RefCell::new(SlintSyncState::default()));
+            });
+        }
+        return LRESULT(0);
+    }
+    let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
+    if let Some(prev_proc) = prev {
+        CallWindowProcW(Some(prev_proc), HWND(hwnd.0), msg, WPARAM(wparam.0), LPARAM(lparam.0))
+    } else {
+        windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(
+            HWND(hwnd.0),
+            msg,
+            WPARAM(wparam.0),
+            LPARAM(lparam.0),
+        )
+    }
+}
+
+#[cfg(windows)]
+fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWindow>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::UI::Shell::DragAcceptFiles;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_WNDPROC, SetWindowLongPtrW};
+    let Some(hwnd_val) = ui.window().with_winit_window(|w| {
+        let Ok(handle) = w.window_handle() else { return None };
+        match handle.as_ref() {
+            RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+            _ => None,
+        }
+    }) else {
+        tracing::warn!("slint drop target: no winit window handle");
+        return;
+    };
+    let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+    *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
+    unsafe {
+        let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if prev != 0 {
+            *SLINT_PREV_WNDPROC.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(std::mem::transmute::<isize, WinProcFn>(prev));
+        }
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, slint_drop_wndproc as isize);
+        DragAcceptFiles(hwnd, BOOL(1));
+    }
+}
+
 fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
     let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
@@ -5455,7 +5546,20 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     if !autostart_hidden {
         ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
     }
+    #[cfg(windows)]
+    let drop_timer = {
+        let weak = weak.clone();
+        let t = slint::Timer::default();
+        t.start(slint::TimerMode::SingleShot, Duration::from_millis(150), move || {
+            if let Some(ui) = weak.upgrade() {
+                install_slint_drop_target(&ui, ui.as_weak());
+            }
+        });
+        t
+    };
     slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
+    #[cfg(windows)]
+    drop(drop_timer);
     drop(timer);
 
     // Stop all children so no orphan runtimes survive the supervisor.

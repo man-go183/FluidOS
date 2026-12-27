@@ -45,7 +45,7 @@ export global Palette {
     in-out property <brush> thumb-c: dark ? #3d3d3d : #cccccc;
     in-out property <brush> accent: #e8781e;
     in-out property <brush> accent-text: dark ? #f08b3a : #9e4b06;
-    in-out property <brush> on-accent: dark ? #211304 : #3a2a12;
+    in-out property <brush> on-accent: dark ? #ededed : #4a4a4a;
     in-out property <brush> tile-off: dark ? #2b2b2b : #e9e9e9;
     in-out property <brush> switch-off: dark ? #3d3d3d : #d9d9d9;
     in-out property <brush> knob-off: dark ? #a8a8a8 : #6e6e6e;
@@ -387,7 +387,8 @@ export component LauncherWindow inherits Window {
             VerticalLayout {
                 padding-top: 16px;
                 spacing: 8px;
-                alignment: center;
+                alignment: start;
+                cross-axis-alignment: center;
                 Rectangle {
                     width: 38px;
                     height: 38px;
@@ -1227,6 +1228,7 @@ export component LauncherWindow inherits Window {
                                     padding-left: 20px;
                                     padding-right: 32px;
                                     padding-top: 18px;
+                                    padding-bottom: 18px;
                                     spacing: 20px;
                                     VerticalLayout {
                                         Text { text: "General"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
@@ -1516,7 +1518,9 @@ export component LauncherWindow inherits Window {
                                 padding-left: 20px;
                                 padding-right: 32px;
                                 padding-top: 18px;
+                                padding-bottom: 18px;
                                 spacing: 20px;
+                                alignment: start;
                                 VerticalLayout {
                                     Text { text: "Install from disk"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                     HorizontalLayout {
@@ -1527,12 +1531,13 @@ export component LauncherWindow inherits Window {
                                         VerticalLayout {
                                             horizontal-stretch: 1;
                                             Text { text: "File or folder on this PC"; color: Palette.text; font-size: 14px; font-weight: 550; }
-                                            Text { text: "Copied into Experiences/ and launched"; color: Palette.muted2; font-size: 12px; }
+                                            Text { text: "Or drag and drop a file here"; color: Palette.muted2; font-size: 12px; }
                                         }
                                         GhostBtn { label: "Choose…"; clicked => { root.install-pick(); } }
                                     }
                                 }
                                 VerticalLayout {
+                                    alignment: start;
                                     Text { text: "Paste a script"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
                                     Rectangle {
                                         height: 38px;
@@ -1553,6 +1558,7 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     HorizontalLayout {
+                                        alignment: start;
                                         padding-top: 11px;
                                         spacing: 8px;
                                         PrimaryBtn {
