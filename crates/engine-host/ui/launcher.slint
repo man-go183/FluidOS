@@ -175,6 +175,7 @@ component GhostBtn inherits Rectangle {
     in property <length> btn-height: 38px;
     callback clicked();
     height: root.btn-height;
+    width: lay.preferred-width;
     border-radius: 4px;
     border-width: 1px;
     border-color: Palette.ctl-b1;
@@ -182,7 +183,7 @@ component GhostBtn inherits Rectangle {
     animate background { duration: 180ms; easing: ease-out; }
     transform-scale: ta.pressed ? 0.97 : 1;
     animate transform-scale { duration: 120ms; easing: ease-out; }
-    HorizontalLayout {
+    lay := HorizontalLayout {
         padding-left: 16px;
         padding-right: 16px;
         spacing: 8px;
@@ -315,6 +316,7 @@ export component LauncherWindow inherits Window {
     in-out property <string> status-text: "";
     in-out property <bool> status-shown: false;
     in-out property <string> view: "exp";
+    in-out property <int> nav-hover: -1;
     in-out property <bool> delete-armed: false;
     in-out property <bool> flip-count: false;
     in-out property <bool> flip-sandbox-sub: false;
@@ -385,6 +387,7 @@ export component LauncherWindow inherits Window {
             VerticalLayout {
                 padding-top: 16px;
                 spacing: 8px;
+                alignment: center;
                 Rectangle {
                     width: 38px;
                     height: 38px;
@@ -392,7 +395,7 @@ export component LauncherWindow inherits Window {
                     background: Palette.accent;
                     clip: true;
                     Image {
-                        source: Palette.dark ? @image-url("logo-f.jpg") : @image-url("logo-f-light.png");
+                        source: Palette.dark ? @image-url("logo-f.png") : @image-url("logo-f-light.png");
                         width: 38px;
                         height: 38px;
                     }
@@ -420,6 +423,7 @@ export component LauncherWindow inherits Window {
                     }
                     nav-ta := TouchArea {
                         mouse-cursor: pointer;
+                        changed has-hover => { root.nav-hover = self.has-hover ? nav-i : -1; }
                         clicked => {
                             root.view = nav-i == 0 ? "exp" : (nav-i == 1 ? "add" : "settings");
                         }
@@ -1197,6 +1201,7 @@ export component LauncherWindow inherits Window {
                             background: transparent;
                             VerticalLayout {
                                 HorizontalLayout {
+                                    alignment: center;
                                     padding-left: 20px;
                                     padding-right: 20px;
                                     Text {
@@ -1226,6 +1231,7 @@ export component LauncherWindow inherits Window {
                                     VerticalLayout {
                                         Text { text: "General"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1241,6 +1247,7 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1253,6 +1260,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-language; btn-width: 176px; clicked => { root.set-cycle("language"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1268,6 +1276,7 @@ export component LauncherWindow inherits Window {
                                     VerticalLayout {
                                         Text { text: "Engine"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1280,6 +1289,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-render; btn-width: 176px; clicked => { root.set-cycle("render"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1292,6 +1302,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-sandboxmode; btn-width: 176px; clicked => { root.set-cycle("sandbox_mode"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1307,6 +1318,7 @@ export component LauncherWindow inherits Window {
                                             }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1321,6 +1333,7 @@ export component LauncherWindow inherits Window {
                                     VerticalLayout {
                                         Text { text: "Resource ceilings"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1329,6 +1342,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-fetchcap; btn-width: 176px; clicked => { root.set-cycle("fetch"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1337,6 +1351,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-downloadcap; btn-width: 176px; clicked => { root.set-cycle("download"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1345,6 +1360,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-streamcap; btn-width: 176px; clicked => { root.set-cycle("stream"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1353,6 +1369,7 @@ export component LauncherWindow inherits Window {
                                             CycleBtn { value: root.set-cpucap; btn-width: 176px; clicked => { root.set-cycle("cpu"); } }
                                         }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 10px;
                                             padding-bottom: 10px;
                                             spacing: 13px;
@@ -1362,9 +1379,12 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     VerticalLayout {
+                                        VerticalLayout {
+                                            spacing: 0px;
                                         Text { text: "Data folder"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
                                         Text { text: "Leave empty for the default next to the executable."; color: Palette.muted2; font-size: 12px; padding-bottom: 10px; }
                                         HorizontalLayout {
+                                            alignment: center;
                                             spacing: 8px;
                                             Rectangle {
                                                 height: 38px;
@@ -1375,22 +1395,33 @@ export component LauncherWindow inherits Window {
                                                 background: Palette.input-bg;
                                                 animate border-color { duration: 150ms; easing: ease-out; }
                                                 animate background { duration: 250ms; easing: ease-out; }
-                                                data-edit := LineEdit {
-                                                    x: 0px;
-                                                    y: 0px;
-                                                    width: parent.width;
-                                                    height: parent.height;
-                                                    text <=> root.data-dir;
-                                                    placeholder-text: "C:\\Users\\you\\fluidos\\data";
-                                                    font-size: 13px;
-                                                }
+                                        data-edit := TextInput {
+                                            x: 10px;
+                                            y: 0px;
+                                            width: parent.width - 20px;
+                                            height: parent.height;
+                                            text <=> root.data-dir;
+                                            color: Palette.text;
+                                            font-size: 13px;
+                                        }
+                                        if data-edit.text == "": Text {
+                                            x: 10px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            text: "C:\\Users\\you\\fluidos\\data";
+                                            color: Palette.placeholder;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
                                             }
                                             PrimaryBtn {
                                                 label: "Save";
                                                 clicked => { root.save-data-dir(); }
                                             }
                                         }
+                                        }
                                         HorizontalLayout {
+                                            alignment: center;
                                             padding-top: 16px;
                                             spacing: 10px;
                                             GhostBtn { label: "Export diagnostics bundle"; clicked => { root.export-diag(); } }
@@ -1440,7 +1471,7 @@ export component LauncherWindow inherits Window {
                                 width: 8px;
                                 border-radius: 4px;
                                 background: Palette.thumb-c;
-                                x: parent.width - 8px;
+                                x: parent.width - 14px;
                                 y: set-flick.content-height > 0px ? max(0px, -set-flick.content-y * set-flick.height / set-flick.content-height) : 0px;
                                 height: set-flick.content-height > 0px ? max(24px, set-flick.height * set-flick.height / set-flick.content-height) : 0px;
                             }
@@ -1549,6 +1580,7 @@ export component LauncherWindow inherits Window {
                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
                 HorizontalLayout {
                     height: 35px;
+                    alignment: center;
                     padding-left: 20px;
                     padding-right: 20px;
                     spacing: 10px;
@@ -1558,6 +1590,8 @@ export component LauncherWindow inherits Window {
                         border-radius: 4px;
                         background: Palette.accent;
                         y: 14px;
+                        opacity: root.status-shown ? 1 : 0;
+                        animate opacity { duration: 350ms; easing: ease-out; }
                     }
                     Text {
                         text: root.status-text;
@@ -1568,6 +1602,29 @@ export component LauncherWindow inherits Window {
                         animate opacity { duration: 350ms; easing: ease-out; }
                     }
                 }
+            }
+        }
+    }
+
+    // nav tooltip (root level: draws above content)
+    if root.nav-hover >= 0: Rectangle {
+        x: 76px;
+        y: root.nav-hover == 0 ? 94px : (root.nav-hover == 1 ? 144px : 194px);
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: Palette.ctl-b1;
+        animate border-color { duration: 250ms; easing: ease-out; }
+        background: Palette.ctl-bg;
+        animate background { duration: 250ms; easing: ease-out; }
+        HorizontalLayout {
+            padding-left: 10px;
+            padding-right: 10px;
+            padding-top: 6px;
+            padding-bottom: 6px;
+            Text {
+                text: root.nav-hover == 0 ? "Experiences" : (root.nav-hover == 1 ? "Add experience" : "Settings");
+                color: Palette.text;
+                font-size: 12px;
             }
         }
     }
