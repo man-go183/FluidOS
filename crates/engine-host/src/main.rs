@@ -4552,6 +4552,7 @@ struct SlintSyncState {
     last_data_dir: Option<String>,
     last_exps: Vec<(String, i32, bool, String, String, String, i32, String)>,
     last_caps: Vec<(String, String, bool)>,
+    last_dark: Option<bool>,
 }
 
 fn fmt_trim1(v: f64) -> String {
@@ -4573,8 +4574,15 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
         let Some(sup) = borrowed.as_mut() else {
             return;
         };
-        ui.global::<Palette>()
-            .set_dark(sup.settings.editor_effective_dark(windows_system_dark()));
+        let dark = sup.settings.editor_effective_dark(windows_system_dark());
+        ui.global::<Palette>().set_dark(dark);
+        #[cfg(windows)]
+        {
+            if state.borrow().last_dark != Some(dark) {
+                state.borrow_mut().last_dark = Some(dark);
+                apply_slint_titlebar_theme(dark);
+            }
+        }
         let indices = sup.display_indices();
         let mut exps: Vec<Exp> = Vec::new();
         for idx in indices {
@@ -4939,6 +4947,20 @@ type WinProcFn = unsafe extern "system" fn(
 static SLINT_DROP_WEAK: Mutex<Option<slint::Weak<LauncherWindow>>> = Mutex::new(None);
 #[cfg(windows)]
 static SLINT_PREV_WNDPROC: Mutex<Option<WinProcFn>> = Mutex::new(None);
+#[cfg(windows)]
+static SLINT_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn apply_slint_titlebar_theme(dark: bool) {
+    let hwnd_val = SLINT_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if hwnd_val == 0 {
+        return;
+    }
+    apply_titlebar_theme(
+        windows::Win32::Foundation::HWND(hwnd_val as *mut core::ffi::c_void),
+        dark,
+    );
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn slint_drop_wndproc(
@@ -5029,6 +5051,14 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
         return;
     };
     let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+    SLINT_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
+    let dark = SUPERVISOR.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
+            .unwrap_or_else(windows_system_dark)
+    });
+    apply_slint_titlebar_theme(dark);
     *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     unsafe {
         let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
