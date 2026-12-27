@@ -4574,6 +4574,22 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
         let Some(sup) = borrowed.as_mut() else {
             return;
         };
+        // Editor theme changes arrive through PENDING_THEME. The canvas
+        // launcher handles APP_CODE_THEME; the Slint launcher has no
+        // engine_win message loop, so drain it here instead.
+        if let Ok(mut pending) = PENDING_THEME.lock() {
+            if let Some(mode) = pending.take() {
+                sup.settings.theme = mode;
+                if sup.persist_settings() {
+                    sup.status = format!(
+                        "theme: {} (applied live to the launcher and open editors)",
+                        sup.settings.theme
+                    );
+                }
+                push_theme_to_editors(sup.settings.theme_mode());
+                sup.dirty = true;
+            }
+        }
         let dark = sup.settings.editor_effective_dark(windows_system_dark());
         ui.global::<Palette>().set_dark(dark);
         #[cfg(windows)]
