@@ -1524,6 +1524,7 @@ export component LauncherWindow inherits Window {
                         add-flick := Flickable {
                             vertical-stretch: 1;
                             add-lay := VerticalLayout {
+                                alignment: start;
                                 padding-left: 20px;
                                 padding-right: 20px;
                                 padding-top: 18px;
@@ -1546,6 +1547,7 @@ export component LauncherWindow inherits Window {
                                     }
                                 }
                                 VerticalLayout {
+                                    alignment: start;
                                     Text { text: "Paste a script"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
                                     Rectangle {
                                         height: 38px;
@@ -1566,6 +1568,7 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     HorizontalLayout {
+                                        alignment: start;
                                         padding-top: 11px;
                                         spacing: 8px;
                                         PrimaryBtn {
