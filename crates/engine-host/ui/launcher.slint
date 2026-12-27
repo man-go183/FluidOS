@@ -27,6 +27,7 @@ export struct Cap {
 export global Palette {
     in-out property <bool> dark: true;
     in-out property <brush> win-bg: dark ? #202020 : #f3f3f3;
+    in-out property <brush> stage-bg: dark ? #101010 : #e7e7e7;
     in-out property <brush> rail-bg: dark ? #1c1c1c : #ececec;
     in-out property <brush> border: dark ? #2e2e2e : #e1e1e1;
     in-out property <brush> input-bg: dark ? #242424 : #f8f8f8;
@@ -268,11 +269,12 @@ component RowIcon inherits Rectangle {
 
 export component LauncherWindow inherits Window {
     title: "FluidOS";
+    icon: @image-url("logo-f.png");
     preferred-width: 880px;
     preferred-height: 720px;
     min-width: 640px;
     min-height: 480px;
-    background: Palette.win-bg;
+    background: Palette.stage-bg;
     animate background { duration: 250ms; easing: ease-out; }
 
     // ---- state (Rust -> UI) ----
@@ -380,7 +382,20 @@ export component LauncherWindow inherits Window {
         }
     }
 
+    Rectangle {
+        x: (parent.width - min(parent.width, 880px)) / 2;
+        y: 0px;
+        width: min(parent.width, 880px);
+        height: parent.height;
+        background: Palette.win-bg;
+        animate background { duration: 250ms; easing: ease-out; }
+    }
+
     HorizontalLayout {
+        x: (parent.width - self.width) / 2;
+        y: 0px;
+        width: min(parent.width, 880px);
+        height: parent.height;
         // ---------- rail ----------
         Rectangle {
             width: 68px;
@@ -1628,7 +1643,7 @@ export component LauncherWindow inherits Window {
 
     // nav tooltip (root level: draws above content)
     if root.nav-hover >= 0: Rectangle {
-        x: 76px;
+        x: (parent.width - min(parent.width, 880px)) / 2 + 76px;
         y: root.nav-hover == 0 ? 94px : (root.nav-hover == 1 ? 144px : 194px);
         border-radius: 4px;
         border-width: 1px;

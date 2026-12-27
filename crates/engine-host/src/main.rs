@@ -4947,10 +4947,36 @@ unsafe extern "system" fn slint_drop_wndproc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HBRUSH, HDC, HWND, HRGN, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        CreateSolidBrush, DeleteObject, FillRect, RedrawWindow, RDW_ERASE, RDW_INVALIDATE,
+        RDW_UPDATENOW,
+    };
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
-    use windows::Win32::UI::WindowsAndMessaging::CallWindowProcW;
+    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
+    const WM_ERASEBKGND: u32 = 0x0001;
+    const WM_SIZING: u32 = 0x0214;
     const WM_DROPFILES: u32 = 0x0233;
+    if msg == WM_ERASEBKGND {
+        // Fill the redirection bitmap with the launcher background so an
+        // interactive resize never flashes transparent/black.
+        let mut rect = RECT::default();
+        let bg = if windows_system_dark() { 0x0020_2020 } else { 0x00F3_F3F3 };
+        let brush = CreateSolidBrush(COLORREF(bg));
+        if GetClientRect(hwnd, &mut rect).is_ok() {
+            FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rect, HBRUSH(brush.0));
+        }
+        DeleteObject(brush.into());
+        return LRESULT(1);
+    }
+    if msg == WM_SIZING {
+        let _ = RedrawWindow(
+            HWND(hwnd.0),
+            None,
+            HRGN::default(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW,
+        );
+    }
     if msg == WM_DROPFILES {
         let hdrop = HDROP(lparam.0 as *mut std::ffi::c_void);
         let len = DragQueryFileW(hdrop, 0, None) as usize;
