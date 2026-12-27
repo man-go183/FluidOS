@@ -4912,6 +4912,8 @@ type WinProcFn = unsafe extern "system" fn(
 static SLINT_DROP_WEAK: Mutex<Option<slint::Weak<LauncherWindow>>> = Mutex::new(None);
 #[cfg(windows)]
 static SLINT_PREV_WNDPROC: Mutex<Option<WinProcFn>> = Mutex::new(None);
+#[cfg(windows)]
+static SLINT_DROP_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 unsafe extern "system" fn slint_drop_wndproc(
@@ -4969,6 +4971,9 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
         tracing::warn!("slint drop target: no winit window handle");
         return;
     };
+    if SLINT_DROP_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
     let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
     *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     unsafe {
@@ -5540,6 +5545,8 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     if !autostart_hidden {
         ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
     }
+    #[cfg(windows)]
+    install_slint_drop_target(&ui, ui.as_weak());
     #[cfg(windows)]
     let drop_timer = {
         let weak = weak.clone();
