@@ -3670,7 +3670,8 @@ fn toast_show(title: &str, body: &str) -> bool {
 fn spawn_file_watcher(state: Arc<ScriptState>, folder: PathBuf) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE, OPEN_EXISTING,
+        CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_core::PCWSTR;
     let folder_wide = wide(&folder.to_string_lossy());
@@ -3678,7 +3679,7 @@ fn spawn_file_watcher(state: Arc<ScriptState>, folder: PathBuf) {
         CreateFileW(
             PCWSTR(folder_wide.as_ptr()),
             1, // FILE_LIST_DIRECTORY
-            FILE_SHARE_MODE(0x0000_0002 | 0x0000_0004 | 0x0000_0008), // READ|WRITE|DELETE
+            FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0, // READ|WRITE|DELETE
             None,
             OPEN_EXISTING,
             FILE_FLAGS_AND_ATTRIBUTES(0x0200_0000), // FILE_FLAG_BACKUP_SEMANTICS
