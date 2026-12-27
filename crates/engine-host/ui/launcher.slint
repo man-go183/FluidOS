@@ -499,13 +499,13 @@ export component LauncherWindow inherits Window {
                                             width: 15px;
                                             height: 15px;
                                             x: 11px;
-                                            y: 10px;
+                                            y: (parent.height - self.height) / 2;
                                             colorize: Palette.muted2;
                                         }
                                         search-edit := TextInput {
-                                            x: 30px;
+                                            x: 35px;
                                             y: 0px;
-                                            width: parent.width - 40px;
+                                            width: parent.width - 47px;
                                             height: parent.height;
                                             text <=> root.search-text;
                                             color: Palette.text;
@@ -514,7 +514,7 @@ export component LauncherWindow inherits Window {
                                             edited => { root.search-changed(root.search-text); }
                                         }
                                         if search-edit.text == "": Text {
-                                            x: 30px;
+                                            x: 35px;
                                             y: 0px;
                                             height: parent.height;
                                             text: "Search experiences";
@@ -1412,9 +1412,9 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                     VerticalLayout {
-                                        spacing: 0px;
-                                        Text { text: "Data folder"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
-                                        Text { text: "Leave empty for the default next to the executable."; color: Palette.muted2; font-size: 12px; padding-bottom: 10px; }
+                                        spacing: 10px;
+                                        Text { text: "Data folder"; color: Palette.text; font-size: 14px; font-weight: 650; }
+                                        Text { text: "Leave empty for the default next to the executable."; color: Palette.muted2; font-size: 12px; }
                                         HorizontalLayout {
                                             cross-axis-alignment: center;
                                             alignment: start;
