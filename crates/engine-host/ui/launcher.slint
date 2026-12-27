@@ -1223,21 +1223,15 @@ export component LauncherWindow inherits Window {
                             background: transparent;
                             VerticalLayout {
                                 HorizontalLayout {
-                                    alignment: center;
+                                    alignment: start;
                                     padding-left: 20px;
                                     padding-right: 20px;
-                                    Rectangle {
-                                        width: min(600px, parent.width - 40px);
-                                        HorizontalLayout {
-                                            alignment: start;
-                                            Text {
-                                                text: "Settings";
-                                                color: Palette.text;
-                                                font-size: 16px;
-                                                font-weight: 650;
-                                                vertical-alignment: center;
-                                            }
-                                        }
+                                    Text {
+                                        text: "Settings";
+                                        color: Palette.text;
+                                        font-size: 16px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
                                     }
                                 }
                                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
@@ -1252,8 +1246,8 @@ export component LauncherWindow inherits Window {
                                 width: parent.width;
                                 height: parent.height;
                                 set-lay := VerticalLayout {
-                                    x: (set-flick.width - self.width) / 2;
-                                    width: min(600px, set-flick.width - 40px);
+                                    padding-left: 20px;
+                                    padding-right: 32px;
                                     padding-top: 18px;
                                     padding-bottom: 18px;
                                     spacing: 20px;
@@ -1424,7 +1418,7 @@ export component LauncherWindow inherits Window {
                                             spacing: 8px;
                                             Rectangle {
                                                 height: 38px;
-                                                horizontal-stretch: 1;
+                                                width: 320px;
                                                 border-radius: 4px;
                                                 border-width: 1px;
                                                 border-color: data-edit.has-focus ? Palette.accent : Palette.ctl-b1;
