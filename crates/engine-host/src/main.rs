@@ -6722,12 +6722,20 @@ fn windows_system_dark() -> bool {
 /// repaint the caption until a resize/reopen forces it.
 fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR,
+        DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, SendMessageW, SetWindowPos, HWND_TOP, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_NCACTIVATE,
     };
     let value: i32 = if dark { 1 } else { 0 };
+    // Match the launcher palette (Palette.win-bg / text / border).
+    // COLORREF is 0x00BBGGRR; these are neutral grays.
+    let caption: u32 = if dark { 0x0020_2020 } else { 0x00F3_F3F3 };
+    let text: u32 = if dark { 0x00ED_ED_ED } else { 0x004A_4A_4A };
+    let border: u32 = if dark { 0x002E_2E_2E } else { 0x00E1_E1_E1 };
     unsafe {
         if let Err(e) = DwmSetWindowAttribute(
             hwnd,
@@ -6736,6 +6744,20 @@ fn apply_titlebar_theme(hwnd: windows::Win32::Foundation::HWND, dark: bool) {
             std::mem::size_of::<i32>() as u32,
         ) {
             tracing::warn!(dark, error = %e, "titlebar: DwmSetWindowAttribute failed");
+        }
+        // Windows 11 Build 22000+ only; ignored on older systems where
+        // immersive dark mode above remains the titlebar theme fallback.
+        for (attr, color) in [
+            (DWMWA_CAPTION_COLOR, caption),
+            (DWMWA_TEXT_COLOR, text),
+            (DWMWA_BORDER_COLOR, border),
+        ] {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                attr,
+                &color as *const u32 as *const core::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
         }
         let _ = SetWindowPos(
             hwnd,
