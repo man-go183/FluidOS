@@ -4990,9 +4990,10 @@ unsafe extern "system" fn slint_drop_wndproc(
     wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{COLORREF, HBRUSH, HDC, HWND, HRGN, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        CreateSolidBrush, DeleteObject, FillRect, RedrawWindow, RDW_ERASE, RDW_INVALIDATE,
+        CreateSolidBrush, DeleteObject, FillRect, HBRUSH, HDC, HRGN, RedrawWindow, RDW_ERASE,
+        RDW_INVALIDATE,
         RDW_UPDATENOW,
     };
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
@@ -5066,7 +5067,7 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
     use windows::Win32::Foundation::{BOOL, HWND};
     use windows::Win32::UI::Shell::DragAcceptFiles;
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWLP_WNDPROC, SetWindowLongPtrW};
-    let Some(hwnd_val) = ui.window().with_winit_window(|w| {
+    let Some(Some(hwnd_val)) = ui.window().with_winit_window(|w| {
         let Ok(handle) = w.window_handle() else { return None };
         match handle.as_ref() {
             RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
@@ -5077,7 +5078,7 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
         return;
     };
     let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-    SLINT_HWND.store(hwnd_val, std::sync::atomic::Ordering::Release);
+    SLINT_HWND.store(hwnd_val as usize, std::sync::atomic::Ordering::Release);
     let dark = SUPERVISOR.with(|cell| {
         cell.borrow()
             .as_ref()
