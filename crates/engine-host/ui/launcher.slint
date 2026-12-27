@@ -315,7 +315,6 @@ export component LauncherWindow inherits Window {
     in-out property <string> status-text: "";
     in-out property <bool> status-shown: false;
     in-out property <string> view: "exp";
-    in-out property <int> nav-hover: -1;
     in-out property <bool> delete-armed: false;
     in-out property <bool> flip-count: false;
     in-out property <bool> flip-sandbox-sub: false;
@@ -428,7 +427,6 @@ export component LauncherWindow inherits Window {
                     }
                     nav-ta := TouchArea {
                         mouse-cursor: pointer;
-                        changed has-hover => { root.nav-hover = self.has-hover ? nav-i : -1; }
                         clicked => {
                             root.view = nav-i == 0 ? "exp" : (nav-i == 1 ? "add" : "settings");
                         }
@@ -1640,26 +1638,4 @@ export component LauncherWindow inherits Window {
         }
     }
 
-    // nav tooltip (root level: draws above content)
-    if root.nav-hover >= 0: Rectangle {
-        x: 76px;
-        y: root.nav-hover == 0 ? 94px : (root.nav-hover == 1 ? 144px : 194px);
-        border-radius: 4px;
-        border-width: 1px;
-        border-color: Palette.ctl-b1;
-        animate border-color { duration: 250ms; easing: ease-out; }
-        background: Palette.ctl-bg;
-        animate background { duration: 250ms; easing: ease-out; }
-        HorizontalLayout {
-            padding-left: 10px;
-            padding-right: 10px;
-            padding-top: 6px;
-            padding-bottom: 6px;
-            Text {
-                text: root.nav-hover == 0 ? "Experiences" : (root.nav-hover == 1 ? "Add experience" : "Settings");
-                color: Palette.text;
-                font-size: 12px;
-            }
-        }
-    }
 }
