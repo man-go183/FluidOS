@@ -4991,15 +4991,20 @@ unsafe extern "system" fn slint_drop_wndproc(
         RDW_UPDATENOW,
     };
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
-    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, GetClientRect};
-    const WM_ERASEBKGND: u32 = 0x0001;
-    const WM_SIZING: u32 = 0x0214;
-    const WM_DROPFILES: u32 = 0x0233;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, GetClientRect, WM_DROPFILES, WM_ERASEBKGND, WM_SIZING,
+    };
     if msg == WM_ERASEBKGND {
         // Fill the redirection bitmap with the launcher background so an
         // interactive resize never flashes transparent/black.
         let mut rect = RECT::default();
-        let bg = if windows_system_dark() { 0x0020_2020 } else { 0x00F3_F3F3 };
+        let eff_dark = SUPERVISOR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
+                .unwrap_or_else(windows_system_dark)
+        });
+        let bg = if eff_dark { 0x0020_2020 } else { 0x00F3_F3F3 };
         let brush = CreateSolidBrush(COLORREF(bg));
         if GetClientRect(hwnd, &mut rect).is_ok() {
             FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rect, HBRUSH(brush.0));
