@@ -64,6 +64,14 @@ fn push_theme_to_editors(mode: &str) {
     }
 }
 
+/// Slint is the default launcher. `FLUIDOS_UI=canvas` keeps the legacy
+/// canvas launcher available as an opt-out.
+fn slint_ui_requested() -> bool {
+    std::env::var("FLUIDOS_UI")
+        .map(|v| !v.trim().eq_ignore_ascii_case("canvas"))
+        .unwrap_or(true)
+}
+
 fn main() {
     // WinRT apartment for Windows.UI.Composition (shaped acrylic). The
     // supervisor and every runtime child enter through here.
@@ -71,11 +79,8 @@ fn main() {
     // this thread; RoInitialize(MTA) first makes that fail with
     // RPC_E_CHANGED_MODE. The Slint path needs no WinRT here (theme
     // detection is a registry read), so skip the MTA init in that mode.
-    let use_slint_ui = std::env::var("FLUIDOS_UI")
-        .map(|v| v.trim() == "slint")
-        .unwrap_or(false);
     #[cfg(windows)]
-    if !use_slint_ui {
+    if !slint_ui_requested() {
         unsafe {
             let _ = windows::Win32::System::WinRT::RoInitialize(
                 windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
@@ -5762,10 +5767,9 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
         });
     });
 
-    // Build 4 Slint launcher (opt-in until it replaces the canvas UI):
-    // FLUIDOS_UI=slint runs the Slint presentation layer against the same
-    // thread-local Supervisor. Unset keeps the proven canvas launcher.
-    if std::env::var("FLUIDOS_UI").map(|v| v.trim() == "slint").unwrap_or(false) {
+    // Slint is the default launcher; FLUIDOS_UI=canvas opts back into the
+    // legacy canvas presentation layer (same thread-local Supervisor).
+    if slint_ui_requested() {
         return run_slint_launcher(autostart_hidden);
     }
 
