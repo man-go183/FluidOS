@@ -5015,7 +5015,7 @@ unsafe extern "system" fn slint_drop_wndproc(
         if GetClientRect(hwnd, &mut rect).is_ok() {
             FillRect(HDC(wparam.0 as *mut core::ffi::c_void), &rect, HBRUSH(brush.0));
         }
-        DeleteObject(brush.into());
+        DeleteObject(brush);
         return LRESULT(1);
     }
     if msg == WM_SIZING {
