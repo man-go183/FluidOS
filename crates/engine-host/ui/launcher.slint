@@ -255,6 +255,7 @@ component RowIcon inherits Rectangle {
     in property <image> icon;
     width: 20px;
     height: 20px;
+    cross-axis-self-alignment: center;
     Image {
         source: root.icon;
         width: 16px;
@@ -363,6 +364,7 @@ export component LauncherWindow inherits Window {
     Timer { interval: 180ms; running: root.flip-sandbox-sub; triggered => { root.flip-sandbox-sub = false; } }
     Timer { interval: 160ms; running: root.flip-detail; triggered => { root.flip-detail = false; } }
     Timer { interval: 200ms; running: root.flip-chips; triggered => { root.flip-chips = false; } }
+    Timer { interval: 3500ms; running: root.delete-armed; triggered => { root.delete-armed = false; } }
 
     // Whole-window drop target: external file drops install + launch
     // (Rust reads the transfer's paths and calls install_and_launch).
@@ -464,6 +466,7 @@ export component LauncherWindow inherits Window {
                                     padding-left: 20px;
                                     padding-right: 20px;
                                     spacing: 12px;
+                                    cross-axis-alignment: center;
                                     Text {
                                         text: "Experiences";
                                         color: Palette.text;
@@ -500,15 +503,25 @@ export component LauncherWindow inherits Window {
                                             y: 10px;
                                             colorize: Palette.muted2;
                                         }
-                                        search-edit := LineEdit {
-                                            x: 30px;
+                                        search-edit := TextInput {
+                                            x: 35px;
                                             y: 0px;
-                                            width: parent.width - 30px;
+                                            width: parent.width - 35px;
                                             height: parent.height;
-                                            text <=> root.search-text;
-                                            placeholder-text: "Search experiences";
+                                            color: Palette.text;
                                             font-size: 13px;
+                                            vertical-alignment: center;
+                                            text <=> root.search-text;
                                             edited => { root.search-changed(root.search-text); }
+                                        }
+                                        if search-edit.text == "": Text {
+                                            x: 35px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            text: "Search experiences";
+                                            color: Palette.placeholder;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
                                         }
                                     }
                                     IconBtn {
@@ -553,7 +566,7 @@ export component LauncherWindow inherits Window {
                                         height: parent.height;
                                         exp-lay := VerticalLayout {
                                             padding-left: 4px;
-                                            padding-right: 12px;
+                                            padding-right: 20px;
                                             padding-top: 4px;
                                             padding-bottom: 6px;
                                             spacing: 12px;
@@ -666,6 +679,15 @@ export component LauncherWindow inherits Window {
                                                         }
                                                     }
                                                 }
+                                                card-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        if (root.selected != e.idx) {
+                                                            root.selected = e.idx;
+                                                            root.select-exp(e.idx);
+                                                        }
+                                                    }
+                                                }
                                                 Rectangle {
                                                     x: parent.width - 41px;
                                                     y: 17px;
@@ -673,7 +695,7 @@ export component LauncherWindow inherits Window {
                                                     height: 30px;
                                                     border-radius: 15px;
                                                     background: quick-ta.has-hover ? Palette.accent : Palette.hover-ctl;
-                                                    opacity: card-ta.has-hover ? 1 : 0;
+                                                    opacity: card-ta.has-hover || quick-ta.has-hover ? 1 : 0;
                                                     animate opacity { duration: 120ms; easing: ease-out; }
                                                     animate background { duration: 150ms; easing: ease-out; }
                                                     Image {
@@ -687,15 +709,6 @@ export component LauncherWindow inherits Window {
                                                     quick-ta := TouchArea {
                                                         mouse-cursor: pointer;
                                                         clicked => { root.quick-toggle(e.idx); }
-                                                    }
-                                                }
-                                                card-ta := TouchArea {
-                                                    mouse-cursor: pointer;
-                                                    clicked => {
-                                                        if (root.selected != e.idx) {
-                                                            root.selected = e.idx;
-                                                            root.select-exp(e.idx);
-                                                        }
                                                     }
                                                 }
                                             }
@@ -721,7 +734,7 @@ export component LauncherWindow inherits Window {
                                     width: parent.width;
                                     height: parent.height;
                                     detail-lay := VerticalLayout {
-                                        padding-right: 12px;
+                                        padding-right: 20px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
                                         y: root.flip-detail ? 3px : 0px;
@@ -816,6 +829,7 @@ export component LauncherWindow inherits Window {
                                                         padding-top: 16px;
                                                         padding-left: 2px;
                                                         if root.d-running: HorizontalLayout {
+                                                            alignment: start;
                                                             spacing: 30px;
                                                             VerticalLayout {
                                                                 Text { text: "CPU"; color: Palette.muted; font-size: 12px; font-weight: 600; }
@@ -1109,7 +1123,7 @@ export component LauncherWindow inherits Window {
                                                             padding-right: 16px;
                                                             alignment: center;
                                                             Text {
-                                                                text: root.delete-armed ? "Click again to confirm" : "Delete";
+                                                                text: root.delete-armed ? "Confirm delete" : "Delete";
                                                                 color: root.delete-armed ? #ffffff : Palette.danger-text;
                                                                 font-size: 13px;
                                                                 font-weight: 600;

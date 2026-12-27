@@ -4550,6 +4550,8 @@ impl Supervisor {
 struct SlintSyncState {
     last_status: String,
     last_data_dir: Option<String>,
+    last_exps: Vec<(String, i32, bool, String, String, String, i32, String)>,
+    last_caps: Vec<(String, String, bool)>,
 }
 
 fn fmt_trim1(v: f64) -> String {
@@ -4609,7 +4611,25 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
                 initial: exp_initial(&entry.name).into(),
             });
         }
-        ui.set_exps(slint::ModelRc::new(slint::VecModel::from(exps)));
+        let exps_sig: Vec<(String, i32, bool, String, String, String, i32, String)> = exps
+            .iter()
+            .map(|e| {
+                (
+                    e.name.to_string(),
+                    e.idx,
+                    e.running,
+                    e.state.to_string(),
+                    e.cpu_t.to_string(),
+                    e.mem_t.to_string(),
+                    e.cpu,
+                    e.initial.to_string(),
+                )
+            })
+            .collect();
+        if state.borrow().last_exps != exps_sig {
+            ui.set_exps(slint::ModelRc::new(slint::VecModel::from(exps)));
+            state.borrow_mut().last_exps = exps_sig;
+        }
         ui.set_exp_count(sup.entries.len() as i32);
         let sel = sup
             .selected
@@ -4657,7 +4677,14 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
                 }
             }
             let _ = requested;
-            ui.set_caps(slint::ModelRc::new(slint::VecModel::from(caps)));
+            let caps_sig: Vec<(String, String, bool)> = caps
+                .iter()
+                .map(|c| (c.id.to_string(), c.label.to_string(), c.on))
+                .collect();
+            if state.borrow().last_caps != caps_sig {
+                ui.set_caps(slint::ModelRc::new(slint::VecModel::from(caps)));
+                state.borrow_mut().last_caps = caps_sig;
+            }
             ui.set_lim_fetch(fmt_mb(limits.0.unwrap_or(10)).into());
             ui.set_lim_download(fmt_mb(limits.1.unwrap_or(1024)).into());
             ui.set_lim_stream(fmt_mb(limits.2.unwrap_or(1024)).into());
