@@ -553,7 +553,7 @@ export component LauncherWindow inherits Window {
                                         height: parent.height;
                                         exp-lay := VerticalLayout {
                                             padding-left: 4px;
-                                            padding-right: 12px;
+                                            padding-right: 20px;
                                             padding-top: 4px;
                                             padding-bottom: 6px;
                                             spacing: 12px;
@@ -720,7 +720,7 @@ export component LauncherWindow inherits Window {
                                     width: parent.width;
                                     height: parent.height;
                                     detail-lay := VerticalLayout {
-                                        padding-right: 12px;
+                                        padding-right: 20px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
                                         y: root.flip-detail ? 3px : 0px;
@@ -1233,7 +1233,7 @@ export component LauncherWindow inherits Window {
                                 height: parent.height;
                                 set-lay := VerticalLayout {
                                     padding-left: 20px;
-                                    padding-right: 32px;
+                                    padding-right: 20px;
                                     padding-top: 18px;
                                     padding-bottom: 18px;
                                     spacing: 20px;
@@ -1525,8 +1525,9 @@ export component LauncherWindow inherits Window {
                             vertical-stretch: 1;
                             add-lay := VerticalLayout {
                                 padding-left: 20px;
-                                padding-right: 32px;
+                                padding-right: 20px;
                                 padding-top: 18px;
+                                padding-bottom: 18px;
                                 spacing: 20px;
                                 VerticalLayout {
                                     Text { text: "Install from disk"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
@@ -1581,6 +1582,50 @@ export component LauncherWindow inherits Window {
                                         }
                                     }
                                 }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: -add-flick.content-y > 2px ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height - 14px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: (-add-flick.content-y + add-flick.height < add-flick.content-height - 2px) ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                }
+                            }
+                            if add-flick.content-height > add-flick.height: Rectangle {
+                                width: 8px;
+                                border-radius: 4px;
+                                background: Palette.thumb-c;
+                                x: parent.width - 8px;
+                                y: add-flick.content-height > 0px ? max(0px, -add-flick.content-y * add-flick.height / add-flick.content-height) : 0px;
+                                height: add-flick.content-height > 0px ? max(24px, add-flick.height * add-flick.height / add-flick.content-height) : 0px;
                             }
                         }
                     }
