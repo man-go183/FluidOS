@@ -4985,7 +4985,8 @@ fn slint_apply_titlebar_theme(dark: bool) {
 #[cfg(windows)]
 fn slint_handle_app_message(code: u32) {
     SUPERVISOR.with(|cell| {
-        let Some(sup) = cell.borrow_mut().as_mut() else { return };
+        let mut guard = cell.borrow_mut();
+        let Some(sup) = guard.as_mut() else { return };
         if code == APP_CODE_EDITOR_RUN {
             if let Some(path) = PENDING_EDITOR_RUN.lock().ok().and_then(|mut g| g.take()) {
                 let name = experience_name(&path);
@@ -5101,7 +5102,7 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
         return;
     }
     let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
-    SLINT_LAUNCHER_HWND.store(hwnd_val, std::sync::atomic::Ordering::SeqCst);
+    SLINT_LAUNCHER_HWND.store(hwnd_val as usize, std::sync::atomic::Ordering::SeqCst);
     *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     unsafe {
         let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
