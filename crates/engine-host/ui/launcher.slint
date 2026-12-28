@@ -724,6 +724,7 @@ export component LauncherWindow inherits Window {
                             // right: detail
                             Rectangle {
                                 horizontal-stretch: 1;
+                                min-width: 0px;
                                 background: transparent;
                                 detail-flick := Flickable {
                                     x: 0px;
@@ -731,6 +732,7 @@ export component LauncherWindow inherits Window {
                                     width: parent.width;
                                     height: parent.height;
                                     detail-lay := VerticalLayout {
+                                        width: parent.width;
                                         padding-right: 20px;
                                         spacing: 20px;
                                         opacity: root.flip-detail ? 0 : 1;
@@ -769,6 +771,7 @@ export component LauncherWindow inherits Window {
                                                     }
                                                     VerticalLayout {
                                                         horizontal-stretch: 1;
+                                                        min-width: 0px;
                                                         Text {
                                                             text: root.d-name;
                                                             color: Palette.text;
@@ -826,37 +829,46 @@ export component LauncherWindow inherits Window {
                                                         padding-top: 16px;
                                                         padding-left: 2px;
                                                         if root.d-running: HorizontalLayout {
-                                                            spacing: 30px;
+                                                            min-width: 0px;
+                                                            spacing: parent.width < 420px ? 12px : 30px;
                                                             VerticalLayout {
-                                                                Text { text: "CPU"; color: Palette.muted; font-size: 12px; font-weight: 600; }
+                                                                min-width: 0px;
+                                                                Text { text: "CPU"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                                 HorizontalLayout {
                                                                     spacing: 2px;
-                                                                    Text { text: root.d-cpu-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; }
-                                                                    Text { text: root.d-cpu-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; }
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-cpu-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: root.d-cpu-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
                                                                 }
                                                             }
                                                             VerticalLayout {
-                                                                Text { text: "Memory"; color: Palette.muted; font-size: 12px; font-weight: 600; }
+                                                                min-width: 0px;
+                                                                Text { text: "Memory"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                                 HorizontalLayout {
                                                                     spacing: 2px;
-                                                                    Text { text: root.d-mem-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; }
-                                                                    Text { text: root.d-mem-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; }
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-mem-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: root.d-mem-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
                                                                 }
                                                             }
                                                             VerticalLayout {
-                                                                Text { text: "Frame"; color: Palette.muted; font-size: 12px; font-weight: 600; }
+                                                                min-width: 0px;
+                                                                Text { text: "Frame"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                                 HorizontalLayout {
                                                                     spacing: 2px;
-                                                                    Text { text: root.d-frame-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; }
-                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; }
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-frame-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
                                                                 }
                                                             }
                                                             VerticalLayout {
-                                                                Text { text: "JS tick"; color: Palette.muted; font-size: 12px; font-weight: 600; }
+                                                                min-width: 0px;
+                                                                Text { text: "JS tick"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
                                                                 HorizontalLayout {
                                                                     spacing: 2px;
-                                                                    Text { text: root.d-js-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; }
-                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; }
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-js-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
                                                                 }
                                                             }
                                                         }
