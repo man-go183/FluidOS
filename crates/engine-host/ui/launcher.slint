@@ -786,6 +786,8 @@ export component LauncherWindow inherits Window {
                                                             overflow: elide;
                                                         }
                                                         HorizontalLayout {
+                                                            alignment: start;
+                                                            cross-axis-alignment: center;
                                                             padding-top: 12px;
                                                             spacing: 7px;
                                                             if root.d-running: Rectangle {
@@ -793,7 +795,6 @@ export component LauncherWindow inherits Window {
                                                                 height: 7px;
                                                                 border-radius: 4px;
                                                                 background: Palette.accent;
-                                                                y: 5px;
                                                             }
                                                             if !root.d-running: Rectangle {
                                                                 width: 7px;
@@ -802,7 +803,6 @@ export component LauncherWindow inherits Window {
                                                                 border-width: 1.5px;
                                                                 border-color: Palette.stop-dot;
                                                                 background: transparent;
-                                                                y: 5px;
                                                             }
                                                             Text {
                                                                 text: root.d-running ? "Running" : "Stopped";
