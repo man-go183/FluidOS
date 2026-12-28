@@ -684,6 +684,7 @@ export component LauncherWindow inherits Window {
                                                             root.select-exp(e.idx);
                                                         }
                                                     }
+                                                    double-clicked => { root.quick-toggle(e.idx); }
                                                 }
                                                 Rectangle {
                                                     x: parent.width - 41px;

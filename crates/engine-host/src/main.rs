@@ -4788,6 +4788,15 @@ fn slint_window_show(state: &SlintTrayState) {
         state
             .visible
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        if SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            install_slint_drop_target(&ui, ui.as_weak());
+        }
+        slint_apply_titlebar_theme(SUPERVISOR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
+                .unwrap_or(true)
+        }));
     }
 }
 
@@ -4795,9 +4804,13 @@ fn slint_window_show(state: &SlintTrayState) {
 fn slint_window_hide(state: &SlintTrayState) {
     if let Some(ui) = state.weak.upgrade() {
         ui.hide();
-        state
+        let was_visible = state
             .visible
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if was_visible {
+            ui.set_status_text("FluidOS hidden — tray icon or Ctrl+Alt+Space to reopen".into());
+            ui.set_status_shown(true);
+        }
     }
 }
 
@@ -5010,7 +5023,9 @@ unsafe extern "system" fn slint_drop_wndproc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
-    use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WM_DROPFILES};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, WM_DROPFILES, WM_SETTINGCHANGE,
+    };
     if msg == engine_win::APP_MESSAGE {
         let code = wparam.0 as u32;
         let weak = SLINT_DROP_WEAK.lock().ok().and_then(|g| g.clone());
@@ -5043,6 +5058,20 @@ unsafe extern "system" fn slint_drop_wndproc(
         }
         return LRESULT(0);
     }
+    if msg == WM_SETTINGCHANGE {
+        // Windows light/dark toggled: System mode follows live (same as canvas).
+        let _ = slint::invoke_from_event_loop(|| {
+            SUPERVISOR.with(|cell| {
+                if let Some(sup) = cell.borrow_mut().as_mut() {
+                    if sup.settings.theme_mode() == "system" {
+                        sup.theme_dirty = true;
+                        sup.dirty = true;
+                    }
+                }
+            });
+        });
+        return LRESULT(0);
+    }
     let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
     if let Some(prev_proc) = prev {
         CallWindowProcW(Some(prev_proc), HWND(hwnd.0), msg, WPARAM(wparam.0), LPARAM(lparam.0))
@@ -5065,7 +5094,7 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
             _ => None,
         }
     }) else {
-        tracing::warn!("slint drop target: no winit window handle");
+        tracing::debug!("slint drop target: winit window not ready yet");
         return;
     };
     if SLINT_DROP_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
@@ -5646,6 +5675,23 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let mut last_titlebar_dark: Option<bool> = None;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = timer_weak.upgrade() else { return };
+        #[cfg(windows)]
+        if SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            install_slint_drop_target(&ui, ui.as_weak());
+        }
+        #[cfg(windows)]
+        let theme_dirty = SUPERVISOR.with(|cell| {
+            if let Some(sup) = cell.borrow_mut().as_mut() {
+                if sup.theme_dirty {
+                    sup.theme_dirty = false;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        });
         SUPERVISOR.with(|cell| {
             if let Some(sup) = cell.borrow_mut().as_mut() {
                 sup.query = ui.get_search_text().to_string();
@@ -5656,7 +5702,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         #[cfg(windows)]
         {
             let dark = ui.global::<Palette>().get_dark();
-            if last_titlebar_dark != Some(dark)
+            if (theme_dirty || last_titlebar_dark != Some(dark))
                 && SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) != 0
             {
                 last_titlebar_dark = Some(dark);
@@ -5670,34 +5716,14 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     tracing::info!("fluidos supervisor running (Slint launcher)");
     #[cfg(windows)]
     spawn_slint_tray(slint_tray_state.clone());
-    if !autostart_hidden {
-        ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
+    // Realize the native HWND at startup even in --autostart hidden mode so
+    // drop, titlebar theme, and editor HWND bindings exist immediately.
+    // show() + hide() without an event-loop turn creates the winit window hidden.
+    ui.show().map_err(|e| CoreError::Message(e.to_string()))?;
+    if autostart_hidden {
+        ui.hide();
     }
-    #[cfg(windows)]
-    install_slint_drop_target(&ui, ui.as_weak());
-    #[cfg(windows)]
-    slint_apply_titlebar_theme(
-        SUPERVISOR.with(|cell| {
-            cell.borrow()
-                .as_ref()
-                .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
-                .unwrap_or(true)
-        }),
-    );
-    #[cfg(windows)]
-    let drop_timer = {
-        let weak = weak.clone();
-        let t = slint::Timer::default();
-        t.start(slint::TimerMode::SingleShot, Duration::from_millis(150), move || {
-            if let Some(ui) = weak.upgrade() {
-                install_slint_drop_target(&ui, ui.as_weak());
-            }
-        });
-        t
-    };
     slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
-    #[cfg(windows)]
-    drop(drop_timer);
     drop(timer);
 
     // Stop all children so no orphan runtimes survive the supervisor.
