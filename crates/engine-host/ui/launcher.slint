@@ -1676,6 +1676,8 @@ export component LauncherWindow inherits Window {
                         height: 7px;
                         border-radius: 4px;
                         background: Palette.accent;
+                        opacity: root.status-shown ? 1 : 0;
+                        animate opacity { duration: 350ms; easing: ease-out; }
                     }
                     Text {
                         text: root.status-text;
