@@ -5046,6 +5046,18 @@ unsafe extern "system" fn slint_drop_wndproc(
         }
         return LRESULT(0);
     }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE {
+        // Close X hides to tray directly in the WndProc: never forward to
+        // winit/DefWindowProcW, which would destroy the window and exit.
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                tracing::info!("tray close: hiding launcher to tray");
+                slint_window_hide(&state);
+            });
+        }
+        return LRESULT(0);
+    }
     let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
     if let Some(prev_proc) = prev {
         CallWindowProcW(Some(prev_proc), HWND(hwnd.0), msg, WPARAM(wparam.0), LPARAM(lparam.0))
