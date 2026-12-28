@@ -4801,9 +4801,35 @@ static SLINT_TRAY_INSTALLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
+fn reassert_slint_tray_icon(ui: &LauncherWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    use windows::Win32::Foundation::HWND;
+    let hwnd_val = ui
+        .window()
+        .with_winit_window(|w| {
+            let Ok(handle) = w.window_handle() else { return 0usize };
+            match handle.as_ref() {
+                RawWindowHandle::Win32(win) => win.hwnd.get(),
+                _ => 0,
+            }
+        })
+        .flatten()
+        .unwrap_or_else(|| SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst));
+    if hwnd_val == 0 {
+        return;
+    }
+    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+    remove_tray_icon(hwnd);
+    let ok = add_tray_icon(hwnd);
+    tracing::info!(hwnd = hwnd_val, ok, "slint tray: re-asserted icon");
+}
+
+#[cfg(windows)]
 fn slint_window_show(state: &SlintTrayState) {
     if let Some(ui) = state.weak.upgrade() {
         let _ = ui.show();
+        reassert_slint_tray_icon(&ui);
         state
             .visible
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4823,6 +4849,7 @@ fn slint_window_show(state: &SlintTrayState) {
 fn slint_window_hide(state: &SlintTrayState) {
     if let Some(ui) = state.weak.upgrade() {
         ui.hide();
+        reassert_slint_tray_icon(&ui);
         let was_visible = state
             .visible
             .swap(false, std::sync::atomic::Ordering::SeqCst);
