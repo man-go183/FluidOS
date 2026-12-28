@@ -4810,11 +4810,10 @@ fn reassert_slint_tray_icon(ui: &LauncherWindow) {
         .with_winit_window(|w| {
             let Ok(handle) = w.window_handle() else { return 0usize };
             match handle.as_ref() {
-                RawWindowHandle::Win32(win) => win.hwnd.get(),
+                RawWindowHandle::Win32(win) => win.hwnd.get() as usize,
                 _ => 0,
             }
         })
-        .flatten()
         .unwrap_or_else(|| SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst));
     if hwnd_val == 0 {
         return;
