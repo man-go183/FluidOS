@@ -733,6 +733,7 @@ export component LauncherWindow inherits Window {
                                     y: 0px;
                                     width: parent.width;
                                     height: parent.height;
+                                    content-width: parent.width;
                                     detail-lay := VerticalLayout {
                                         width: parent.width;
                                         padding-right: 20px;
@@ -747,9 +748,11 @@ export component LauncherWindow inherits Window {
                                             font-size: 13px;
                                         }
                                         if root.has-selection: VerticalLayout {
+                                            min-width: 0px;
                                             spacing: 20px;
                                             // header panel
                                             VerticalLayout {
+                                                min-width: 0px;
                                                 padding-left: 2px;
                                                 padding-right: 2px;
                                                 HorizontalLayout {
@@ -828,11 +831,12 @@ export component LauncherWindow inherits Window {
                                                     animate height { duration: 220ms; easing: ease-out; }
                                                     clip: true;
                                                     VerticalLayout {
+                                                        min-width: 0px;
                                                         padding-top: 16px;
                                                         padding-left: 2px;
                                                         if root.d-running: HorizontalLayout {
                                                             min-width: 0px;
-                                                            spacing: parent.width < 420px ? 12px : 30px;
+                                                            spacing: detail-flick.width < 420px ? 12px : 30px;
                                                             VerticalLayout {
                                                                 min-width: 0px;
                                                                 Text { text: "CPU"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
