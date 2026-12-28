@@ -1695,6 +1695,8 @@ export component LauncherWindow inherits Window {
                 height: 36px;
                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
                 HorizontalLayout {
+                    min-width: 0px;
+                    horizontal-stretch: 1;
                     cross-axis-alignment: center;
                     height: 35px;
                     padding-left: 20px;
@@ -1709,10 +1711,13 @@ export component LauncherWindow inherits Window {
                         animate opacity { duration: 350ms; easing: ease-out; }
                     }
                     Text {
+                        min-width: 0px;
+                        horizontal-stretch: 1;
                         text: root.status-text;
                         color: Palette.muted;
                         font-size: 12px;
                         vertical-alignment: center;
+                        overflow: elide;
                         opacity: root.status-shown ? 1 : 0;
                         animate opacity { duration: 350ms; easing: ease-out; }
                     }

@@ -243,7 +243,8 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
     unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
         };
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
@@ -253,7 +254,7 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
             .ok()
             .and_then(|m| {
                 LoadIconW(HINSTANCE(m.0), windows_core::PCWSTR(1usize as *const u16))
-                    .or_else(|_| LoadIconW(HINSTANCE(m.0), IDI_APPLICATION))
+                    .or_else(|_| LoadIconW(HINSTANCE::default(), IDI_APPLICATION))
                     .ok()
             });
         let Some(icon) = icon else {
@@ -273,7 +274,12 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
                 data.szTip[i] = *unit;
             }
         }
-        let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        let mut added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        if !added {
+            // Clear a ghost icon left by a crashed earlier run, then retry.
+            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+            added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        }
         if !added {
             tracing::warn!("tray icon: Shell_NotifyIconW(NIM_ADD) failed");
         }
@@ -4873,7 +4879,9 @@ fn install_slint_tray(ui: &LauncherWindow, state: std::sync::Arc<SlintTrayState>
     } else {
         tracing::info!("slint tray: icon and Ctrl+Alt+Space registered");
     }
-    SLINT_TRAY_INSTALLED.store(true, Ordering::SeqCst);
+    // Only latch once the icon is actually installed, so the 100ms timer
+    // retries if Explorer wasn't ready or a ghost icon blocked NIM_ADD.
+    SLINT_TRAY_INSTALLED.store(icon_ok, Ordering::SeqCst);
 }
 
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
@@ -5639,6 +5647,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let tray_state = slint_tray_state.clone();
     let timer = slint::Timer::default();
     let mut last_titlebar_dark: Option<bool> = None;
+    let mut tray_retry_ticks: u32 = 0;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = timer_weak.upgrade() else { return };
         #[cfg(windows)]
@@ -5647,7 +5656,11 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         }
         #[cfg(windows)]
         if !SLINT_TRAY_INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
-            install_slint_tray(&ui, tray_state.clone());
+            tray_retry_ticks += 1;
+            if tray_retry_ticks >= 10 {
+                tray_retry_ticks = 0;
+                install_slint_tray(&ui, tray_state.clone());
+            }
         }
         #[cfg(windows)]
         let theme_dirty = SUPERVISOR.with(|cell| {
