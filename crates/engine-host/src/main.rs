@@ -243,8 +243,8 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
     unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-            NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
         };
         use windows::Win32::Foundation::HINSTANCE;
         use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
@@ -265,7 +265,8 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = TRAY_ICON_ID;
-        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID;
+        data.guidItem = windows_core::GUID::from_u128(0x7f3a9c41_2b8d_4e15_9c6a_2d5e8f1a3b77);
         data.uCallbackMessage = TRAY_CALLBACK_MSG;
         data.hIcon = HICON(icon.0);
         let tip: Vec<u16> = "FluidOS".encode_utf16().chain(std::iter::once(0)).collect();
@@ -279,6 +280,10 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
             // Clear a ghost icon left by a crashed earlier run, then retry.
             let _ = Shell_NotifyIconW(NIM_DELETE, &data);
             added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        }
+        if added {
+            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
         }
         if !added {
             tracing::warn!("tray icon: Shell_NotifyIconW(NIM_ADD) failed");
@@ -300,6 +305,8 @@ fn remove_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         data.hWnd = hwnd;
         data.uID = TRAY_ICON_ID;
+        data.uFlags = windows::Win32::UI::Shell::NIF_GUID;
+        data.guidItem = windows_core::GUID::from_u128(0x7f3a9c41_2b8d_4e15_9c6a_2d5e8f1a3b77);
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
     #[cfg(not(windows))]
@@ -4801,34 +4808,110 @@ static SLINT_TRAY_INSTALLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
-fn reassert_slint_tray_icon(ui: &LauncherWindow) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::winit_030::WinitWindowAccessor;
-    use windows::Win32::Foundation::HWND;
-    let hwnd_val = ui
-        .window()
-        .with_winit_window(|w| {
-            let Ok(handle) = w.window_handle() else { return 0usize };
-            match handle.as_ref() {
-                RawWindowHandle::Win32(win) => win.hwnd.get() as usize,
-                _ => 0,
-            }
-        })
-        .unwrap_or_else(|| SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst));
-    if hwnd_val == 0 {
-        return;
+static SLINT_TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Dedicated hidden top-level owner window for the tray icon and hotkey.
+/// It is never hidden or destroyed when the Slint launcher hides to tray,
+/// so Windows keeps the notification-area icon visible.
+#[cfg(windows)]
+fn create_slint_tray_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HINSTANCE, HWND};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    let existing = SLINT_TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if existing != 0 {
+        return Some(HWND(existing as *mut core::ffi::c_void));
     }
-    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+    unsafe {
+        let instance = HINSTANCE(GetModuleHandleW(windows_core::PCWSTR::null()).ok()?.0);
+        let mut class = WNDCLASSW::default();
+        class.lpfnWndProc = Some(slint_tray_wndproc);
+        class.hInstance = instance;
+        class.lpszClassName = windows_core::w!("FluidOSTrayWindow");
+        let _ = RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
+            windows_core::w!("FluidOSTrayWindow"),
+            windows_core::PCWSTR::null(),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            instance,
+            None,
+        )
+        .ok()?;
+        SLINT_TRAY_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::SeqCst);
+        Some(hwnd)
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn slint_tray_wndproc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{HWND, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_HOTKEY};
+    if msg == TRAY_CALLBACK_MSG {
+        let mouse = (lparam.0 & 0xFFFF) as u32;
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            if mouse == 0x0205 {
+                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
+                match show_tray_menu(hwnd, visible) {
+                    TRAY_MENU_OPEN => {
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
+                    }
+                    TRAY_MENU_EXIT => {
+                        remove_tray_icon(hwnd);
+                        SLINT_TRAY_INSTALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            slint_window_hide(&state);
+                            slint::quit_event_loop();
+                        });
+                    }
+                    _ => {}
+                }
+            } else if mouse == 0x0202 {
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_HOTKEY {
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+        }
+        return LRESULT(0);
+    }
+    DefWindowProcW(HWND(hwnd.0), msg, WPARAM(wparam.0), lparam)
+}
+
+#[cfg(windows)]
+fn reassert_slint_tray_icon() {
+    let Some(hwnd) = create_slint_tray_window() else { return };
     remove_tray_icon(hwnd);
     let ok = add_tray_icon(hwnd);
-    tracing::info!(hwnd = hwnd_val, ok, "slint tray: re-asserted icon");
+    tracing::info!(hwnd = hwnd.0 as usize, ok, "slint tray: re-asserted icon");
 }
 
 #[cfg(windows)]
 fn slint_window_show(state: &SlintTrayState) {
     if let Some(ui) = state.weak.upgrade() {
         let _ = ui.show();
-        reassert_slint_tray_icon(&ui);
+        reassert_slint_tray_icon();
         state
             .visible
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4848,7 +4931,7 @@ fn slint_window_show(state: &SlintTrayState) {
 fn slint_window_hide(state: &SlintTrayState) {
     if let Some(ui) = state.weak.upgrade() {
         ui.hide();
-        reassert_slint_tray_icon(&ui);
+        reassert_slint_tray_icon();
         let was_visible = state
             .visible
             .swap(false, std::sync::atomic::Ordering::SeqCst);
@@ -4868,34 +4951,22 @@ fn slint_window_toggle(state: &SlintTrayState) {
     }
 }
 
-/// Attach the tray icon and Ctrl+Alt+Space directly to the Slint launcher's
-/// real HWND (same window as canvas mode), on the main STA thread. Tray
-/// callbacks and the hotkey are dispatched in slint_drop_wndproc.
+/// Attach the tray icon and Ctrl+Alt+Space to a dedicated hidden owner window
+/// on the main thread, so hiding the Slint launcher never drops the icon.
 #[cfg(windows)]
 fn install_slint_tray(ui: &LauncherWindow, state: std::sync::Arc<SlintTrayState>) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::winit_030::WinitWindowAccessor;
     use std::sync::atomic::Ordering;
-    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
 
     let _ = SLINT_TRAY_STATE.set(state);
     if SLINT_TRAY_INSTALLED.load(Ordering::SeqCst) {
         return;
     }
-    let Some(Some(hwnd_val)) = ui.window().with_winit_window(|w| {
-        let Ok(handle) = w.window_handle() else { return None };
-        match handle.as_ref() {
-            RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
-            _ => None,
-        }
-    }) else {
-        tracing::debug!("slint tray: winit window not ready yet");
+    let Some(hwnd) = create_slint_tray_window() else {
+        tracing::warn!("slint tray: failed to create tray owner window");
         return;
     };
-    // Install the subclass before tray messages can arrive.
     install_slint_drop_target(ui, ui.as_weak());
-    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
     let icon_ok = add_tray_icon(hwnd);
     let hotkey_ok = unsafe {
         RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20).is_ok()
