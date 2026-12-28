@@ -238,7 +238,7 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void, cpu_rate: u32) -> bool 
 /// on `hwnd` as TRAY_CALLBACK_MSG (engine-win TrayCallback in canvas mode,
 /// slint_drop_wndproc in Slint mode). Returns false if the icon could not be
 /// added so callers can log the failure.
-fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
+fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
