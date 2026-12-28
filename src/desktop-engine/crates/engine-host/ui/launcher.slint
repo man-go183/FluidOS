@@ -1,0 +1,1723 @@
+// FluidOS launcher (Build 4) — Slint presentation layer.
+// Mirrors the approved interactive replica (index.html design draft):
+// dark/light palettes via the Palette global (Rust resolves System mode),
+// reserved microbar space in cards, height-animated stats area, custom
+// scrollbar thumbs and scroll fade edges bound to the flickables.
+// Window decorations are Windows-native (no custom caption buttons).
+
+import { LineEdit } from "std-widgets.slint";
+
+export struct Exp {
+    name: string,
+    idx: int,
+    running: bool,
+    state: string,
+    cpu-t: string,
+    mem-t: string,
+    cpu: int,
+    initial: string,
+}
+
+export struct Cap {
+    id: string,
+    label: string,
+    on: bool,
+}
+
+export global Palette {
+    in-out property <bool> dark: true;
+    in-out property <brush> win-bg: dark ? #202020 : #f3f3f3;
+    in-out property <brush> rail-bg: dark ? #1c1c1c : #ececec;
+    in-out property <brush> border: dark ? #2e2e2e : #e1e1e1;
+    in-out property <brush> input-bg: dark ? #242424 : #f8f8f8;
+    in-out property <brush> text: dark ? #ededed : #4a4a4a;
+    in-out property <brush> muted: dark ? #8f8f8f : #6b6b6b;
+    in-out property <brush> muted2: dark ? #9a9a9a : #707070;
+    in-out property <brush> placeholder: dark ? #8a8a8a : #767676;
+    in-out property <brush> icon-c: dark ? #a8a8a8 : #6b6b6b;
+    in-out property <brush> ctl-bg: dark ? #2b2b2b : #f8f8f8;
+    in-out property <brush> ctl-b1: dark ? #3a3a3a : #d9d9d9;
+    in-out property <brush> ctl-b2: dark ? #3d3d3d : #d9d9d9;
+    in-out property <brush> hover-ctl: dark ? #2e2e2e : #e7e7e7;
+    in-out property <brush> card-hover: dark ? #2a2a2a : #f6f6f6;
+    in-out property <brush> card-sel: dark ? #363636 : #fafafa;
+    in-out property <brush> micro-track: dark ? #2e2e2e : #e0e0e0;
+    in-out property <brush> thumb-c: dark ? #3d3d3d : #cccccc;
+    in-out property <brush> accent: #e8781e;
+    in-out property <brush> accent-text: dark ? #f08b3a : #9e4b06;
+    in-out property <brush> on-accent: dark ? #ededed : #4a4a4a;
+    in-out property <brush> tile-off: dark ? #2b2b2b : #e9e9e9;
+    in-out property <brush> switch-off: dark ? #3d3d3d : #d9d9d9;
+    in-out property <brush> knob-off: dark ? #a8a8a8 : #6e6e6e;
+    in-out property <brush> chip-hover-b: dark ? #565656 : #9a9a9a;
+    in-out property <brush> cdot-off: dark ? #5c5c5c : #9a9a9a;
+    in-out property <brush> chip-on-bg: rgba(232, 120, 30, 0.16);
+    in-out property <brush> chip-on-text: dark ? #f5a65b : #8f4a08;
+    in-out property <brush> danger: dark ? #f2555a : #b42318;
+    in-out property <brush> danger-text: dark ? #f0a49c : #b42318;
+    in-out property <brush> danger-border: dark ? #6e2b23 : #e0a79e;
+    in-out property <brush> danger-hover: dark ? rgba(220, 60, 40, 0.12) : rgba(220, 60, 40, 0.08);
+    in-out property <brush> stop-dot: dark ? #6a6a6a : #8a8a8a;
+}
+
+component Switch inherits Rectangle {
+    in property <bool> checked: false;
+    callback toggled();
+    width: 46px;
+    height: 26px;
+    border-radius: 13px;
+    background: checked ? Palette.accent : Palette.switch-off;
+    animate background { duration: 150ms; easing: ease-out; }
+    Rectangle {
+        width: 20px;
+        height: 20px;
+        border-radius: 10px;
+        x: checked ? 23px : 3px;
+        y: 3px;
+        background: checked ? #ffffff : Palette.knob-off;
+        animate x { duration: 150ms; easing: ease-out; }
+        animate background { duration: 150ms; easing: ease-out; }
+    }
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.toggled(); }
+    }
+}
+
+component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <length> icon-size: 16px;
+    in property <bool> spin-on-click: false;
+    property <bool> spin-flip: false;
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.ctl-b1;
+    background: Palette.ctl-bg;
+    animate background { duration: 180ms; easing: ease-out; }
+    animate border-color { duration: 180ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.94 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
+    Image {
+        source: root.icon;
+        width: root.icon-size;
+        height: root.icon-size;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        colorize: ta.has-hover ? Palette.text : Palette.icon-c;
+        transform-rotation: root.spin-flip ? 360deg : 0deg;
+        animate transform-rotation { duration: 450ms; easing: ease-out; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            if (root.spin-on-click) { root.spin-flip = !root.spin-flip; }
+            root.clicked();
+        }
+    }
+    states [ hover when ta.has-hover : { background: Palette.hover-ctl; } ]
+}
+
+component CycleBtn inherits Rectangle {
+    in property <string> value;
+    in property <length> btn-width: 140px;
+    property <bool> flipped: false;
+    callback clicked();
+    changed value => { root.flipped = true; }
+    Timer { interval: 180ms; running: root.flipped; triggered => { root.flipped = false; } }
+    width: root.btn-width;
+    height: 33px;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: ta.has-hover ? Palette.accent : Palette.ctl-b1;
+    background: Palette.ctl-bg;
+    animate border-color { duration: 180ms; easing: ease-out; }
+    animate background { duration: 180ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.97 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        Text {
+            text: root.value;
+            color: Palette.text;
+            font-size: 13px;
+            font-weight: 650;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+            opacity: root.flipped ? 0.25 : 1;
+            y: root.flipped ? 3px : 0px;
+            animate opacity { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
+            animate y { duration: root.flipped ? 0ms : 180ms; easing: ease-out; }
+        }
+        Image {
+            source: @image-url("icons/chev.svg");
+            width: 13px;
+            height: 13px;
+            y: (parent.height - self.height) / 2;
+            colorize: Palette.muted2;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component GhostBtn inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <length> btn-height: 38px;
+    callback clicked();
+    height: root.btn-height;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Palette.ctl-b1;
+    background: Palette.ctl-bg;
+    animate background { duration: 180ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.97 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
+    HorizontalLayout {
+        cross-axis-alignment: center;
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 8px;
+        alignment: center;
+        if root.has-icon: Image {
+            source: root.icon;
+            width: 15px;
+            height: 15px;
+            colorize: Palette.text;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.label;
+            color: Palette.text;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    states [ hover when ta.has-hover : { background: Palette.hover-ctl; } ]
+}
+
+component PrimaryBtn inherits Rectangle {
+    in property <string> label;
+    in property <image> icon;
+    in property <bool> has-icon: false;
+    in property <length> btn-width: 112px;
+    in property <length> btn-height: 38px;
+    in property <bool> stop-mode: false;
+    callback clicked();
+    width: root.btn-width;
+    height: root.btn-height;
+    border-radius: 4px;
+    border-width: root.stop-mode ? 1px : 0px;
+    border-color: Palette.ctl-b2;
+    background: root.stop-mode ? Palette.ctl-bg : Palette.accent;
+    animate background { duration: 180ms; easing: ease-out; }
+    animate border-color { duration: 180ms; easing: ease-out; }
+    transform-scale: ta.pressed ? 0.98 : 1;
+    animate transform-scale { duration: 120ms; easing: ease-out; }
+    HorizontalLayout {
+        cross-axis-alignment: center;
+        spacing: 8px;
+        alignment: center;
+        if root.has-icon: Image {
+            source: root.icon;
+            width: 14px;
+            height: 14px;
+            colorize: root.stop-mode ? Palette.text : Palette.on-accent;
+            vertical-alignment: center;
+        }
+        Text {
+            text: root.label;
+            color: root.stop-mode ? Palette.text : Palette.on-accent;
+            font-size: 14px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component RowIcon inherits Rectangle {
+    in property <image> icon;
+    width: 20px;
+    height: 20px;
+    Image {
+        source: root.icon;
+        width: 16px;
+        height: 16px;
+        x: 2px;
+        y: 2px;
+        colorize: Palette.muted;
+    }
+}
+
+export component LauncherWindow inherits Window {
+    title: "FluidOS";
+    icon: @image-url("logo-f.png");
+    preferred-width: 880px;
+    preferred-height: 720px;
+    min-width: 640px;
+    min-height: 480px;
+    background: Palette.win-bg;
+    animate background { duration: 250ms; easing: ease-out; }
+
+    // ---- state (Rust -> UI) ----
+    in property <[Exp]> exps;
+    in property <int> exp-count: 0;
+    in-out property <int> selected: -1;
+    in property <bool> has-selection: false;
+    in property <string> d-name: "";
+    in property <string> d-initial: "";
+    in property <bool> d-running: false;
+    in property <string> d-cpu-val: "";
+    in property <string> d-cpu-unit: "";
+    in property <string> d-mem-val: "";
+    in property <string> d-mem-unit: "";
+    in property <string> d-frame-val: "";
+    in property <string> d-js-val: "";
+    in-out property <bool> d-startup: false;
+    in-out property <bool> d-sandbox: false;
+    in-out property <bool> d-write: false;
+    in-out property <bool> show-all: false;
+    in property <[Cap]> caps;
+    in property <string> lim-fetch: "";
+    in property <string> lim-download: "";
+    in property <string> lim-stream: "";
+    in property <string> lim-cpu: "";
+    in property <string> lim-disk: "";
+    in-out property <bool> set-autostart: false;
+    in-out property <bool> set-failclosed: false;
+    in property <string> set-language: "";
+    in property <string> set-theme: "";
+    in property <string> set-render: "";
+    in property <string> set-sandboxmode: "";
+    in property <string> set-editor: "";
+    in property <string> set-fetchcap: "";
+    in property <string> set-downloadcap: "";
+    in property <string> set-streamcap: "";
+    in property <string> set-cpucap: "";
+    in property <string> set-diskcap: "";
+    in-out property <string> data-dir: "";
+    in-out property <string> search-text: "";
+    in-out property <string> paste-text: "";
+    in-out property <string> status-text: "";
+    in-out property <bool> status-shown: false;
+    in-out property <string> view: "exp";
+    in-out property <bool> delete-armed: false;
+    in-out property <bool> flip-count: false;
+    in-out property <bool> flip-sandbox-sub: false;
+    in-out property <bool> flip-detail: false;
+    in-out property <bool> flip-chips: false;
+
+    changed exp-count => { root.flip-count = true; }
+    changed d-sandbox => { root.flip-sandbox-sub = true; }
+    changed selected => { root.delete-armed = false; root.flip-detail = true; }
+    Timer { interval: 3500ms; running: root.delete-armed; triggered => { root.delete-armed = false; } }
+
+    callback select-exp(int);
+    callback quick-toggle(int);
+    callback toggle-detail();
+    callback edit-exp();
+    callback toggle-startup();
+    callback toggle-sandbox();
+    callback toggle-write();
+    callback toggle-cap(string);
+    callback toggle-show-all();
+    callback lim-cycle(int);
+    callback arm-delete();
+    callback delete-exp();
+    callback refresh();
+    callback new-exp();
+    callback paste-run();
+    callback paste-save();
+    callback install-pick();
+    callback search-changed(string);
+    callback set-cycle(string);
+    callback set-toggle(string);
+    callback save-data-dir();
+    callback export-diag();
+    callback export-log();
+    callback export-all();
+    callback export-exp();
+    callback can-drop-transfer(data-transfer) -> bool;
+    callback dropped-transfer(data-transfer);
+
+    Timer {
+        interval: 2600ms;
+        running: root.status-shown;
+        triggered => { root.status-shown = false; }
+    }
+    Timer { interval: 180ms; running: root.flip-count; triggered => { root.flip-count = false; } }
+    Timer { interval: 180ms; running: root.flip-sandbox-sub; triggered => { root.flip-sandbox-sub = false; } }
+    Timer { interval: 160ms; running: root.flip-detail; triggered => { root.flip-detail = false; } }
+    Timer { interval: 200ms; running: root.flip-chips; triggered => { root.flip-chips = false; } }
+
+    // Whole-window drop target: external file drops install + launch
+    // (Rust reads the transfer's paths and calls install_and_launch).
+    DropArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        can-drop(event) => { root.can-drop-transfer(event.data) ? DragAction.copy : DragAction.none }
+        dropped(event) => {
+            root.dropped-transfer(event.data);
+            event.proposed-action
+        }
+    }
+
+    HorizontalLayout {
+        // ---------- rail ----------
+        Rectangle {
+            width: 68px;
+            background: Palette.rail-bg;
+            animate background { duration: 250ms; easing: ease-out; }
+            VerticalLayout {
+                alignment: start;
+                cross-axis-alignment: center;
+                padding-top: 16px;
+                spacing: 8px;
+                Rectangle {
+                    width: 38px;
+                    height: 38px;
+                    border-radius: 6px;
+                    background: Palette.accent;
+                    clip: true;
+                    Image {
+                        source: Palette.dark ? @image-url("logo-f.jpg") : @image-url("logo-f-light.png");
+                        width: 38px;
+                        height: 38px;
+                    }
+                }
+                Rectangle {
+                    width: 68px;
+                    height: 18px;
+                    background: transparent;
+                }
+                for nav-i in 3: Rectangle {
+                    width: 42px;
+                    height: 42px;
+                    border-radius: 4px;
+                    background: (nav-i == 0 && root.view == "exp") || (nav-i == 1 && root.view == "add") || (nav-i == 2 && root.view == "settings") ? Palette.hover-ctl : (nav-ta.has-hover ? Palette.hover-ctl : transparent);
+                    animate background { duration: 180ms; easing: ease-out; }
+                    transform-scale: nav-ta.pressed ? 0.94 : 1;
+                    animate transform-scale { duration: 120ms; easing: ease-out; }
+                    Image {
+                        x: 11px;
+                        y: 11px;
+                        width: 20px;
+                        height: 20px;
+                        source: nav-i == 0 ? @image-url("icons/grid.svg") : (nav-i == 1 ? @image-url("icons/plus.svg") : @image-url("icons/gear.svg"));
+                        colorize: ((nav-i == 0 && root.view == "exp") || (nav-i == 1 && root.view == "add") || (nav-i == 2 && root.view == "settings")) ? Palette.accent-text : (nav-ta.has-hover ? Palette.text : Palette.muted);
+                    }
+                    nav-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.view = nav-i == 0 ? "exp" : (nav-i == 1 ? "add" : "settings");
+                        }
+                    }
+                }
+            }
+        }
+        Rectangle { width: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
+
+        // ---------- content ----------
+        VerticalLayout {
+            // views
+            Rectangle {
+                vertical-stretch: 1;
+                background: Palette.win-bg;
+                animate background { duration: 250ms; easing: ease-out; }
+
+                // ===== Experiences view =====
+                if root.view == "exp": exp-view := Rectangle {
+                    property <bool> v-in: false;
+                    x: 0px;
+                    y: self.v-in ? 0px : 3px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+                    opacity: self.v-in ? 1 : 0;
+                    animate opacity { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
+                    Timer { interval: 40ms; running: !exp-view.v-in; triggered => { exp-view.v-in = true; } }
+                    VerticalLayout {
+                        // header
+                        Rectangle {
+                            height: 64px;
+                            background: transparent;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    vertical-stretch: 1;
+                                    cross-axis-alignment: center;
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    spacing: 12px;
+                                    Text {
+                                        text: "Experiences";
+                                        color: Palette.text;
+                                        font-size: 16px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.exp-count;
+                                        color: Palette.muted;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        opacity: root.flip-count ? 0.25 : 1;
+                                        animate opacity { duration: root.flip-count ? 0ms : 180ms; easing: ease-out; }
+                                    }
+                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                    Rectangle {
+                                        width: 290px;
+                                        height: 36px;
+                                        border-radius: 4px;
+                                        border-width: 1px;
+                                        border-color: search-edit.has-focus ? Palette.accent : Palette.ctl-b1;
+                                        background: Palette.input-bg;
+                                        animate border-color { duration: 150ms; easing: ease-out; }
+                                        animate background { duration: 250ms; easing: ease-out; }
+                                        Image {
+                                            source: @image-url("icons/search.svg");
+                                            width: 15px;
+                                            height: 15px;
+                                            x: 11px;
+                                            y: (parent.height - self.height) / 2;
+                                            colorize: Palette.muted2;
+                                        }
+                                        search-edit := TextInput {
+                                            x: 35px;
+                                            y: 0px;
+                                            width: parent.width - 47px;
+                                            height: parent.height;
+                                            text <=> root.search-text;
+                                            color: Palette.text;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                            edited => { root.search-changed(root.search-text); }
+                                        }
+                                        if search-edit.text == "": Text {
+                                            x: 35px;
+                                            y: 0px;
+                                            height: parent.height;
+                                            text: "Search experiences";
+                                            color: Palette.placeholder;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    IconBtn {
+                                        icon: @image-url("icons/refresh.svg");
+                                        spin-on-click: true;
+                                        clicked => { root.refresh(); }
+                                    }
+                                    IconBtn {
+                                        icon: @image-url("icons/plus.svg");
+                                        clicked => { root.install-pick(); }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
+                            }
+                        }
+                        // main columns
+                        HorizontalLayout {
+                            padding-left: 20px;
+                            padding-right: 20px;
+                            padding-top: 18px;
+                            padding-bottom: 18px;
+                            spacing: 18px;
+                            vertical-stretch: 1;
+                            // left: list
+                            VerticalLayout {
+                                width: 296px;
+                                spacing: 10px;
+                                Text {
+                                    text: "Your experiences";
+                                    color: Palette.text;
+                                    font-size: 14px;
+                                    font-weight: 650;
+                                    x: 2px;
+                                }
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    background: transparent;
+                                    exp-flick := Flickable {
+                                        x: 0px;
+                                        y: 0px;
+                                        width: parent.width;
+                                        height: parent.height;
+                                        exp-lay := VerticalLayout {
+                                            padding-left: 4px;
+                                            padding-right: 20px;
+                                            padding-top: 4px;
+                                            padding-bottom: 6px;
+                                            spacing: 12px;
+                                            if root.exps.length == 0: Text {
+                                                text: "No experiences match the search";
+                                                color: Palette.muted2;
+                                                font-size: 13px;
+                                            }
+                                            for e in root.exps: Rectangle {
+                                                height: 65px;
+                                                border-radius: 4px;
+                                                background: e.idx == root.selected ? Palette.card-sel : (card-ta.has-hover ? Palette.card-hover : transparent);
+                                                animate background { duration: 120ms; easing: ease-out; }
+                                                opacity: exp-view.v-in ? 1 : 0;
+                                                animate opacity { duration: 160ms; easing: ease-out; }
+                                                if e.idx == root.selected: Rectangle {
+                                                    x: 0px;
+                                                    y: 14px;
+                                                    width: 3px;
+                                                    height: 37px;
+                                                    border-radius: 2px;
+                                                    background: Palette.accent;
+                                                }
+                                                HorizontalLayout {
+                                                    padding-left: 11px;
+                                                    padding-right: 11px;
+                                                    padding-top: 10px;
+                                                    padding-bottom: 10px;
+                                                    spacing: 12px;
+                                                    Rectangle {
+                                                        width: 40px;
+                                                        height: 40px;
+                                                        border-radius: 6px;
+                                                        background: e.running ? Palette.accent : Palette.tile-off;
+                                                        animate background { duration: 180ms; easing: ease-out; }
+                                                        Text {
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                            text: e.initial;
+                                                            color: Palette.text;
+                                                            font-size: 17px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        spacing: 2px;
+                                                        Text {
+                                                            text: e.name;
+                                                            color: Palette.text;
+                                                            font-size: 14px;
+                                                            font-weight: 600;
+                                                            overflow: elide;
+                                                        }
+                                                        HorizontalLayout {
+                                                            alignment: start;
+                                                            cross-axis-alignment: center;
+                                                            spacing: 10px;
+                                                            if e.running: Rectangle {
+                                                                width: 7px;
+                                                                height: 7px;
+                                                                border-radius: 4px;
+                                                                background: Palette.accent;
+                                                            }
+                                                            if !e.running: Rectangle {
+                                                                width: 7px;
+                                                                height: 7px;
+                                                                border-radius: 4px;
+                                                                border-width: 1.5px;
+                                                                border-color: Palette.stop-dot;
+                                                                background: transparent;
+                                                            }
+                                                            Text {
+                                                                text: e.state;
+                                                                color: e.running ? Palette.text : Palette.muted2;
+                                                                font-size: 12px;
+                                                            }
+                                                            if e.running: Text {
+                                                                text: e.cpu-t;
+                                                                color: Palette.muted2;
+                                                                font-size: 12px;
+                                                            }
+                                                            if e.running: Text {
+                                                                text: e.mem-t;
+                                                                color: Palette.muted2;
+                                                                font-size: 12px;
+                                                            }
+                                                        }
+                                                        // microbar: space always reserved (card height never changes)
+                                                        Rectangle {
+                                                            height: 10px;
+                                                            opacity: e.running ? 1 : 0;
+                                                            animate opacity { duration: 150ms; easing: ease-out; }
+                                                            Rectangle {
+                                                                y: 7px;
+                                                                width: parent.width;
+                                                                height: 3px;
+                                                                border-radius: 2px;
+                                                                background: Palette.micro-track;
+                                                                Rectangle {
+                                                                    width: parent.width * e.cpu / 100;
+                                                                    height: 3px;
+                                                                    border-radius: 2px;
+                                                                    background: Palette.accent;
+                                                                    animate width { duration: 350ms; easing: ease-out; }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                card-ta := TouchArea {
+                                                    mouse-cursor: pointer;
+                                                    clicked => {
+                                                        if (root.selected != e.idx) {
+                                                            root.selected = e.idx;
+                                                            root.select-exp(e.idx);
+                                                        }
+                                                    }
+                                                    double-clicked => { root.quick-toggle(e.idx); }
+                                                }
+                                                Rectangle {
+                                                    x: parent.width - 41px;
+                                                    y: 17px;
+                                                    width: 30px;
+                                                    height: 30px;
+                                                    border-radius: 15px;
+                                                    background: quick-ta.has-hover ? Palette.accent : Palette.hover-ctl;
+                                                    opacity: card-ta.has-hover || quick-ta.has-hover ? 1 : 0;
+                                                    animate opacity { duration: 120ms; easing: ease-out; }
+                                                    animate background { duration: 150ms; easing: ease-out; }
+                                                    Image {
+                                                        source: e.running ? @image-url("icons/stop.svg") : @image-url("icons/play.svg");
+                                                        width: 13px;
+                                                        height: 13px;
+                                                        x: 8px;
+                                                        y: 8px;
+                                                        colorize: quick-ta.has-hover ? Palette.on-accent : Palette.icon-c;
+                                                    }
+                                                    quick-ta := TouchArea {
+                                                        mouse-cursor: pointer;
+                                                        clicked => { root.quick-toggle(e.idx); }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if exp-flick.content-height > exp-flick.height: Rectangle {
+                                        width: 8px;
+                                        border-radius: 4px;
+                                        background: Palette.thumb-c;
+                                        x: parent.width - 8px;
+                                        y: exp-flick.content-height > 0px ? max(0px, -exp-flick.content-y * exp-flick.height / exp-flick.content-height) : 0px;
+                                        height: exp-flick.content-height > 0px ? max(24px, exp-flick.height * exp-flick.height / exp-flick.content-height) : 0px;
+                                    }
+                                }
+                            }
+                            // right: detail
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                min-width: 0px;
+                                background: transparent;
+                                detail-flick := Flickable {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width;
+                                    height: parent.height;
+                                    content-width: parent.width;
+                                    detail-lay := VerticalLayout {
+                                        width: parent.width;
+                                        padding-right: 20px;
+                                        spacing: 20px;
+                                        opacity: root.flip-detail ? 0 : 1;
+                                        y: root.flip-detail ? 3px : 0px;
+                                        animate opacity { duration: root.flip-detail ? 0ms : 160ms; easing: ease-out; }
+                                        animate y { duration: root.flip-detail ? 0ms : 160ms; easing: ease-out; }
+                                        if !root.has-selection: Text {
+                                            text: "No experience selected";
+                                            color: Palette.muted2;
+                                            font-size: 13px;
+                                        }
+                                        if root.has-selection: VerticalLayout {
+                                            min-width: 0px;
+                                            spacing: 20px;
+                                            // header panel
+                                            VerticalLayout {
+                                                min-width: 0px;
+                                                padding-left: 2px;
+                                                padding-right: 2px;
+                                                HorizontalLayout {
+                                                    spacing: 14px;
+                                                    Rectangle {
+                                                        width: 48px;
+                                                        height: 48px;
+                                                        border-radius: 6px;
+                                                        background: root.d-running ? Palette.accent : Palette.tile-off;
+                                                        animate background { duration: 180ms; easing: ease-out; }
+                                                        Text {
+                                                            width: parent.width;
+                                                            height: parent.height;
+                                                            text: root.d-initial;
+                                                            color: Palette.text;
+                                                            font-size: 21px;
+                                                            font-weight: 700;
+                                                            horizontal-alignment: center;
+                                                            vertical-alignment: center;
+                                                        }
+                                                    }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        min-width: 0px;
+                                                        Text {
+                                                            text: root.d-name;
+                                                            color: Palette.text;
+                                                            font-size: 18px;
+                                                            font-weight: 650;
+                                                            overflow: elide;
+                                                        }
+                                                        HorizontalLayout {
+                                                            padding-top: 12px;
+                                                            spacing: 7px;
+                                                            if root.d-running: Rectangle {
+                                                                width: 7px;
+                                                                height: 7px;
+                                                                border-radius: 4px;
+                                                                background: Palette.accent;
+                                                                y: 5px;
+                                                            }
+                                                            if !root.d-running: Rectangle {
+                                                                width: 7px;
+                                                                height: 7px;
+                                                                border-radius: 4px;
+                                                                border-width: 1.5px;
+                                                                border-color: Palette.stop-dot;
+                                                                background: transparent;
+                                                                y: 5px;
+                                                            }
+                                                            Text {
+                                                                text: root.d-running ? "Running" : "Stopped";
+                                                                color: root.d-running ? Palette.accent-text : Palette.muted;
+                                                                font-size: 12.5px;
+                                                                font-weight: 600;
+                                                            }
+                                                        }
+                                                    }
+                                                    PrimaryBtn {
+                                                        label: root.d-running ? "Stop" : "Launch";
+                                                        icon: root.d-running ? @image-url("icons/stop.svg") : @image-url("icons/play.svg");
+                                                        has-icon: true;
+                                                        stop-mode: root.d-running;
+                                                        clicked => { root.toggle-detail(); }
+                                                    }
+                                                    IconBtn {
+                                                        icon: @image-url("icons/pen.svg");
+                                                        icon-size: 14px;
+                                                        width: 38px;
+                                                        clicked => { root.edit-exp(); }
+                                                    }
+                                                }
+                                                // stats: height animates (no reserved space when stopped)
+                                                Rectangle {
+                                                    height: root.d-running ? 60px : 16px;
+                                                    animate height { duration: 220ms; easing: ease-out; }
+                                                    clip: true;
+                                                    VerticalLayout {
+                                                        min-width: 0px;
+                                                        padding-top: 16px;
+                                                        padding-left: 2px;
+                                                        if root.d-running: HorizontalLayout {
+                                                            min-width: 0px;
+                                                            spacing: detail-flick.width < 420px ? 12px : 30px;
+                                                            VerticalLayout {
+                                                                min-width: 0px;
+                                                                Text { text: "CPU"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                                HorizontalLayout {
+                                                                    spacing: 2px;
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-cpu-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: root.d-cpu-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
+                                                                }
+                                                            }
+                                                            VerticalLayout {
+                                                                min-width: 0px;
+                                                                Text { text: "Memory"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                                HorizontalLayout {
+                                                                    spacing: 2px;
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-mem-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: root.d-mem-unit; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
+                                                                }
+                                                            }
+                                                            VerticalLayout {
+                                                                min-width: 0px;
+                                                                Text { text: "Frame"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                                HorizontalLayout {
+                                                                    spacing: 2px;
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-frame-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
+                                                                }
+                                                            }
+                                                            VerticalLayout {
+                                                                min-width: 0px;
+                                                                Text { text: "JS tick"; color: Palette.muted; font-size: 12px; font-weight: 600; overflow: elide; }
+                                                                HorizontalLayout {
+                                                                    spacing: 2px;
+                                                                    min-width: 0px;
+                                                                    Text { text: root.d-js-val; color: Palette.text; font-size: 19px; font-weight: 650; vertical-alignment: bottom; overflow: elide; }
+                                                                    Text { text: "ms"; color: Palette.muted; font-size: 11px; vertical-alignment: bottom; overflow: elide; }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // switches panel
+                                            VerticalLayout {
+                                                padding-left: 2px;
+                                                padding-right: 2px;
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/power.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Launch at startup"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                    }
+                                                    Switch {
+                                                        checked: root.d-startup;
+                                                        toggled => { root.toggle-startup(); }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/shield.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Sandbox"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text {
+                                                            text: root.d-sandbox ? "Isolated from your account" : "Runs with your full permissions";
+                                                            color: Palette.muted2;
+                                                            font-size: 12px;
+                                                            opacity: root.flip-sandbox-sub ? 0.25 : 1;
+                                                            animate opacity { duration: root.flip-sandbox-sub ? 0ms : 180ms; easing: ease-out; }
+                                                        }
+                                                    }
+                                                    Switch {
+                                                        checked: root.d-sandbox;
+                                                        toggled => { root.toggle-sandbox(); }
+                                                    }
+                                                }
+                                                Rectangle {
+                                                    height: root.d-sandbox ? 0px : 44px;
+                                                    animate height { duration: 220ms; easing: ease-out; }
+                                                    clip: true;
+                                                    opacity: root.d-sandbox ? 0 : 1;
+                                                    animate opacity { duration: 180ms; easing: ease-out; }
+                                                    HorizontalLayout {
+                                                        cross-axis-alignment: center;
+                                                        padding-top: 9px;
+                                                        padding-bottom: 9px;
+                                                        spacing: 13px;
+                                                        RowIcon { icon: @image-url("icons/pen.svg"); }
+                                                        VerticalLayout {
+                                                            horizontal-stretch: 1;
+                                                            Text { text: "Write files"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                            Text { text: "File and registry writes"; color: Palette.muted2; font-size: 12px; }
+                                                        }
+                                                        Switch {
+                                                            checked: root.d-write;
+                                                            toggled => { root.toggle-write(); }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            // permissions panel
+                                            VerticalLayout {
+                                                padding-left: 2px;
+                                                padding-right: 2px;
+                                                HorizontalLayout {
+                                                    Text { text: "Permissions"; color: Palette.text; font-size: 14px; font-weight: 650; vertical-alignment: center; }
+                                                    Rectangle { horizontal-stretch: 1; background: transparent; }
+                                                    Rectangle {
+                                                        border-radius: 4px;
+                                                        background: show-ta.has-hover ? Palette.hover-ctl : transparent;
+                                                        animate background { duration: 150ms; easing: ease-out; }
+                                                        HorizontalLayout {
+                                                            padding-left: 9px;
+                                                            padding-right: 9px;
+                                                            padding-top: 5px;
+                                                            padding-bottom: 5px;
+                                                            Text {
+                                                                text: root.show-all ? "Show less" : "Show all";
+                                                                color: Palette.accent-text;
+                                                                font-size: 12.5px;
+                                                                font-weight: 600;
+                                                            }
+                                                        }
+                                                        show-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.flip-chips = true; root.toggle-show-all(); }
+                                                        }
+                                                    }
+                                                }
+                                                FlexboxLayout {
+                                                    flex-wrap: wrap;
+                                                    spacing: 7px;
+                                                    padding-top: 13px;
+                                                    opacity: root.flip-chips ? 0 : 1;
+                                                    animate opacity { duration: root.flip-chips ? 0ms : 200ms; easing: ease-out; }
+                                                    for cap in root.caps: Rectangle {
+                                                        height: 31px;
+                                                        border-radius: 4px;
+                                                        border-width: 1px;
+                                                        border-color: cap.on ? Palette.accent : (chip-ta.has-hover ? Palette.chip-hover-b : Palette.ctl-b1);
+                                                        background: cap.on ? Palette.chip-on-bg : Palette.ctl-bg;
+                                                        animate background { duration: 180ms; easing: ease-out; }
+                                                        animate border-color { duration: 180ms; easing: ease-out; }
+                                                        transform-scale: chip-ta.pressed ? 0.97 : 1;
+                                                        animate transform-scale { duration: 120ms; easing: ease-out; }
+                                                        HorizontalLayout {
+                                                            cross-axis-alignment: center;
+                                                            padding-left: 12px;
+                                                            padding-right: 12px;
+                                                            spacing: 7px;
+                                                            alignment: center;
+                                                            Rectangle {
+                                                                width: 7px;
+                                                                height: 7px;
+                                                                border-radius: 4px;
+                                                                background: cap.on ? Palette.accent : Palette.cdot-off;
+                                                                animate background { duration: 150ms; easing: ease-out; }
+                                                            }
+                                                            Text {
+                                                                text: cap.label;
+                                                                color: cap.on ? Palette.chip-on-text : Palette.icon-c;
+                                                                font-size: 13px;
+                                                                font-weight: cap.on ? 600 : 400;
+                                                                vertical-alignment: center;
+                                                                animate color { duration: 180ms; easing: ease-out; }
+                                                            }
+                                                        }
+                                                        chip-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => { root.toggle-cap(cap.id); }
+                                                        }
+                                                    }
+                                                }
+                                                if !root.show-all: Text {
+                                                    text: "Only what this experience may use.";
+                                                    color: Palette.muted2;
+                                                    font-size: 12px;
+                                                    padding-top: 11px;
+                                                }
+                                            }
+                                            // resource limits panel
+                                            VerticalLayout {
+                                                padding-left: 2px;
+                                                padding-right: 2px;
+                                                Text {
+                                                    text: "Resource limits";
+                                                    color: Palette.text;
+                                                    font-size: 14px;
+                                                    font-weight: 650;
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/zap.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Fetch memory"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text { text: "Per-fetch size cap"; color: Palette.muted2; font-size: 12px; }
+                                                    }
+                                                    CycleBtn { value: root.lim-fetch; clicked => { root.lim-cycle(0); } }
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/download.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Downloads"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text { text: "Per-download size cap"; color: Palette.muted2; font-size: 12px; }
+                                                    }
+                                                    CycleBtn { value: root.lim-download; clicked => { root.lim-cycle(1); } }
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/waves.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Stream total"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text { text: "Per-stream size cap"; color: Palette.muted2; font-size: 12px; }
+                                                    }
+                                                    CycleBtn { value: root.lim-stream; clicked => { root.lim-cycle(2); } }
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/cpu.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "CPU quota"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text { text: "For this experience"; color: Palette.muted2; font-size: 12px; }
+                                                    }
+                                                    CycleBtn { value: root.lim-cpu; clicked => { root.lim-cycle(3); } }
+                                                }
+                                                HorizontalLayout {
+                                                    cross-axis-alignment: center;
+                                                    padding-top: 9px;
+                                                    padding-bottom: 9px;
+                                                    spacing: 13px;
+                                                    RowIcon { icon: @image-url("icons/db.svg"); }
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Disk data"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                                        Text { text: "For this experience"; color: Palette.muted2; font-size: 12px; }
+                                                    }
+                                                    CycleBtn { value: root.lim-disk; clicked => { root.lim-cycle(4); } }
+                                                }
+                                            }
+                                            // export + delete panel
+                                            VerticalLayout {
+                                                padding-left: 2px;
+                                                padding-right: 2px;
+                                                HorizontalLayout {
+                                                    spacing: 12px;
+                                                    Text {
+                                                        text: "Export experience";
+                                                        color: Palette.text;
+                                                        font-size: 14px;
+                                                        font-weight: 600;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                    GhostBtn {
+                                                        label: "Export";
+                                                        icon: @image-url("icons/export.svg");
+                                                        has-icon: true;
+                                                        clicked => { root.export-exp(); }
+                                                    }
+                                                }
+                                                HorizontalLayout {
+                                                    padding-top: 18px;
+                                                    spacing: 12px;
+                                                    VerticalLayout {
+                                                        horizontal-stretch: 1;
+                                                        Text { text: "Delete experience"; color: Palette.danger; font-size: 14px; font-weight: 600; }
+                                                        Text { text: "Cannot be undone."; color: Palette.muted2; font-size: 12px; padding-top: 2px; }
+                                                    }
+                                                    Rectangle {
+                                                        height: 34px;
+                                                        border-radius: 4px;
+                                                        border-width: 1px;
+                                                        border-color: root.delete-armed ? #b91c1c : Palette.danger-border;
+                                                        background: root.delete-armed ? #b91c1c : transparent;
+                                                        animate background { duration: 180ms; easing: ease-out; }
+                                                        animate border-color { duration: 180ms; easing: ease-out; }
+                                                        transform-scale: del-ta.pressed ? 0.97 : 1;
+                                                        animate transform-scale { duration: 120ms; easing: ease-out; }
+                                                        HorizontalLayout {
+                                                            padding-left: 16px;
+                                                            padding-right: 16px;
+                                                            alignment: center;
+                                                            Text {
+                                                                text: root.delete-armed ? "Confirm delete" : "Delete";
+                                                                color: root.delete-armed ? #ffffff : Palette.danger-text;
+                                                                font-size: 13px;
+                                                                font-weight: 600;
+                                                                vertical-alignment: center;
+                                                                animate color { duration: 180ms; easing: ease-out; }
+                                                            }
+                                                        }
+                                                        del-ta := TouchArea {
+                                                            mouse-cursor: pointer;
+                                                            clicked => {
+                                                                if (!root.delete-armed) {
+                                                                    root.delete-armed = true;
+                                                                    root.arm-delete();
+                                                                } else {
+                                                                    root.delete-armed = false;
+                                                                    root.delete-exp();
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // scroll fade edges (stepped alpha bands; full-fade colour follows the window bg)
+                                Rectangle {
+                                    x: 0px;
+                                    y: 0px;
+                                    width: parent.width - 8px;
+                                    height: 14px;
+                                    opacity: -detail-flick.content-y > 2px ? 1 : 0;
+                                    animate opacity { duration: 180ms; easing: ease-out; }
+                                    VerticalLayout {
+                                        spacing: 0px;
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                    }
+                                }
+                                Rectangle {
+                                    x: 0px;
+                                    y: parent.height - 14px;
+                                    width: parent.width - 8px;
+                                    height: 14px;
+                                    opacity: (-detail-flick.content-y + detail-flick.height < detail-flick.content-height - 2px) ? 1 : 0;
+                                    animate opacity { duration: 180ms; easing: ease-out; }
+                                    VerticalLayout {
+                                        spacing: 0px;
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                        Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                    }
+                                }
+                                if detail-flick.content-height > detail-flick.height: Rectangle {
+                                    width: 8px;
+                                    border-radius: 4px;
+                                    background: Palette.thumb-c;
+                                    x: parent.width - 8px;
+                                    y: detail-flick.content-height > 0px ? max(0px, -detail-flick.content-y * detail-flick.height / detail-flick.content-height) : 0px;
+                                    height: detail-flick.content-height > 0px ? max(24px, detail-flick.height * detail-flick.height / detail-flick.content-height) : 0px;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // ===== Settings view =====
+                if root.view == "settings": settings-view := Rectangle {
+                    property <bool> v-in: false;
+                    x: 0px;
+                    y: self.v-in ? 0px : 3px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+                    opacity: self.v-in ? 1 : 0;
+                    animate opacity { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
+                    Timer { interval: 40ms; running: !settings-view.v-in; triggered => { settings-view.v-in = true; } }
+                    VerticalLayout {
+                        Rectangle {
+                            height: 64px;
+                            background: transparent;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    vertical-stretch: 1;
+                                    cross-axis-alignment: center;
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    Text {
+                                        text: "Settings";
+                                        color: Palette.text;
+                                        font-size: 16px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
+                            }
+                        }
+                        Rectangle {
+                            vertical-stretch: 1;
+                            background: transparent;
+                            set-flick := Flickable {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width;
+                                height: parent.height;
+                                set-lay := VerticalLayout {
+                                    x: 0px;
+                                    width: parent.width > 772px ? 772px : parent.width;
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    padding-top: 18px;
+                                    padding-bottom: 18px;
+                                    spacing: 20px;
+                                    VerticalLayout {
+                                        Text { text: "General"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/power.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Autostart with Windows"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "Hidden in the tray at sign-in"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            Switch {
+                                                checked: root.set-autostart;
+                                                toggled => { root.set-toggle("autostart"); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/globe.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Language"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "English only"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            CycleBtn { value: root.set-language; btn-width: 176px; clicked => { root.set-cycle("language"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/waves.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Theme"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "Follows Windows by default"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            CycleBtn { value: root.set-theme; btn-width: 176px; clicked => { root.set-cycle("theme"); } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        Text { text: "Engine"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/zap.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Render backend"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "Applies to experiences launched afterwards"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            CycleBtn { value: root.set-render; btn-width: 176px; clicked => { root.set-cycle("render"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/shield.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Sandbox mode"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "Default isolation for new launches"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            CycleBtn { value: root.set-sandboxmode; btn-width: 176px; clicked => { root.set-cycle("sandbox_mode"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/pen.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Fail closed if sandbox fails"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                                Text { text: "Refuse launch instead of running unsandboxed"; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                            }
+                                            Switch {
+                                                checked: root.set-failclosed;
+                                                toggled => { root.set-toggle("failclosed"); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/globe.svg"); }
+                                            VerticalLayout {
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                Text { text: "Editor backend"; color: Palette.text; font-size: 14px; font-weight: 550; overflow: elide; }
+                                            }
+                                            CycleBtn { value: root.set-editor; btn-width: 176px; clicked => { root.set-cycle("editor"); } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        Text { text: "Resource ceilings"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/zap.svg"); }
+                                            Text { text: "Fetch cap"; color: Palette.text; font-size: 14px; font-weight: 550; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                            CycleBtn { value: root.set-fetchcap; btn-width: 176px; clicked => { root.set-cycle("fetch"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/download.svg"); }
+                                            Text { text: "Download cap"; color: Palette.text; font-size: 14px; font-weight: 550; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                            CycleBtn { value: root.set-downloadcap; btn-width: 176px; clicked => { root.set-cycle("download"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/waves.svg"); }
+                                            Text { text: "Stream cap"; color: Palette.text; font-size: 14px; font-weight: 550; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                            CycleBtn { value: root.set-streamcap; btn-width: 176px; clicked => { root.set-cycle("stream"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/cpu.svg"); }
+                                            Text { text: "CPU cap"; color: Palette.text; font-size: 14px; font-weight: 550; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                            CycleBtn { value: root.set-cpucap; btn-width: 176px; clicked => { root.set-cycle("cpu"); } }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            padding-top: 10px;
+                                            padding-bottom: 10px;
+                                            spacing: 13px;
+                                            RowIcon { icon: @image-url("icons/db.svg"); }
+                                            Text { text: "Disk cap"; color: Palette.text; font-size: 14px; font-weight: 550; horizontal-stretch: 1; min-width: 0px; overflow: elide; vertical-alignment: center; }
+                                            CycleBtn { value: root.set-diskcap; btn-width: 176px; clicked => { root.set-cycle("disk"); } }
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        spacing: 10px;
+                                        Text { text: "Data folder"; color: Palette.text; font-size: 14px; font-weight: 650; }
+                                        Text { text: "Leave empty for the default next to the executable."; color: Palette.muted2; font-size: 12px; overflow: elide; }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: stretch;
+                                            spacing: 8px;
+                                            Rectangle {
+                                                height: 38px;
+                                                horizontal-stretch: 1;
+                                                min-width: 0px;
+                                                border-radius: 4px;
+                                                border-width: 1px;
+                                                border-color: data-edit.has-focus ? Palette.accent : Palette.ctl-b1;
+                                                background: Palette.input-bg;
+                                                animate border-color { duration: 150ms; easing: ease-out; }
+                                                animate background { duration: 250ms; easing: ease-out; }
+                                                data-edit := TextInput {
+                                                    x: 10px;
+                                                    y: 0px;
+                                                    width: parent.width - 20px;
+                                                    height: parent.height;
+                                                    text <=> root.data-dir;
+                                                    color: Palette.text;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                }
+                                                if data-edit.text == "": Text {
+                                                    x: 10px;
+                                                    y: 0px;
+                                                    height: parent.height;
+                                                    text: "C:\\Users\\you\\fluidos\\data";
+                                                    color: Palette.placeholder;
+                                                    font-size: 13px;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            PrimaryBtn {
+                                                label: "Save";
+                                                clicked => { root.save-data-dir(); }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            cross-axis-alignment: center;
+                                            alignment: start;
+                                            padding-top: 16px;
+                                            spacing: 10px;
+                                            GhostBtn { label: "Export diagnostics bundle"; clicked => { root.export-diag(); } }
+                                            GhostBtn { label: "Export supervisor log tail"; clicked => { root.export-log(); } }
+                                            GhostBtn { label: "Export all experiences"; clicked => { root.export-all(); } }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: -set-flick.content-y > 2px ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height - 14px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: (-set-flick.content-y + set-flick.height < set-flick.content-height - 2px) ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                }
+                            }
+                            if set-flick.content-height > set-flick.height: Rectangle {
+                                width: 8px;
+                                border-radius: 4px;
+                                background: Palette.thumb-c;
+                                x: parent.width - 8px;
+                                y: set-flick.content-height > 0px ? max(0px, -set-flick.content-y * set-flick.height / set-flick.content-height) : 0px;
+                                height: set-flick.content-height > 0px ? max(24px, set-flick.height * set-flick.height / set-flick.content-height) : 0px;
+                            }
+                        }
+                    }
+                }
+
+                // ===== Add view =====
+                if root.view == "add": add-view := Rectangle {
+                    property <bool> v-in: false;
+                    x: 0px;
+                    y: self.v-in ? 0px : 3px;
+                    width: parent.width;
+                    height: parent.height;
+                    background: transparent;
+                    opacity: self.v-in ? 1 : 0;
+                    animate opacity { duration: 160ms; easing: ease-out; }
+                    animate y { duration: 160ms; easing: ease-out; }
+                    Timer { interval: 40ms; running: !add-view.v-in; triggered => { add-view.v-in = true; } }
+                    VerticalLayout {
+                        Rectangle {
+                            height: 64px;
+                            background: transparent;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    vertical-stretch: 1;
+                                    cross-axis-alignment: center;
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    Text {
+                                        text: "Add experience";
+                                        color: Palette.text;
+                                        font-size: 16px;
+                                        font-weight: 650;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
+                            }
+                        }
+                        add-flick := Flickable {
+                            vertical-stretch: 1;
+                            add-lay := VerticalLayout {
+                                alignment: start;
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                padding-top: 18px;
+                                padding-bottom: 18px;
+                                spacing: 20px;
+                                VerticalLayout {
+                                    Text { text: "Install from disk"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 2px; }
+                                    HorizontalLayout {
+                                        cross-axis-alignment: center;
+                                        padding-top: 10px;
+                                        padding-bottom: 10px;
+                                        spacing: 13px;
+                                        RowIcon { icon: @image-url("icons/folder.svg"); }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            Text { text: "File or folder on this PC"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                            Text { text: "Or drag and drop a file here"; color: Palette.muted2; font-size: 12px; }
+                                        }
+                                        GhostBtn { label: "Choose…"; clicked => { root.install-pick(); } }
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: start;
+                                    Text { text: "Paste a script"; color: Palette.text; font-size: 14px; font-weight: 650; padding-bottom: 10px; }
+                                    Rectangle {
+                                        height: 38px;
+                                        border-radius: 4px;
+                                        border-width: 1px;
+                                        border-color: paste-edit.has-focus ? Palette.accent : Palette.ctl-b1;
+                                        background: Palette.input-bg;
+                                        animate border-color { duration: 150ms; easing: ease-out; }
+                                        animate background { duration: 250ms; easing: ease-out; }
+                                        paste-edit := LineEdit {
+                                            x: 0px;
+                                            y: 0px;
+                                            width: parent.width;
+                                            height: parent.height;
+                                            text <=> root.paste-text;
+                                            placeholder-text: "Paste JavaScript";
+                                            font-size: 13px;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        alignment: start;
+                                        padding-top: 11px;
+                                        spacing: 8px;
+                                        PrimaryBtn {
+                                            label: "Run";
+                                            icon: @image-url("icons/play.svg");
+                                            has-icon: true;
+                                            btn-height: 35px;
+                                            clicked => { root.paste-run(); }
+                                        }
+                                        GhostBtn {
+                                            label: "Save as";
+                                            btn-height: 35px;
+                                            clicked => { root.paste-save(); }
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: 0px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: -add-flick.content-y > 2px ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                y: parent.height - 14px;
+                                width: parent.width - 8px;
+                                height: 14px;
+                                opacity: (-add-flick.content-y + add-flick.height < add-flick.content-height - 2px) ? 1 : 0;
+                                animate opacity { duration: 180ms; easing: ease-out; }
+                                VerticalLayout {
+                                    spacing: 0px;
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.05; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.12; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.25; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.4; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.55; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.7; }
+                                    Rectangle { height: 2px; background: Palette.win-bg; opacity: 0.85; }
+                                }
+                            }
+                            if add-flick.content-height > add-flick.height: Rectangle {
+                                width: 8px;
+                                border-radius: 4px;
+                                background: Palette.thumb-c;
+                                x: parent.width - 8px;
+                                y: add-flick.content-height > 0px ? max(0px, -add-flick.content-y * add-flick.height / add-flick.content-height) : 0px;
+                                height: add-flick.content-height > 0px ? max(24px, add-flick.height * add-flick.height / add-flick.content-height) : 0px;
+                            }
+                        }
+                    }
+                }
+            }
+            // footer (status toaster)
+            VerticalLayout {
+                height: 36px;
+                Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
+                HorizontalLayout {
+                    cross-axis-alignment: center;
+                    height: 35px;
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    spacing: 10px;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 4px;
+                        background: Palette.accent;
+                        opacity: root.status-shown ? 1 : 0;
+                        animate opacity { duration: 350ms; easing: ease-out; }
+                    }
+                    Text {
+                        text: root.status-text;
+                        color: Palette.muted;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        opacity: root.status-shown ? 1 : 0;
+                        animate opacity { duration: 350ms; easing: ease-out; }
+                    }
+                }
+            }
+        }
+    }
+}
