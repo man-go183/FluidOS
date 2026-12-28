@@ -158,8 +158,8 @@ component CycleBtn inherits Rectangle {
             source: @image-url("icons/chev.svg");
             width: 13px;
             height: 13px;
+            y: (parent.height - self.height) / 2;
             colorize: Palette.muted2;
-            vertical-alignment: center;
         }
     }
     ta := TouchArea {
