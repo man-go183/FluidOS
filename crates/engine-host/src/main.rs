@@ -235,7 +235,9 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void, cpu_rate: u32) -> bool 
 }
 
 /// Add the supervisor's tray icon (created once). Callback messages arrive
-/// on the launcher window as TRAY_CALLBACK_MSG (engine-win TrayCallback).
+/// on `hwnd` as TRAY_CALLBACK_MSG (engine-win TrayCallback in canvas mode,
+/// slint_drop_wndproc in Slint mode). Returns false if the icon could not be
+/// added so callers can log the failure.
 fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
     #[cfg(windows)]
     unsafe {
@@ -255,7 +257,8 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
                     .ok()
             });
         let Some(icon) = icon else {
-            return;
+            tracing::warn!("tray icon: failed to load application icon");
+            return false;
         };
         let mut data: NOTIFYICONDATAW = core::mem::zeroed();
         data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
@@ -270,10 +273,17 @@ fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
                 data.szTip[i] = *unit;
             }
         }
-        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+        let added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+        if !added {
+            tracing::warn!("tray icon: Shell_NotifyIconW(NIM_ADD) failed");
+        }
+        added
     }
     #[cfg(not(windows))]
-    let _ = hwnd;
+    {
+        let _ = hwnd;
+        true
+    }
 }
 
 fn remove_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
@@ -4774,12 +4784,15 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
 struct SlintTrayState {
     weak: slint::Weak<LauncherWindow>,
     visible: std::sync::atomic::AtomicBool,
-    hwnd: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(windows)]
 static SLINT_TRAY_STATE: std::sync::OnceLock<std::sync::Arc<SlintTrayState>> =
     std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static SLINT_TRAY_INSTALLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(windows)]
 fn slint_window_show(state: &SlintTrayState) {
@@ -4823,134 +4836,49 @@ fn slint_window_toggle(state: &SlintTrayState) {
     }
 }
 
-/// Tray icon + Ctrl+Alt+Space on a hidden helper window with its own
-/// message loop (the Slint/winit loop owns the visible window), reusing
-/// the canvas tray icon/menu helpers.
+/// Attach the tray icon and Ctrl+Alt+Space directly to the Slint launcher's
+/// real HWND (same window as canvas mode), on the main STA thread. Tray
+/// callbacks and the hotkey are dispatched in slint_drop_wndproc.
 #[cfg(windows)]
-fn spawn_slint_tray(state: std::sync::Arc<SlintTrayState>) {
+fn install_slint_tray(ui: &LauncherWindow, state: std::sync::Arc<SlintTrayState>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
     use std::sync::atomic::Ordering;
-    let _ = SLINT_TRAY_STATE.set(state.clone());
-    std::thread::spawn(move || {
-        unsafe {
-            use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-            use windows::Win32::Graphics::Gdi::HBRUSH;
-            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-            use windows::Win32::Foundation::HINSTANCE;
-            use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
-            use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, HCURSOR, HICON,
-                HMENU, MSG, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASS_STYLES, WNDCLASSW,
-            };
-            let class_name: Vec<u16> = "FluidOSSlintTray\0".encode_utf16().collect();
-            let hinstance = GetModuleHandleW(windows_core::PCWSTR::null())
-                .map(|m| HINSTANCE(m.0))
-                .unwrap_or(HINSTANCE(std::ptr::null_mut()));
-            let wc = WNDCLASSW {
-                style: WNDCLASS_STYLES(0),
-                lpfnWndProc: Some(slint_tray_proc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinstance,
-                hIcon: HICON(std::ptr::null_mut()),
-                hCursor: HCURSOR(std::ptr::null_mut()),
-                hbrBackground: HBRUSH(std::ptr::null_mut()),
-                lpszMenuName: windows_core::PCWSTR::null(),
-                lpszClassName: windows_core::PCWSTR(class_name.as_ptr()),
-            };
-            if RegisterClassW(&wc) == 0 {
-                return;
-            }
-            let message_parent = HWND(-3isize as *mut core::ffi::c_void);
-            let Ok(hwnd) = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                windows_core::PCWSTR(class_name.as_ptr()),
-                windows_core::PCWSTR::null(),
-                WINDOW_STYLE(0),
-                0,
-                0,
-                0,
-                0,
-                message_parent,
-                HMENU(std::ptr::null_mut()),
-                hinstance,
-                None,
-            ) else {
-                return;
-            };
-            let _ = (LPARAM(0), WPARAM(0), LRESULT(0));
-            state.hwnd.store(hwnd.0 as usize, Ordering::SeqCst);
-            add_tray_icon(hwnd);
-            // Ctrl+Alt+Space (MOD_ALT | MOD_CONTROL, VK_SPACE).
-            let _ = RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20);
-            let mut msg: MSG = core::mem::zeroed();
-            while GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).as_bool() {
-                let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-    });
-}
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
 
-#[cfg(windows)]
-unsafe extern "system" fn slint_tray_proc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, PostQuitMessage, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP,
-    };
-    if msg == TRAY_CALLBACK_MSG {
-        let mouse = (lparam.0 & 0xFFFF) as u32;
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            if mouse == WM_RBUTTONUP {
-                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
-                match show_tray_menu(hwnd, visible) {
-                    TRAY_MENU_OPEN => {
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
-                    }
-                    TRAY_MENU_EXIT => {
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            let tray_hwnd =
-                                state.hwnd.load(std::sync::atomic::Ordering::SeqCst);
-                            if tray_hwnd != 0 {
-                                remove_tray_icon(windows::Win32::Foundation::HWND(
-                                    tray_hwnd as *mut core::ffi::c_void,
-                                ));
-                            }
-                            slint_window_hide(&state);
-                            slint::quit_event_loop();
-                        });
-                    }
-                    _ => {}
-                }
-            } else if mouse == WM_LBUTTONUP {
-                let state = state.clone();
-                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-            }
-        }
-        LRESULT(0)
-    } else if msg == WM_HOTKEY {
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            let state = state.clone();
-            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-        }
-        LRESULT(0)
-    } else if msg == WM_DESTROY {
-        PostQuitMessage(0);
-        LRESULT(0)
-    } else {
-        DefWindowProcW(hwnd, msg, wparam, lparam)
+    let _ = SLINT_TRAY_STATE.set(state);
+    if SLINT_TRAY_INSTALLED.load(Ordering::SeqCst) {
+        return;
     }
+    let Some(Some(hwnd_val)) = ui.window().with_winit_window(|w| {
+        let Ok(handle) = w.window_handle() else { return None };
+        match handle.as_ref() {
+            RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
+            _ => None,
+        }
+    }) else {
+        tracing::debug!("slint tray: winit window not ready yet");
+        return;
+    };
+    // Install the subclass before tray messages can arrive.
+    install_slint_drop_target(ui, ui.as_weak());
+    let hwnd = HWND(hwnd_val as *mut core::ffi::c_void);
+    let icon_ok = add_tray_icon(hwnd);
+    let hotkey_ok = unsafe {
+        RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20).is_ok()
+    };
+    if !icon_ok || !hotkey_ok {
+        tracing::warn!(icon_ok, hotkey_ok, "slint tray: setup incomplete");
+    } else {
+        tracing::info!("slint tray: icon and Ctrl+Alt+Space registered");
+    }
+    SLINT_TRAY_INSTALLED.store(true, Ordering::SeqCst);
 }
 
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
 /// presentation, a 100 ms timer drives on_tick + state sync. Tray icon,
-/// global hotkey and close-to-tray are wired via a helper window thread.
+/// global hotkey and close-to-tray are wired on the real Slint HWND.
 /// Native OS file drop support for the Slint/winit window.
 /// Slint's winit backend (v1.19.1) does not wire Explorer drops into
 /// `DropArea`, so subclass the HWND and handle WM_DROPFILES directly.
@@ -5025,7 +4953,7 @@ unsafe extern "system" fn slint_drop_wndproc(
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallWindowProcW, DefWindowProcW, WM_DROPFILES, WM_SETTINGCHANGE,
+        CallWindowProcW, DefWindowProcW, WM_DROPFILES, WM_HOTKEY, WM_SETTINGCHANGE,
     };
     if msg == engine_win::APP_MESSAGE {
         let code = wparam.0 as u32;
@@ -5071,6 +4999,43 @@ unsafe extern "system" fn slint_drop_wndproc(
                 }
             });
         });
+        return LRESULT(0);
+    }
+    if msg == TRAY_CALLBACK_MSG {
+        let mouse = (lparam.0 & 0xFFFF) as u32;
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            if mouse == 0x0205 {
+                // WM_RBUTTONUP: context menu (Open / Exit), same as canvas.
+                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
+                match show_tray_menu(hwnd, visible) {
+                    TRAY_MENU_OPEN => {
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
+                    }
+                    TRAY_MENU_EXIT => {
+                        remove_tray_icon(hwnd);
+                        SLINT_TRAY_INSTALLED.store(false, std::sync::atomic::Ordering::SeqCst);
+                        let state = state.clone();
+                        let _ = slint::invoke_from_event_loop(move || {
+                            slint_window_hide(&state);
+                            slint::quit_event_loop();
+                        });
+                    }
+                    _ => {}
+                }
+            } else if mouse == 0x0202 {
+                // WM_LBUTTONUP: toggle launcher visibility.
+                let state = state.clone();
+                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+            }
+        }
+        return LRESULT(0);
+    }
+    if msg == WM_HOTKEY {
+        if let Some(state) = SLINT_TRAY_STATE.get() {
+            let state = state.clone();
+            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
+        }
         return LRESULT(0);
     }
     let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
@@ -5126,7 +5091,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let slint_tray_state = std::sync::Arc::new(SlintTrayState {
         weak: weak.clone(),
         visible: std::sync::atomic::AtomicBool::new(!autostart_hidden),
-        hwnd: std::sync::atomic::AtomicUsize::new(0),
     });
     #[cfg(windows)]
     {
@@ -5672,6 +5636,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
 
     let timer_weak = ui.as_weak();
     let timer_state = state.clone();
+    let tray_state = slint_tray_state.clone();
     let timer = slint::Timer::default();
     let mut last_titlebar_dark: Option<bool> = None;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
@@ -5679,6 +5644,10 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
         #[cfg(windows)]
         if SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             install_slint_drop_target(&ui, ui.as_weak());
+        }
+        #[cfg(windows)]
+        if !SLINT_TRAY_INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
+            install_slint_tray(&ui, tray_state.clone());
         }
         #[cfg(windows)]
         let theme_dirty = SUPERVISOR.with(|cell| {
@@ -5715,8 +5684,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     });
 
     tracing::info!("fluidos supervisor running (Slint launcher)");
-    #[cfg(windows)]
-    spawn_slint_tray(slint_tray_state.clone());
     // Realize the native HWND at startup even in --autostart hidden mode so
     // drop, titlebar theme, and editor HWND bindings exist immediately.
     // show() + hide() without an event-loop turn creates the winit window hidden.
@@ -5724,6 +5691,8 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     if autostart_hidden {
         ui.hide();
     }
+    #[cfg(windows)]
+    install_slint_tray(&ui, slint_tray_state.clone());
     slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
     drop(timer);
 
