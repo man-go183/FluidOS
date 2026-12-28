@@ -4946,6 +4946,19 @@ static SLINT_DROP_WEAK: Mutex<Option<slint::Weak<LauncherWindow>>> = Mutex::new(
 static SLINT_PREV_WNDPROC: Mutex<Option<WinProcFn>> = Mutex::new(None);
 #[cfg(windows)]
 static SLINT_DROP_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(windows)]
+static SLINT_LAUNCHER_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+fn slint_apply_titlebar_theme(dark: bool) {
+    let hwnd = SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd != 0 {
+        apply_titlebar_theme(
+            windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
+            dark,
+        );
+    }
+}
 
 #[cfg(windows)]
 unsafe extern "system" fn slint_drop_wndproc(
@@ -5007,6 +5020,7 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
         return;
     }
     let hwnd = HWND(hwnd_val as *mut std::ffi::c_void);
+    SLINT_LAUNCHER_HWND.store(hwnd_val, std::sync::atomic::Ordering::SeqCst);
     *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     unsafe {
         let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
@@ -5577,6 +5591,7 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let timer_weak = ui.as_weak();
     let timer_state = state.clone();
     let timer = slint::Timer::default();
+    let mut last_titlebar_dark: Option<bool> = None;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = timer_weak.upgrade() else { return };
         SUPERVISOR.with(|cell| {
@@ -5586,6 +5601,18 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
             }
         });
         sync_slint_ui(&ui, &timer_state);
+        #[cfg(windows)]
+        {
+            let dark = ui.global::<Palette>().get_dark();
+            if last_titlebar_dark != Some(dark)
+                && SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) != 0
+            {
+                last_titlebar_dark = Some(dark);
+                slint::Timer::single_shot(Duration::from_millis(33), move || {
+                    slint_apply_titlebar_theme(dark);
+                });
+            }
+        }
     });
 
     tracing::info!("fluidos supervisor running (Slint launcher)");
@@ -5596,6 +5623,15 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     }
     #[cfg(windows)]
     install_slint_drop_target(&ui, ui.as_weak());
+    #[cfg(windows)]
+    slint_apply_titlebar_theme(
+        SUPERVISOR.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .map(|sup| sup.settings.editor_effective_dark(windows_system_dark()))
+                .unwrap_or(true)
+        }),
+    );
     #[cfg(windows)]
     let drop_timer = {
         let weak = weak.clone();
