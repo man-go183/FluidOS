@@ -2262,7 +2262,16 @@ impl Supervisor {
         let launcher_hwnd = self
             .launcher
             .and_then(engine_win::hwnd_of)
-            .unwrap_or(0);
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst)
+                }
+                #[cfg(not(windows))]
+                {
+                    0
+                }
+            });
         self.open_editors.push(path.clone());
         let data_root = self.data_root.clone();
         let prefer_web = self.settings.wants_webview2_editor();
@@ -4961,6 +4970,38 @@ fn slint_apply_titlebar_theme(dark: bool) {
 }
 
 #[cfg(windows)]
+fn slint_handle_app_message(code: u32) {
+    SUPERVISOR.with(|cell| {
+        let Some(sup) = cell.borrow_mut().as_mut() else { return };
+        if code == APP_CODE_EDITOR_RUN {
+            if let Some(path) = PENDING_EDITOR_RUN.lock().ok().and_then(|mut g| g.take()) {
+                let name = experience_name(&path);
+                if sup.running_by_name(&name).is_some() {
+                    sup.stop(&name);
+                }
+                sup.launch(path);
+            }
+        } else if code == APP_CODE_EDITOR_CLOSED {
+            if let Some(path) = PENDING_EDITOR_CLOSED.lock().ok().and_then(|mut g| g.take()) {
+                sup.open_editors.retain(|p| p != &path);
+            }
+        } else if code == APP_CODE_THEME {
+            if let Some(mode) = PENDING_THEME.lock().ok().and_then(|mut g| g.take()) {
+                sup.settings.theme = mode;
+                if sup.persist_settings() {
+                    sup.status = format!(
+                        "theme: {} (applied live to the open editor)",
+                        sup.settings.theme
+                    );
+                }
+                sup.theme_dirty = true;
+                push_theme_to_editors(sup.settings.theme_mode());
+            }
+        }
+    });
+}
+
+#[cfg(windows)]
 unsafe extern "system" fn slint_drop_wndproc(
     hwnd: windows::Win32::Foundation::HWND,
     msg: u32,
@@ -4970,6 +5011,17 @@ unsafe extern "system" fn slint_drop_wndproc(
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::UI::Shell::{DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{CallWindowProcW, DefWindowProcW, WM_DROPFILES};
+    if msg == engine_win::APP_MESSAGE {
+        let code = wparam.0 as u32;
+        let weak = SLINT_DROP_WEAK.lock().ok().and_then(|g| g.clone());
+        let _ = slint::invoke_from_event_loop(move || {
+            slint_handle_app_message(code);
+            if let Some(ui) = weak.and_then(|w| w.upgrade()) {
+                sync_slint_ui(&ui, &RefCell::new(SlintSyncState::default()));
+            }
+        });
+        return LRESULT(0);
+    }
     if msg == WM_DROPFILES {
         let hdrop = HDROP(lparam.0 as *mut std::ffi::c_void);
         let len = DragQueryFileW(hdrop, 0, None) as usize;
