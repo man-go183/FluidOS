@@ -322,18 +322,18 @@ pub(crate) fn connect_pipe_client(pipe_name: &str) -> Option<usize> {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ExpEntry {
-    name: String,
-    path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
 }
 
 /// A spawned runtime process, in either spawn flavour: a normal
 /// `std::process::Child`, or a sandboxed raw process handle (created
 /// suspended via CreateProcessAsUser, owned here).
 pub(crate) struct ProcHandle {
-    child: Option<Child>,
+    pub(crate) child: Option<Child>,
     /// Owned process HANDLE for the raw (sandboxed) flavour; 0 for Child.
-    raw_handle: usize,
-    pid: u32,
+    pub(crate) raw_handle: usize,
+    pub(crate) pid: u32,
 }
 
 impl ProcHandle {
@@ -397,29 +397,29 @@ impl ProcHandle {
 }
 
 pub(crate) struct Running {
-    name: String,
-    path: PathBuf,
-    proc: ProcHandle,
-    pipe_handle: usize,
-    last_pong: Instant,
-    warned_stale: bool,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
+    pub(crate) proc: ProcHandle,
+    pub(crate) pipe_handle: usize,
+    pub(crate) last_pong: Instant,
+    pub(crate) warned_stale: bool,
     /// Profiling (launcher panel + logs only, never on windows).
-    sandboxed: bool,
-    cpu_percent: f64,
-    mem_working_bytes: u64,
-    mem_private_bytes: u64,
-    cpu_prev: Option<(u128, Instant)>,
-    frame_ms: f64,
-    fps: f64,
-    js_last_ms: f64,
-    js_max_ms: f64,
-    last_profile: Instant,
+    pub(crate) sandboxed: bool,
+    pub(crate) cpu_percent: f64,
+    pub(crate) mem_working_bytes: u64,
+    pub(crate) mem_private_bytes: u64,
+    pub(crate) cpu_prev: Option<(u128, Instant)>,
+    pub(crate) frame_ms: f64,
+    pub(crate) fps: f64,
+    pub(crate) js_last_ms: f64,
+    pub(crate) js_max_ms: f64,
+    pub(crate) last_profile: Instant,
     /// Disk-quota sweep state (30 s cadence, warn-once per breach).
-    last_disk_check: Instant,
-    disk_warned: bool,
+    pub(crate) last_disk_check: Instant,
+    pub(crate) disk_warned: bool,
     /// Runtime reported it is staying alive headless (last window
     /// closed, lifecycle callback voted stay).
-    headless: bool,
+    pub(crate) headless: bool,
 }
 
 pub(crate) enum ChildEvent {

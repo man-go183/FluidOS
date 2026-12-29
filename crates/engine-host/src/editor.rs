@@ -42,37 +42,37 @@ pub(crate) const IDC_LOADINGTEXT: i32 = 113;
 pub(crate) const NEW_EXPERIENCE_TEMPLATE: &str = "// New FluidOS experience.\n// Esc is a normal key event: this script decides to close on it.\nconst w = await Engine.createWindow({ title: \"My experience\", x: 120, y: 120, width: 520, height: 300 });\nw.clear(\"#14181d\");\nw.text(\"Hello from my experience\", 32, 40, 24, \"#ffffff\");\nw.onKeyDown((ev) => { if (ev.keyCode === 27) w.close(); });\nEngine.log(\"new experience running\");\n";
 
 pub(crate) struct EditorState {
-    root: PathBuf,
-    files: Vec<PathBuf>, // relative paths
-    current: Option<PathBuf>,
-    dirty: bool,
-    loading: bool,
-    font: usize,
-    brush_edit: usize,
-    launcher_hwnd: usize,
-    data_root: PathBuf,
-    rich: bool,
+    pub(crate) root: PathBuf,
+    pub(crate) files: Vec<PathBuf>, // relative paths
+    pub(crate) current: Option<PathBuf>,
+    pub(crate) dirty: bool,
+    pub(crate) loading: bool,
+    pub(crate) font: usize,
+    pub(crate) brush_edit: usize,
+    pub(crate) launcher_hwnd: usize,
+    pub(crate) data_root: PathBuf,
+    pub(crate) rich: bool,
     /// WebView2/Monaco surface when the web editor is active.
-    web: Option<webedit::WebEditor>,
+    pub(crate) web: Option<webedit::WebEditor>,
     /// Last console tail sent to the web page (dedupe timer sends).
-    console_sent: String,
+    pub(crate) console_sent: String,
     /// Reentrancy guard for draining page messages (sends pump).
-    draining: bool,
+    pub(crate) draining: bool,
     /// Sidebar-black brush for the loading overlay fill.
-    brush_sidebar: usize,
+    pub(crate) brush_sidebar: usize,
     /// Teal brush for the loading spinner ring.
-    brush_spinner: usize,
+    pub(crate) brush_spinner: usize,
     /// True from window creation until the web page signals ready
     /// (or the RichEdit fallback takes over).
-    web_loading: bool,
+    pub(crate) web_loading: bool,
     /// Spinner ring rotation angle in degrees.
-    loading_angle: u32,
+    pub(crate) loading_angle: u32,
     /// Normalized theme mode: system | dark | light.
-    theme_mode: String,
+    pub(crate) theme_mode: String,
     /// Effective theme (after resolving "system" against Windows).
-    dark: bool,
+    pub(crate) dark: bool,
     /// Last LAUNCHER_THEME_PUSH sequence this editor applied.
-    theme_push_seen: u64,
+    pub(crate) theme_push_seen: u64,
 }
 
 pub(crate) fn collect_files(root: &Path) -> Vec<PathBuf> {

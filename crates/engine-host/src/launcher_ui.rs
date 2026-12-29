@@ -5,10 +5,10 @@ use super::*;
 /// the footer toaster, data-dir field overwrite guard while typing).
 #[derive(Default)]
 pub(crate) struct SlintSyncState {
-    last_status: String,
-    last_data_dir: Option<String>,
-    last_exps: Vec<(String, i32, bool, String, String, String, i32, String)>,
-    last_caps: Vec<(String, String, bool)>,
+    pub(crate) last_status: String,
+    pub(crate) last_data_dir: Option<String>,
+    pub(crate) last_exps: Vec<(String, i32, bool, String, String, String, i32, String)>,
+    pub(crate) last_caps: Vec<(String, String, bool)>,
 }
 
 

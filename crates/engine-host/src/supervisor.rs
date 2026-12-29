@@ -2,38 +2,38 @@
 use super::*;
 
 pub(crate) struct Supervisor {
-    experiences_dir: PathBuf,
-    exe_dir: PathBuf,
-    data_root: PathBuf,
-    entries: Vec<ExpEntry>,
-    running: Vec<Running>,
-    tx: Sender<ChildEvent>,
-    rx: Receiver<ChildEvent>,
-    selected: Option<usize>,
-    query: String,
-    delete_armed: Option<String>,
-    status: String,
+    pub(crate) experiences_dir: PathBuf,
+    pub(crate) exe_dir: PathBuf,
+    pub(crate) data_root: PathBuf,
+    pub(crate) entries: Vec<ExpEntry>,
+    pub(crate) running: Vec<Running>,
+    pub(crate) tx: Sender<ChildEvent>,
+    pub(crate) rx: Receiver<ChildEvent>,
+    pub(crate) selected: Option<usize>,
+    pub(crate) query: String,
+    pub(crate) delete_armed: Option<String>,
+    pub(crate) status: String,
     /// Theme changed: Slint timer applies titlebar theme on next tick.
-    theme_dirty: bool,
-    counter: u64,
-    open_editors: Vec<PathBuf>,
-    settings: AppSettings,
-    settings_path: PathBuf,
+    pub(crate) theme_dirty: bool,
+    pub(crate) counter: u64,
+    pub(crate) open_editors: Vec<PathBuf>,
+    pub(crate) settings: AppSettings,
+    pub(crate) settings_path: PathBuf,
     /// Pasted-script text supplied by the Slint UI.
-    paste_override: String,
+    pub(crate) paste_override: String,
     /// Experiences marked "Launch at startup" (explicit; default none).
-    startup_names: Vec<String>,
+    pub(crate) startup_names: Vec<String>,
     /// Permissions panel: false = show only scan-requested chips,
     /// true = show all (fallback for dynamically-dispatched APIs).
-    show_all_caps: bool,
+    pub(crate) show_all_caps: bool,
     /// Static-scan cache for the selected entry script.
-    scan_cache_path: PathBuf,
-    scan_cache_mtime: Option<std::time::SystemTime>,
-    scan_cache_caps: Vec<String>,
+    pub(crate) scan_cache_path: PathBuf,
+    pub(crate) scan_cache_mtime: Option<std::time::SystemTime>,
+    pub(crate) scan_cache_caps: Vec<String>,
     /// In-flight inter-experience requests by supervisor id.
-    ix_pending: std::collections::HashMap<u64, ix::IxPending>,
+    pub(crate) ix_pending: std::collections::HashMap<u64, ix::IxPending>,
     /// Supervisor-side inter-experience request id counter.
-    ix_seq: u64,
+    pub(crate) ix_seq: u64,
 }
 
 thread_local! {
