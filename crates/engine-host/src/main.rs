@@ -24,7 +24,7 @@ use engine_core::settings::{
 };
 use engine_core::{AppSettings, CoreError, CoreResult, EngineConfig};
 use engine_win::{
-    Color, DrawCommand, UiEvent, UiEventKind, WindowId, WindowOptions, APP_MESSAGE,
+    Color, DrawCommand, WindowOptions, APP_MESSAGE,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -64,29 +64,7 @@ fn push_theme_to_editors(mode: &str) {
     }
 }
 
-/// Slint is the default launcher. `FLUIDOS_UI=canvas` keeps the legacy
-/// canvas launcher available as an opt-out.
-fn slint_ui_requested() -> bool {
-    std::env::var("FLUIDOS_UI")
-        .map(|v| !v.trim().eq_ignore_ascii_case("canvas"))
-        .unwrap_or(true)
-}
-
 fn main() {
-    // WinRT apartment for Windows.UI.Composition (shaped acrylic). The
-    // supervisor and every runtime child enter through here.
-    // Slint/winit initializes its own STA apartment (OleInitialize) on
-    // this thread; RoInitialize(MTA) first makes that fail with
-    // RPC_E_CHANGED_MODE. The Slint path needs no WinRT here (theme
-    // detection is a registry read), so skip the MTA init in that mode.
-    #[cfg(windows)]
-    if !slint_ui_requested() {
-        unsafe {
-            let _ = windows::Win32::System::WinRT::RoInitialize(
-                windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-            );
-        }
-    }
     match run() {
         Err(error) => {
             eprintln!("fluidos failed: {error}");
@@ -231,145 +209,6 @@ fn assign_job_limits(process_raw: *mut std::ffi::c_void, cpu_rate: u32) -> bool 
         let _ = cpu_rate;
         let _ = process_raw;
         false
-    }
-}
-
-/// Add the supervisor's tray icon (created once). Callback messages arrive
-/// on `hwnd` as TRAY_CALLBACK_MSG (engine-win TrayCallback in canvas mode,
-/// slint_drop_wndproc in Slint mode). Returns false if the icon could not be
-/// added so callers can log the failure.
-fn add_tray_icon(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_GUID, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-            NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-        };
-        use windows::Win32::Foundation::HINSTANCE;
-        use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, HICON, IDI_APPLICATION};
-        // Custom app icon (resource 1, embedded from assets/fluidos.ico);
-        // fall back to the generic application icon if it cannot load.
-        let icon = GetModuleHandleW(windows_core::PCWSTR::null())
-            .ok()
-            .and_then(|m| {
-                LoadIconW(HINSTANCE(m.0), windows_core::PCWSTR(1usize as *const u16))
-                    .or_else(|_| LoadIconW(HINSTANCE::default(), IDI_APPLICATION))
-                    .ok()
-            });
-        let Some(icon) = icon else {
-            tracing::warn!("tray icon: failed to load application icon");
-            return false;
-        };
-        let mut data: NOTIFYICONDATAW = core::mem::zeroed();
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = hwnd;
-        data.uID = TRAY_ICON_ID;
-        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_GUID;
-        data.guidItem = windows_core::GUID::from_u128(0x7f3a9c41_2b8d_4e15_9c6a_2d5e8f1a3b77);
-        data.uCallbackMessage = TRAY_CALLBACK_MSG;
-        data.hIcon = HICON(icon.0);
-        let tip: Vec<u16> = "FluidOS".encode_utf16().chain(std::iter::once(0)).collect();
-        for (i, unit) in tip.iter().enumerate() {
-            if i < data.szTip.len() {
-                data.szTip[i] = *unit;
-            }
-        }
-        let mut added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
-        if !added {
-            // Clear a ghost icon left by a crashed earlier run, then retry.
-            let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-            added = Shell_NotifyIconW(NIM_ADD, &data).as_bool();
-        }
-        if added {
-            data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            let _ = Shell_NotifyIconW(NIM_SETVERSION, &data);
-        }
-        if !added {
-            tracing::warn!("tray icon: Shell_NotifyIconW(NIM_ADD) failed");
-        }
-        added
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = hwnd;
-        true
-    }
-}
-
-fn remove_tray_icon(hwnd: windows::Win32::Foundation::HWND) {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIM_DELETE, NOTIFYICONDATAW};
-        let mut data: NOTIFYICONDATAW = core::mem::zeroed();
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = hwnd;
-        data.uID = TRAY_ICON_ID;
-        data.uFlags = windows::Win32::UI::Shell::NIF_GUID;
-        data.guidItem = windows_core::GUID::from_u128(0x7f3a9c41_2b8d_4e15_9c6a_2d5e8f1a3b77);
-        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
-    }
-    #[cfg(not(windows))]
-    let _ = hwnd;
-}
-
-const TRAY_MENU_OPEN: u32 = 1001;
-const TRAY_MENU_EXIT: u32 = 1002;
-
-/// Show the tray context menu (Open FluidOS / Exit) at the cursor and
-/// return the chosen command id (0 = dismissed/Esc). Standard Win32
-/// sequence: foreground the owner window first so the menu dismisses
-/// correctly, then post WM_NULL afterwards to release the foreground.
-fn show_tray_menu(hwnd: windows::Win32::Foundation::HWND, launcher_visible: bool) -> u32 {
-    #[cfg(windows)]
-    unsafe {
-        use windows::Win32::Foundation::{LPARAM, POINT, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostMessageW,
-            SetForegroundWindow, TrackPopupMenuEx, MF_SEPARATOR, MF_STRING, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, WM_NULL,
-        };
-        use windows_core::PCWSTR;
-        let Ok(menu) = CreatePopupMenu() else {
-            return 0;
-        };
-        let open_title = wide("Open FluidOS");
-        let exit_title = wide("Exit FluidOS");
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_OPEN as usize,
-            PCWSTR(open_title.as_ptr()),
-        );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(
-            menu,
-            MF_STRING,
-            TRAY_MENU_EXIT as usize,
-            PCWSTR(exit_title.as_ptr()),
-        );
-        let mut point = POINT::default();
-        let _ = GetCursorPos(&mut point);
-        let foregrounded = SetForegroundWindow(hwnd);
-        // DIAGNOSTIC (temporary): tray right-click reportedly hangs.
-        // These fields separate the suspects: foreground failure on a
-        // hidden owner, hang inside TrackPopupMenuEx (no return log),
-        // or a hang after the menu returns (choice logged, action not).
-        tracing::debug!(visible = launcher_visible, foreground_ok = foregrounded.as_bool(), x = point.x, y = point.y, "tray menu: showing");
-        // The windows 0.58 wrapper takes raw u32 flags and returns BOOL;
-        // with TPM_RETURNCMD the chosen command id comes back in .0.
-        let flags = TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0;
-        let choice = TrackPopupMenuEx(menu, flags, point.x, point.y, hwnd, None).0 as u32;
-        let last_error = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        tracing::info!(choice, last_error, "tray menu: returned");
-        let _ = DestroyMenu(menu);
-        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
-        choice
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = hwnd;
-        0
     }
 }
 
@@ -919,74 +758,6 @@ enum ChildEvent {
     InterExp(String, String),
 }
 
-#[derive(Debug, Clone)]
-struct Hit {
-    entry: usize,
-    action: HitAction,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum HitAction {
-    ToggleRun,
-    Edit,
-    /// Index into CAPABILITIES.
-    Permission(usize),
-    /// Per-experience sandbox on/off (stored as "sandbox"/"sandbox-off"
-    /// entries in permissions.json; absent = Settings default).
-    ToggleSandbox,
-    /// Per-experience write opt-in ("write" entry; default off). Only
-    /// gates writes while the sandbox is OFF.
-    ToggleWrite,
-    Refresh,
-    NewExp,
-    DeleteExp,
-    ScrollUp,
-    ScrollDown,
-    PanelScrollUp,
-    PanelScrollDown,
-    SettingsScrollUp,
-    SettingsScrollDown,
-    PasteRun,
-    SaveAsPaste,
-    /// Per-experience "Launch at startup" mark toggle.
-    ToggleStartup,
-    /// Permissions panel filter: show all capability chips (vs only the
-    /// ones the selected entry's code requests, per the static scan).
-    ToggleShowAllCaps,
-    OpenSettings,
-    CloseSettings,
-    ToggleAutostart,
-    CycleLanguage,
-    CycleRender,
-    CycleSandbox,
-    CycleEditor,
-    CycleTheme,
-    CycleFetchCap,
-    CycleDownloadCap,
-    CycleStreamCap,
-    CycleCpuCap,
-    CycleDiskCap,
-    ToggleFailClosed,
-    CycleExpFetchCap,
-    CycleExpDownloadCap,
-    CycleExpStreamCap,
-    CycleExpCpuCap,
-    CycleExpDiskCap,
-    SaveSettings,
-    ExportDiagnostics,
-    ExportLogTail,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum ViewMode {
-    Launcher,
-    Settings,
-}
-
 struct Supervisor {
     experiences_dir: PathBuf,
     exe_dir: PathBuf,
@@ -996,34 +767,16 @@ struct Supervisor {
     tx: Sender<ChildEvent>,
     rx: Receiver<ChildEvent>,
     selected: Option<usize>,
-    launcher: Option<WindowId>,
-    launcher_visible: bool,
-    tray_added: bool,
-    search_hwnd: usize,
-    paste_hwnd: usize,
     query: String,
-    scroll: usize,
-    panel_scroll: usize,
-    panel_scroll_entry: usize,
-    settings_scroll: usize,
     delete_armed: Option<String>,
-    hits: Vec<Hit>,
     status: String,
-    dirty: bool,
-    /// A theme change happened this event: apply the caption theme
-    /// only AFTER the body redraw below, so header and body flip in
-    /// the same presented frame instead of caption-first.
+    /// Theme changed: Slint timer applies titlebar theme on next tick.
     theme_dirty: bool,
     counter: u64,
     open_editors: Vec<PathBuf>,
     settings: AppSettings,
     settings_path: PathBuf,
-    view: ViewMode,
-    /// Native EDIT in the Settings view (data-folder field).
-    settings_edit_hwnd: usize,
-    settings_edit_shown: bool,
-    paste_edit_shown: bool,
-    /// Slint path: pasted-script text supplied by the UI (paste_hwnd stays 0 there).
+    /// Pasted-script text supplied by the Slint UI.
     paste_override: String,
     /// Experiences marked "Launch at startup" (explicit; default none).
     startup_names: Vec<String>,
@@ -1044,58 +797,6 @@ thread_local! {
     static SUPERVISOR: RefCell<Option<Supervisor>> = const { RefCell::new(None) };
 }
 
-/// Launcher palette, resolved from the editor theme setting
-/// (system = follow Windows). The launcher follows the same mode
-/// as the editor, so flipping the Editor theme chip recolors
-/// the launcher live.
-#[derive(Debug, Clone, Copy)]
-struct CanvasPalette {
-    bg: Color,
-    panel: Color,
-    panel_sel: Color,
-    orange: Color,
-    text: Color,
-    muted: Color,
-    dark_text: Color,
-    teal: Color,
-    slate: Color,
-}
-
-fn launcher_palette(dark: bool) -> CanvasPalette {
-    if dark {
-        CanvasPalette {
-            bg: Color::new(15, 23, 34, 255),
-            panel: Color::new(30, 41, 59, 255),
-            panel_sel: Color::new(44, 58, 82, 255),
-            orange: Color::new(249, 115, 22, 255),
-            text: Color::new(226, 232, 240, 255),
-            muted: Color::new(148, 163, 184, 255),
-            dark_text: Color::new(15, 23, 34, 255),
-            teal: Color::new(20, 184, 166, 255),
-            slate: Color::new(51, 65, 85, 255),
-        }
-    } else {
-        CanvasPalette {
-            bg: Color::new(248, 250, 252, 255),
-            panel: Color::new(255, 255, 255, 255),
-            panel_sel: Color::new(226, 232, 240, 255),
-            orange: Color::new(249, 115, 22, 255),
-            text: Color::new(15, 23, 34, 255),
-            muted: Color::new(100, 116, 139, 255),
-            dark_text: Color::new(255, 255, 255, 255),
-            teal: Color::new(13, 148, 136, 255),
-            slate: Color::new(203, 213, 225, 255),
-        }
-    }
-}
-
-const ROW_Y0: f32 = 118.0;
-const ROW_H: f32 = 58.0;
-
-/// The engine capabilities, in launcher-toggle order. Names must match
-/// engine-script's require_permission capability strings. The toggles
-/// (data/<experience>/permissions.json) are the single permission store:
-/// a capability runs only while its toggle is on for that experience.
 const CAPABILITIES: [(&str, &str); 20] = [
     ("battery", "Battery"),
     ("volume", "Volume"),
@@ -1667,7 +1368,6 @@ impl Supervisor {
                 self.status = format!("could not save size limit for {}", entry_data.name)
             }
         }
-        self.dirty = true;
     }
 
     fn toggle_permission(&mut self, entry: usize, cap_index: usize) {
@@ -1688,7 +1388,6 @@ impl Supervisor {
                 ),
                 None => format!("could not save permission toggle for {}", entry_data.name),
             };
-            self.dirty = true;
             return;
         }
         let mut toggles = self.load_toggles(&entry_data.name);
@@ -1708,7 +1407,6 @@ impl Supervisor {
             ),
             None => format!("could not save permission toggle for {}", entry_data.name),
         };
-        self.dirty = true;
     }
 
     /// Flip the "write" pseudo-toggle. Only consulted while the
@@ -1735,7 +1433,6 @@ impl Supervisor {
             ),
             None => format!("could not save Write toggle for {}", entry_data.name),
         };
-        self.dirty = true;
     }
 
     /// Flip the per-experience sandbox mode. Turning OFF asks for
@@ -1751,7 +1448,6 @@ impl Supervisor {
         if now_sandboxed {
             if !confirm_sandbox_off() {
                 self.status = "sandbox unchanged".to_string();
-                self.dirty = true;
                 return;
             }
             toggles.retain(|g| g != "sandbox");
@@ -1782,7 +1478,6 @@ impl Supervisor {
                 None => format!("could not save sandbox toggle for {}", entry_data.name),
             };
         }
-        self.dirty = true;
     }
 
     fn append_log(&self, name: &str, line: &str) {
@@ -1879,7 +1574,6 @@ impl Supervisor {
                 self.status = format!("install failed: {e}");
             }
         }
-        self.dirty = true;
     }
 
     fn install(&self, path: &Path) -> Result<PathBuf, String> {
@@ -1910,7 +1604,6 @@ impl Supervisor {
         let name = experience_name(&path);
         if self.running_by_name(&name).is_some() {
             self.status = format!("{name} is already running");
-            self.dirty = true;
             return;
         }
         self.counter += 1;
@@ -1946,13 +1639,11 @@ impl Supervisor {
         };
         let Some(server_handle) = make_server(&pipe_name) else {
             self.status = format!("could not start {name}: pipe creation failed");
-            self.dirty = true;
             return;
         };
         let Some(down_handle) = make_server(&down_pipe_name) else {
             close_handle_usize(server_handle);
             self.status = format!("could not start {name}: pipe creation failed");
-            self.dirty = true;
             return;
         };
         // Accept the child's down-pipe connection whenever it arrives
@@ -2063,7 +1754,6 @@ impl Supervisor {
             );
             self.status =
                 format!("could not start {name}: sandbox spawn failed and fail-closed is ON");
-            self.dirty = true;
             close_handle_usize(server_handle);
             close_handle_usize(down_handle);
             return;
@@ -2081,7 +1771,6 @@ impl Supervisor {
                 Ok(child) => child,
                 Err(e) => {
                     self.status = format!("could not start {name}: {e}");
-                    self.dirty = true;
                     close_handle_usize(server_handle);
                     close_handle_usize(down_handle);
                     return;
@@ -2230,7 +1919,6 @@ impl Supervisor {
         } else {
             format!("{name} starting...")
         };
-        self.dirty = true;
     }
 
     fn stop(&mut self, name: &str) {
@@ -2261,7 +1949,6 @@ impl Supervisor {
             running.proc.close();
             close_handle_usize(running.pipe_handle);
             self.status = format!("{name} stopped");
-            self.dirty = true;
         }
     }
 
@@ -2279,7 +1966,6 @@ impl Supervisor {
     fn open_editor(&mut self, path: PathBuf) {
         if self.open_editors.contains(&path) {
             self.status = "editor already open for this experience".to_string();
-            self.dirty = true;
             return;
         }
         let launcher_hwnd = self
@@ -2300,7 +1986,6 @@ impl Supervisor {
         let prefer_web = self.settings.wants_webview2_editor();
         std::thread::spawn(move || editor_thread(path, launcher_hwnd, data_root, prefer_web));
         self.status = "editor opening...".to_string();
-        self.dirty = true;
     }
 
     fn create_experience(&mut self) {
@@ -2327,13 +2012,11 @@ impl Supervisor {
                 self.status = format!("could not create experience: {e}");
             }
         }
-        self.dirty = true;
     }
 
     fn delete_selected(&mut self) {
         let Some(selected) = self.selected else {
             self.status = "select an experience first".to_string();
-            self.dirty = true;
             return;
         };
         let Some(entry) = self.entries.get(selected).cloned() else {
@@ -2341,13 +2024,11 @@ impl Supervisor {
         };
         if self.running_by_name(&entry.name).is_some() {
             self.status = format!("{} is running — stop it before deleting", entry.name);
-            self.dirty = true;
             return;
         }
         if self.delete_armed.as_deref() != Some(entry.name.as_str()) {
             self.delete_armed = Some(entry.name.clone());
             self.status = format!("Delete {}? Click Delete again to confirm", entry.name);
-            self.dirty = true;
             return;
         }
         let result = if entry.path.is_dir() {
@@ -2367,18 +2048,12 @@ impl Supervisor {
                 self.status = format!("delete failed: {e}");
             }
         }
-        self.dirty = true;
     }
 
     fn run_pasted(&mut self, save_as: bool) {
-        let text = if self.paste_hwnd != 0 {
-            read_edit_text(self.paste_hwnd)
-        } else {
-            self.paste_override.clone()
-        };
+        let text = self.paste_override.clone();
         if text.trim().is_empty() {
             self.status = "paste JavaScript in the box first".to_string();
-            self.dirty = true;
             return;
         }
         if save_as {
@@ -2411,51 +2086,15 @@ impl Supervisor {
                 .and_then(|_| std::fs::write(&file, &text))
             {
                 self.status = format!("could not stage pasted script: {e}");
-                self.dirty = true;
                 return;
             }
             self.status = "running pasted JavaScript".to_string();
             self.launch(file);
             return;
         }
-        self.dirty = true;
-    }
-
-    fn toggle_launcher_visible(&mut self) {
-        let Some(launcher) = self.launcher else { return };
-        self.launcher_visible = !self.launcher_visible;
-        let _ = engine_win::set_visible(launcher, self.launcher_visible);
-        self.dirty = true;
-    }
-
-    /// WM_CLOSE veto for the launcher: hide instead of exiting, so running
-    /// experiences (and their heartbeats) continue. Reopen via tray icon
-    /// click or Ctrl+Alt+Space; exit for real from the tray right-click.
-    fn on_launcher_close(&mut self, id: WindowId) -> bool {
-        if Some(id) == self.launcher {
-            let _ = engine_win::set_visible(id, false);
-            self.launcher_visible = false;
-            self.status = "FluidOS hidden — tray icon or Ctrl+Alt+Space to reopen".to_string();
-            self.dirty = true;
-            true
-        } else {
-            false
-        }
     }
 
     fn on_tick(&mut self) {
-        let mut changed = false;
-        // Poll the native search box; a changed query resets scrolling.
-        let searched = if self.search_hwnd != 0 {
-            read_edit_text(self.search_hwnd)
-        } else {
-            self.query.clone()
-        };
-        if searched != self.query {
-            self.query = searched;
-            self.scroll = 0;
-            changed = true;
-        }
         while let Ok(event) = self.rx.try_recv() {
             match event {
                 ChildEvent::Pong(name) => {
@@ -2467,7 +2106,6 @@ impl Supervisor {
                 ChildEvent::Log(name, line) => {
                     self.append_log(&name, &line);
                     self.status = format!("{name}: {line}");
-                    changed = true;
                 }
                 ChildEvent::Stats(name, frame_ms, fps, js_last, js_max) => {
                     if let Some(index) = self.running_by_name(&name) {
@@ -2485,7 +2123,6 @@ impl Supervisor {
                         if !self.running[index].headless {
                             self.running[index].headless = true;
                             tracing::info!(experience = %name, "runtime staying alive headless");
-                            changed = true;
                         }
                     }
                 }
@@ -2517,7 +2154,6 @@ impl Supervisor {
                     "terminated".to_string()
                 };
                 self.status = format!("{name} exited ({code_text})");
-                changed = true;
             } else {
                 let stale_for = self.running[i].last_pong.elapsed();
                 if stale_for > Duration::from_secs(30) {
@@ -2528,7 +2164,6 @@ impl Supervisor {
                         "{} is not responding — will be killed if it stays stuck",
                         self.running[i].name
                     );
-                    changed = true;
                 }
                 i += 1;
             }
@@ -2556,14 +2191,8 @@ impl Supervisor {
             self.append_log(&name, "supervisor: killed (no heartbeat for 30s)");
             self.stop(&name);
             self.status = format!("killed {name} (not responding)");
-            changed = true;
         }
         if self.sample_profiles() {
-            changed = true;
-        }
-        if changed || self.dirty {
-            self.draw();
-            self.dirty = false;
         }
     }
 
@@ -2848,1134 +2477,6 @@ impl Supervisor {
         }
     }
 
-    fn on_event(&mut self, ev: UiEvent) {
-        if Some(ev.window_id) != self.launcher {
-            return;
-        }
-        match ev.kind {
-            UiEventKind::MouseDown => {
-                let (x, y) = (ev.x as f32, ev.y as f32);
-                let mut action: Option<(usize, HitAction)> = None;
-                for hit in &self.hits {
-                    if x >= hit.x && x < hit.x + hit.w && y >= hit.y && y < hit.y + hit.h {
-                        action = Some((hit.entry, hit.action));
-                        break;
-                    }
-                }
-                if let Some((entry, what)) = action {
-                    if entry < self.entries.len() {
-                        if self.selected != Some(entry) {
-                            self.delete_armed = None;
-                        }
-                        self.selected = Some(entry);
-                    }
-                    match what {
-                        HitAction::ToggleRun => self.toggle_entry(entry),
-                        HitAction::Permission(cap) => self.toggle_permission(entry, cap),
-                        HitAction::ToggleShowAllCaps => {
-                            self.show_all_caps = !self.show_all_caps;
-                            self.panel_scroll = 0;
-                            self.dirty = true;
-                        }
-                        HitAction::CycleExpFetchCap => self.cycle_exp_limit(entry, 0),
-                        HitAction::CycleExpDownloadCap => self.cycle_exp_limit(entry, 1),
-                        HitAction::CycleExpStreamCap => self.cycle_exp_limit(entry, 2),
-                        HitAction::CycleExpCpuCap => self.cycle_exp_limit(entry, 3),
-                        HitAction::CycleExpDiskCap => self.cycle_exp_limit(entry, 4),
-                        HitAction::ToggleSandbox => self.toggle_sandbox(entry),
-                        HitAction::ToggleWrite => self.toggle_write(entry),
-                        HitAction::Edit => {
-                            if let Some(entry_data) = self.entries.get(entry).cloned() {
-                                if entry_data.path.is_dir() {
-                                    self.open_editor(entry_data.path.clone());
-                                } else {
-                                    self.status =
-                                        "editor works on experience folders; this is a single .js file".to_string();
-                                    self.dirty = true;
-                                }
-                            }
-                        }
-                        HitAction::Refresh => {
-                            self.entries = scan_entries(&self.experiences_dir);
-                            if let Some(selected) = self.selected {
-                                if selected >= self.entries.len() {
-                                    self.selected = None;
-                                }
-                            }
-                            self.scroll = 0;
-                            self.delete_armed = None;
-                            self.status =
-                                format!("found {} experience(s)", self.entries.len());
-                            self.dirty = true;
-                        }
-                        HitAction::NewExp => self.create_experience(),
-                        HitAction::DeleteExp => self.delete_selected(),
-                        HitAction::ScrollUp => {
-                            self.scroll = self.scroll.saturating_sub(1);
-                            self.dirty = true;
-                        }
-                        HitAction::ScrollDown => {
-                            self.scroll += 1;
-                            self.dirty = true;
-                        }
-                        HitAction::PanelScrollUp => {
-                            self.panel_scroll = self.panel_scroll.saturating_sub(1);
-                            self.dirty = true;
-                        }
-                        HitAction::PanelScrollDown => {
-                            self.panel_scroll += 1;
-                            self.dirty = true;
-                        }
-                        HitAction::SettingsScrollUp => {
-                            self.settings_scroll = self.settings_scroll.saturating_sub(1);
-                            self.dirty = true;
-                        }
-                        HitAction::SettingsScrollDown => {
-                            self.settings_scroll += 1;
-                            self.dirty = true;
-                        }
-                        HitAction::PasteRun => self.run_pasted(false),
-                        HitAction::SaveAsPaste => self.run_pasted(true),
-                        HitAction::ToggleStartup => self.toggle_startup(entry),
-                        HitAction::OpenSettings => self.set_view(ViewMode::Settings),
-                        HitAction::CloseSettings => self.set_view(ViewMode::Launcher),
-                        HitAction::ToggleAutostart => self.set_autostart_toggle(),
-                        HitAction::CycleLanguage => {
-                            self.settings.language = if self.settings.language == "auto" {
-                                "en".to_string()
-                            } else {
-                                "auto".to_string()
-                            };
-                            let effective = resolve_language(
-                                &self.settings.language,
-                                unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() },
-                            );
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "language: {} (effective: {effective}; English only today)",
-                                    self.settings.language
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleRender => {
-                            self.settings.render_backend = if self.settings.wants_dcomp() {
-                                "hwnd".to_string()
-                            } else {
-                                "dcomp".to_string()
-                            };
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "render backend: {} (applies to experiences launched afterwards)",
-                                    self.settings.render_backend
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleSandbox => {
-                            self.settings.sandbox = if self.settings.wants_restricted_sandbox() {
-                                "job".to_string()
-                            } else {
-                                "restricted".to_string()
-                            };
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "sandbox: {} (applies to experiences launched afterwards)",
-                                    self.settings.sandbox
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleEditor => {
-                            self.settings.editor = if self.settings.wants_webview2_editor() {
-                                "richedit".to_string()
-                            } else {
-                                "webview2".to_string()
-                            };
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "editor: {} (applies to editors opened afterwards)",
-                                    self.settings.editor
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleTheme => {
-                            self.settings.theme =
-                                match self.settings.theme_mode() {
-                                    "dark" => "light".to_string(),
-                                    "light" => "system".to_string(),
-                                    _ => "dark".to_string(),
-                                };
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "theme: {} (applied live to open editors)",
-                                    self.settings.theme
-                                );
-                            }
-                            push_theme_to_editors(self.settings.theme_mode());
-                            self.theme_dirty = true;
-                            self.dirty = true;
-                        }
-                        HitAction::CycleFetchCap => {
-                            self.settings.fetch_mb =
-                                next_ladder(self.settings.fetch_mb, &FETCH_MB_LADDER);
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "max fetch (memory): {} (per-experience caps clamp to this)",
-                                    fmt_mb(self.settings.fetch_mb),
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleDownloadCap => {
-                            self.settings.download_mb =
-                                next_ladder(self.settings.download_mb, &DOWNLOAD_MB_LADDER);
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "max download (disk): {} (per-experience caps clamp to this)",
-                                    fmt_mb(self.settings.download_mb),
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleStreamCap => {
-                            self.settings.stream_mb =
-                                next_ladder(self.settings.stream_mb, &DOWNLOAD_MB_LADDER);
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "max stream total: {} (per-experience caps clamp to this)",
-                                    fmt_mb(self.settings.stream_mb),
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleCpuCap => {
-                            self.settings.cpu_limit =
-                                next_ladder(self.settings.cpu_limit, &CPU_X100_LADDER);
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "max CPU per experience: {} (per-experience caps clamp to this)",
-                                    fmt_cores(self.settings.cpu_limit),
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::CycleDiskCap => {
-                            self.settings.disk_limit_mb =
-                                next_ladder(self.settings.disk_limit_mb, &DISK_MB_LADDER);
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "max disk data per experience: {} (per-experience caps clamp to this)",
-                                    fmt_mb(self.settings.disk_limit_mb),
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::ToggleFailClosed => {
-                            self.settings.sandbox_fail_closed =
-                                !self.settings.sandbox_fail_closed;
-                            if self.persist_settings() {
-                                self.status = format!(
-                                    "sandbox fail-closed: {} (failed sandbox spawns refuse to launch instead of falling back)",
-                                    if self.settings.sandbox_fail_closed {
-                                        "ON"
-                                    } else {
-                                        "OFF"
-                                    },
-                                );
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::SaveSettings => {
-                            let text = read_edit_text(self.settings_edit_hwnd).trim().to_string();
-                            self.settings.data_dir_override =
-                                if text.is_empty() { None } else { Some(text) };
-                            if self.persist_settings() {
-                                self.status =
-                                    "settings saved — restart FluidOS to apply a changed data folder".to_string();
-                            }
-                            self.dirty = true;
-                        }
-                        HitAction::ExportDiagnostics => {
-                            self.capture_diagnostics("manual-export", None)
-                        }
-                        HitAction::ExportLogTail => self.export_log_tail(),
-                    }
-                } else if let Some(entry) = self.row_at(y) {
-                    self.selected = Some(entry);
-                    self.delete_armed = None;
-                    self.dirty = true;
-                }
-            }
-            UiEventKind::MouseDoubleClick => {
-                if let Some(entry) = self.row_at(ev.y as f32) {
-                    self.selected = Some(entry);
-                    self.toggle_entry(entry);
-                }
-            }
-            UiEventKind::AppMessage => {
-                if ev.key_code == APP_CODE_EDITOR_RUN {
-                    if let Some(path) = PENDING_EDITOR_RUN.lock().unwrap().take() {
-                        let name = experience_name(&path);
-                        if self.running_by_name(&name).is_some() {
-                            self.stop(&name);
-                        }
-                        self.launch(path);
-                    }
-                } else if ev.key_code == APP_CODE_EDITOR_CLOSED {
-                    if let Some(path) = PENDING_EDITOR_CLOSED.lock().unwrap().take() {
-                        self.open_editors.retain(|p| p != &path);
-                    }
-                } else if ev.key_code == APP_CODE_THEME {
-                    if let Some(mode) = PENDING_THEME.lock().unwrap().take() {
-                        self.settings.theme = mode;
-                        if self.persist_settings() {
-                            self.status = format!(
-                                "theme: {} (applied live to the open editor)",
-                                self.settings.theme
-                            );
-                        }
-                        self.theme_dirty = true;
-                        push_theme_to_editors(self.settings.theme_mode());
-                        self.dirty = true;
-                    }
-                }
-            }
-            UiEventKind::HotKey => {
-                self.toggle_launcher_visible();
-            }
-            UiEventKind::TrayCallback => {
-                // key_code = mouse message (low word of lparam).
-                match ev.key_code {
-                    0x0202 => self.toggle_launcher_visible(), // WM_LBUTTONUP
-                    0x0205 => {
-                        // WM_RBUTTONUP: popup menu (Open / Exit). Exit is
-                        // the real quit (bypasses the close veto because
-                        // DestroyWindow is called directly).
-                        if let Some(launcher) = self.launcher {
-                            let hwnd = engine_win::hwnd_of(launcher).map(|ptr| {
-                                windows::Win32::Foundation::HWND(ptr as *mut core::ffi::c_void)
-                            });
-                            if let Some(hwnd) = hwnd {
-                                tracing::debug!(visible = self.launcher_visible, "tray menu: right-click received");
-                                match show_tray_menu(hwnd, self.launcher_visible) {
-                                    TRAY_MENU_OPEN => {
-                                        tracing::debug!("tray menu: Open selected");
-                                        if !self.launcher_visible {
-                                            self.toggle_launcher_visible();
-                                        }
-                                    }
-                                    TRAY_MENU_EXIT => {
-                                        tracing::debug!("tray menu: Exit selected");
-                                        if self.tray_added {
-                                            remove_tray_icon(hwnd);
-                                            self.tray_added = false;
-                                        }
-                                        let _ = engine_win::close_window(launcher);
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            UiEventKind::SettingChange => {
-                // Windows light/dark toggled: in System mode the
-                // launcher (palette + title bar) follows live.
-                if self.settings.theme_mode() == "system" {
-                    self.theme_dirty = true;
-                    self.dirty = true;
-                }
-            }
-            _ => {}
-        }
-        if self.dirty {
-            self.draw();
-            self.dirty = false;
-        }
-        if self.theme_dirty {
-            // Caption last, one frame later: the caption repaint is
-            // synchronous while the body just drawn presents async
-            // (DComp commit at vsync). Applying the caption in the same
-            // instant makes the header visibly lead the body by a frame;
-            // a short pause lets the body present first so both land
-            // together.
-            std::thread::sleep(std::time::Duration::from_millis(33));
-            self.apply_launcher_titlebar_theme();
-            self.theme_dirty = false;
-        }
-    }
-
-    fn row_at(&self, y: f32) -> Option<usize> {
-        if y < ROW_Y0 {
-            return None;
-        }
-        let visible_row = ((y - ROW_Y0) / ROW_H) as usize;
-        if visible_row >= 4 {
-            return None;
-        }
-        self.display_indices().get(self.scroll + visible_row).copied()
-    }
-
-    fn draw(&mut self) {
-        let Some(launcher) = self.launcher else { return };
-        self.ensure_selected_visible();
-        self.sync_edit_visibility();
-        let mut commands: Vec<DrawCommand> = Vec::new();
-        let mut hits: Vec<Hit> = Vec::new();
-        let pal = launcher_palette(self.settings.editor_effective_dark(windows_system_dark()));
-        commands.push(DrawCommand::Clear(pal.bg));
-        commands.push(DrawCommand::Text {
-            content: "FluidOS".to_string(),
-            x: 28.0,
-            y: 20.0,
-            width: 400.0,
-            height: 50.0,
-            size: 28.0,
-            color: pal.text,
-        });
-        // Header buttons: Refresh / New / Delete (entry = usize::MAX marks
-        // non-row hits; on_event only selects real entries).
-        let slate = pal.slate;
-        let header_buttons = [
-            ("Settings", 372.0, 82.0, HitAction::OpenSettings, slate),
-            ("Refresh", 468.0, 92.0, HitAction::Refresh, slate),
-            ("New", 568.0, 92.0, HitAction::NewExp, slate),
-            (
-                "Delete",
-                668.0,
-                64.0,
-                HitAction::DeleteExp,
-                if self.delete_armed.is_some() {
-                    pal.orange
-                } else {
-                    slate
-                },
-            ),
-        ];
-        for (label, x, w, action, color) in header_buttons {
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x,
-                y: 14.0,
-                width: w,
-                height: 28.0,
-                radius: 8.0,
-                color,
-            });
-            commands.push(DrawCommand::Text {
-                content: label.to_string(),
-                x: x + 10.0,
-                y: 20.0,
-                width: w - 16.0,
-                height: 20.0,
-                size: 13.0,
-                color: if action == HitAction::DeleteExp
-                    && self.delete_armed.is_some()
-                {
-                    pal.dark_text
-                } else {
-                    pal.text
-                },
-            });
-            hits.push(Hit {
-                entry: usize::MAX,
-                action,
-                x,
-                y: 14.0,
-                w,
-                h: 28.0,
-            });
-        }
-        commands.push(DrawCommand::Text {
-            content: "Search".to_string(),
-            x: 28.0,
-            y: 56.0,
-            width: 60.0,
-            height: 20.0,
-            size: 13.0,
-            color: pal.muted,
-        });
-        commands.push(DrawCommand::Text {
-            content: "Experiences".to_string(),
-            x: 404.0,
-            y: 56.0,
-            width: 400.0,
-            height: 26.0,
-            size: 14.0,
-            color: pal.muted,
-        });
-        // Scroll buttons for the 4-row visible window over the list.
-        for (label, x, action) in [("▲", 700.0, HitAction::ScrollUp), ("▼", 728.0, HitAction::ScrollDown)] {
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x,
-                y: 50.0,
-                width: 26.0,
-                height: 24.0,
-                radius: 6.0,
-                color: slate,
-            });
-            commands.push(DrawCommand::Text {
-                content: label.to_string(),
-                x: x + 7.0,
-                y: 54.0,
-                width: 14.0,
-                height: 18.0,
-                size: 12.0,
-                color: pal.text,
-            });
-            hits.push(Hit {
-                entry: usize::MAX,
-                action,
-                x,
-                y: 50.0,
-                w: 26.0,
-                h: 24.0,
-            });
-        }
-        commands.push(DrawCommand::FillRectangle {
-            x: 28.0,
-            y: 96.0,
-            width: 704.0,
-            height: 2.0,
-            color: pal.orange,
-        });
-
-        if self.view == ViewMode::Settings {
-            self.draw_settings(&mut commands, &mut hits);
-        } else {
-        if self.entries.is_empty() {
-            commands.push(DrawCommand::Text {
-                content: "No experiences yet".to_string(),
-                x: 28.0,
-                y: 150.0,
-                width: 700.0,
-                height: 40.0,
-                size: 20.0,
-                color: pal.text,
-            });
-            commands.push(DrawCommand::Text {
-                content: "Drop an experience folder or a .js file onto this window to launch it.".to_string(),
-                x: 28.0,
-                y: 196.0,
-                width: 700.0,
-                height: 30.0,
-                size: 14.0,
-                color: pal.muted,
-            });
-            commands.push(DrawCommand::Text {
-                content: format!(
-                    "Experiences live in {}",
-                    self.experiences_dir.display()
-                ),
-                x: 28.0,
-                y: 230.0,
-                width: 700.0,
-                height: 30.0,
-                size: 13.0,
-                color: pal.muted,
-            });
-        }
-
-        let display = self.display_indices();
-        let max_scroll = display.len().saturating_sub(1);
-        if self.scroll > max_scroll {
-            self.scroll = max_scroll;
-        }
-        if !self.entries.is_empty() && display.is_empty() {
-            commands.push(DrawCommand::Text {
-                content: "No experiences match the search".to_string(),
-                x: 28.0,
-                y: 150.0,
-                width: 700.0,
-                height: 40.0,
-                size: 20.0,
-                color: pal.text,
-            });
-        }
-
-        let palette = [
-            Color::new(249, 115, 22, 255),
-            Color::new(20, 184, 166, 255),
-            Color::new(96, 150, 250, 255),
-            Color::new(220, 90, 140, 255),
-            Color::new(150, 200, 80, 255),
-            Color::new(250, 200, 60, 255),
-        ];
-        for (visible_row, &index) in display.iter().skip(self.scroll).take(4).enumerate() {
-            let entry = self.entries[index].clone();
-            let y = ROW_Y0 + visible_row as f32 * ROW_H;
-            let selected = self.selected == Some(index);
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x: 24.0,
-                y,
-                width: 712.0,
-                height: 50.0,
-                radius: 10.0,
-                color: if selected { pal.panel_sel } else { pal.panel },
-            });
-            // Icon tile: colored rounded square with the entry's initial.
-            let tile_hash: usize = entry.name.bytes().map(|b| b as usize).sum();
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x: 32.0,
-                y: y + 7.0,
-                width: 36.0,
-                height: 36.0,
-                radius: 8.0,
-                color: palette[tile_hash % palette.len()],
-            });
-            commands.push(DrawCommand::Text {
-                content: entry
-                    .name
-                    .chars()
-                    .next()
-                    .unwrap_or('?')
-                    .to_uppercase()
-                    .to_string(),
-                x: 42.0,
-                y: y + 13.0,
-                width: 16.0,
-                height: 22.0,
-                size: 16.0,
-                color: pal.dark_text,
-            });
-            commands.push(DrawCommand::Text {
-                content: entry.name.clone(),
-                x: 80.0,
-                y: y + 5.0,
-                width: 480.0,
-                height: 30.0,
-                size: 17.0,
-                color: pal.text,
-            });
-            let running_index = self.running_by_name(&entry.name);
-            let (status_text, status_color) = match running_index {
-                Some(ri) => {
-                    let r = &self.running[ri];
-                    let sandbox_tag = if r.sandboxed { " · sandbox" } else { "" };
-                    let headless_tag = if r.headless { " · headless" } else { "" };
-                    if self.running[ri].last_pong.elapsed() > Duration::from_secs(12) {
-                        ("Running — not responding".to_string(), pal.orange)
-                    } else {
-                        (
-                            format!(
-                                "Running · CPU {:.0}% · {} MB{}{}",
-                                r.cpu_percent,
-                                r.mem_working_bytes / (1024 * 1024),
-                                sandbox_tag,
-                                headless_tag
-                            ),
-                            pal.teal,
-                        )
-                    }
-                }
-                None => ("Stopped".to_string(), pal.muted),
-            };
-            commands.push(DrawCommand::Text {
-                content: status_text,
-                x: 80.0,
-                y: y + 31.0,
-                width: 480.0,
-                height: 22.0,
-                size: 12.0,
-                color: status_color,
-            });
-            let (button_label, button_color, button_text) = if running_index.is_some() {
-                ("Stop", Color::new(69, 26, 3, 255), pal.orange)
-            } else {
-                ("Launch", pal.orange, pal.dark_text)
-            };
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x: 548.0,
-                y: y + 9.0,
-                width: 84.0,
-                height: 32.0,
-                radius: 8.0,
-                color: button_color,
-            });
-            commands.push(DrawCommand::Text {
-                content: button_label.to_string(),
-                x: 566.0,
-                y: y + 15.0,
-                width: 60.0,
-                height: 24.0,
-                size: 13.0,
-                color: button_text,
-            });
-            hits.push(Hit {
-                entry: index,
-                action: HitAction::ToggleRun,
-                x: 548.0,
-                y: y + 9.0,
-                w: 84.0,
-                h: 32.0,
-            });
-            if entry.path.is_dir() {
-                commands.push(DrawCommand::FillRoundedRectangle {
-                    x: 644.0,
-                    y: y + 9.0,
-                    width: 84.0,
-                    height: 32.0,
-                    radius: 8.0,
-                    color: pal.slate,
-                });
-                commands.push(DrawCommand::Text {
-                    content: "Edit".to_string(),
-                    x: 672.0,
-                    y: y + 15.0,
-                    width: 40.0,
-                    height: 24.0,
-                    size: 13.0,
-                    color: pal.text,
-                });
-                hits.push(Hit {
-                    entry: index,
-                    action: HitAction::Edit,
-                    x: 644.0,
-                    y: y + 9.0,
-                    w: 84.0,
-                    h: 32.0,
-                });
-            }
-        }
-
-        // Launch-at-startup mark + profiling line for the selected
-        // experience. Profiling lives in the launcher + logs only —
-        // never as an overlay on experience windows.
-        if let Some(selected_index) = self.selected {
-            if let Some(entry) = self.entries.get(selected_index).cloned() {
-                let marked = self.startup_names.iter().any(|n| n == &entry.name);
-                commands.push(DrawCommand::FillRoundedRectangle {
-                    x: 24.0,
-                    y: 356.0,
-                    width: 230.0,
-                    height: 28.0,
-                    radius: 8.0,
-                    color: if marked {
-                        pal.teal
-                    } else {
-                        pal.slate
-                    },
-                });
-                commands.push(DrawCommand::Text {
-                    content: format!(
-                        "{}: {}",
-                        ui_string("startup.toggle", "en"),
-                        if marked { "ON" } else { "OFF" }
-                    ),
-                    x: 36.0,
-                    y: 361.0,
-                    width: 210.0,
-                    height: 20.0,
-                    size: 13.0,
-                    color: if marked { pal.dark_text } else { pal.text },
-                });
-                hits.push(Hit {
-                    entry: selected_index,
-                    action: HitAction::ToggleStartup,
-                    x: 24.0,
-                    y: 356.0,
-                    w: 230.0,
-                    h: 28.0,
-                });
-
-                let profile_text = match self.running_by_name(&entry.name) {
-                    Some(ri) => {
-                        let r = &self.running[ri];
-                        format!(
-                            "CPU {:.0}% (1 core=100%) · MEM {} MB work / {} MB priv · frame {:.1} ms · {:.0} fps · JS {:.1}/{:.1} ms",
-                            r.cpu_percent,
-                            r.mem_working_bytes / (1024 * 1024),
-                            r.mem_private_bytes / (1024 * 1024),
-                            r.frame_ms,
-                            r.fps,
-                            r.js_last_ms,
-                            r.js_max_ms
-                        )
-                    }
-                    None => "not running — no profile".to_string(),
-                };
-                commands.push(DrawCommand::Text {
-                    content: profile_text,
-                    x: 266.0,
-                    y: 361.0,
-                    width: 466.0,
-                    height: 20.0,
-                    size: 12.0,
-                    color: pal.muted,
-                });
-            }
-        }
-
-        // Permission toggles for the selected experience: one chip per
-        // capability, teal = on. Clicking a chip flips that experience's
-        // toggle and persists it immediately.
-        if let Some(selected_index) = self.selected {
-            if let Some(entry) = self.entries.get(selected_index).cloned() {
-                let toggles = self.load_toggles(&entry.name);
-                commands.push(DrawCommand::Text {
-                    content: format!("Permissions - {}", entry.name),
-                    x: 24.0,
-                    y: 398.0,
-                    width: 470.0,
-                    height: 24.0,
-                    size: 14.0,
-                    color: pal.muted,
-                });
-                let cols = if CAPABILITIES.len() > 12 { 6 } else { 4 };
-                let chip_pitch = if cols == 6 { 112.0 } else { 168.0 };
-                let chip_w = if cols == 6 { 104.0 } else { 160.0 };
-                // Scan-filter: by default only the chips this entry's
-                // code actually requests are shown (Sandbox stays in the
-                // header row); the toggle reveals all 19 as the fallback
-                // for dynamically-dispatched APIs the scan can't see.
-                let requested = self.requested_capabilities(&entry);
-                let filtering = !self.show_all_caps;
-                // The chips grid scrolls like the experience list:
-                // 3 rows visible in the band above the limit chips,
-                // so "Show all" (19 caps) can never run into them.
-                let total_rows = CAPABILITIES
-                    .iter()
-                    .filter(|(cap, _)| !filtering || requested.iter().any(|r| r == *cap))
-                    .count()
-                    .div_ceil(cols);
-                if self.panel_scroll_entry != selected_index {
-                    self.panel_scroll = 0;
-                    self.panel_scroll_entry = selected_index;
-                }
-                let max_panel_scroll = total_rows.saturating_sub(3);
-                if self.panel_scroll > max_panel_scroll {
-                    self.panel_scroll = max_panel_scroll;
-                }
-                commands.push(DrawCommand::FillRoundedRectangle {
-                    x: 330.0,
-                    y: 396.0,
-                    width: 166.0,
-                    height: 24.0,
-                    radius: 8.0,
-                    color: pal.slate,
-                });
-                commands.push(DrawCommand::Text {
-                    content: if filtering {
-                        "Show all chips".to_string()
-                    } else {
-                        "Requested only".to_string()
-                    },
-                    x: 342.0,
-                    y: 401.0,
-                    width: 150.0,
-                    height: 18.0,
-                    size: 12.0,
-                    color: pal.text,
-                });
-                hits.push(Hit {
-                    entry: selected_index,
-                    action: HitAction::ToggleShowAllCaps,
-                    x: 330.0,
-                    y: 396.0,
-                    w: 166.0,
-                    h: 24.0,
-                });
-                let mut disp_index = 0usize;
-                for (cap_index, (capability, label)) in CAPABILITIES.iter().enumerate() {
-                    if filtering && !requested.iter().any(|r| r == *capability) {
-                        continue;
-                    }
-                    let col = (disp_index % cols) as f32;
-                    let row = disp_index / cols;
-                    disp_index += 1;
-                    if row < self.panel_scroll || row >= self.panel_scroll + 3 {
-                        continue;
-                    }
-                    let x = 24.0 + col * chip_pitch;
-                    let y = 424.0 + (row - self.panel_scroll) as f32 * 33.0;
-                    let on = if *capability == "headless" {
-                        self.headless_effective_host(&entry)
-                    } else {
-                        toggles.iter().any(|g| g == capability)
-                    };
-                    commands.push(DrawCommand::FillRoundedRectangle {
-                        x,
-                        y,
-                        width: chip_w,
-                        height: 28.0,
-                        radius: 8.0,
-                        color: if on {
-                            pal.teal
-                        } else {
-                            pal.slate
-                        },
-                    });
-                    commands.push(DrawCommand::Text {
-                        content: format!("{} {}", label, if on { "ON" } else { "OFF" }),
-                        x: x + 12.0,
-                        y: y + 5.0,
-                        width: chip_w - 16.0,
-                        height: 20.0,
-                        size: 13.0,
-                        color: if on { pal.dark_text } else { pal.text },
-                    });
-                    hits.push(Hit {
-                        entry: selected_index,
-                        action: HitAction::Permission(cap_index),
-                        x,
-                        y,
-                        w: chip_w,
-                        h: 28.0,
-                    });
-                }
-                // Scroll gutter for the chips band (right edge, clear
-                // of the grid which now ends at x=688).
-                for (label, y, action) in [
-                    ("▲", 424.0, HitAction::PanelScrollUp),
-                    ("▼", 457.0, HitAction::PanelScrollDown),
-                ] {
-                    commands.push(DrawCommand::FillRoundedRectangle {
-                        x: 704.0,
-                        y,
-                        width: 32.0,
-                        height: 28.0,
-                        radius: 8.0,
-                        color: pal.slate,
-                    });
-                    commands.push(DrawCommand::Text {
-                        content: label.to_string(),
-                        x: 713.0,
-                        y: y + 5.0,
-                        width: 14.0,
-                        height: 18.0,
-                        size: 12.0,
-                        color: pal.text,
-                    });
-                    hits.push(Hit {
-                        entry: selected_index,
-                        action,
-                        x: 704.0,
-                        y,
-                        w: 32.0,
-                        h: 28.0,
-                    });
-                }
-                // Network size-limit chips (per-experience caps;
-                // the runtime clamps them to the global ceilings).
-                {
-                    let (lf, ld, ls, lc, lk) = self.load_limits(&entry.name);
-                    let limit_chips = [
-                        (
-                            format!("Fetch mem: {}", fmt_mb(lf.unwrap_or(10))),
-                            HitAction::CycleExpFetchCap,
-                            24.0,
-                            225.0,
-                        ),
-                        (
-                            format!("Download: {}", fmt_mb(ld.unwrap_or(1024))),
-                            HitAction::CycleExpDownloadCap,
-                            257.0,
-                            225.0,
-                        ),
-                        (
-                            format!("Stream total: {}", fmt_mb(ls.unwrap_or(1024))),
-                            HitAction::CycleExpStreamCap,
-                            490.0,
-                            246.0,
-                        ),
-                    ];
-                    for (label, action, x, w) in limit_chips {
-                        commands.push(DrawCommand::FillRoundedRectangle {
-                            x,
-                            y: 522.0,
-                            width: w,
-                            height: 28.0,
-                            radius: 8.0,
-                            color: pal.slate,
-                        });
-                        commands.push(DrawCommand::Text {
-                            content: label,
-                            x: x + 12.0,
-                            y: 527.0,
-                            width: w - 16.0,
-                            height: 20.0,
-                            size: 13.0,
-                            color: pal.text,
-                        });
-                        hits.push(Hit {
-                            entry: selected_index,
-                            action,
-                            x,
-                            y: 522.0,
-                            w,
-                            h: 28.0,
-                        });
-                    }
-                }
-                // CPU / disk quota chips (per-experience presets;
-                // clamped by the global ceilings in Settings).
-                {
-                    let (_, _, _, lc, lk) = self.load_limits(&entry.name);
-                    let quota_chips = [
-                        (
-                            format!("CPU: {}", fmt_cores(lc.unwrap_or(200))),
-                            HitAction::CycleExpCpuCap,
-                            24.0,
-                            225.0,
-                        ),
-                        (
-                            format!("Disk data: {}", fmt_mb(lk.unwrap_or(256))),
-                            HitAction::CycleExpDiskCap,
-                            257.0,
-                            225.0,
-                        ),
-                    ];
-                    for (label, action, x, w) in quota_chips {
-                        commands.push(DrawCommand::FillRoundedRectangle {
-                            x,
-                            y: 554.0,
-                            width: w,
-                            height: 28.0,
-                            radius: 8.0,
-                            color: pal.slate,
-                        });
-                        commands.push(DrawCommand::Text {
-                            content: label,
-                            x: x + 12.0,
-                            y: 559.0,
-                            width: w - 16.0,
-                            height: 20.0,
-                            size: 13.0,
-                            color: pal.text,
-                        });
-                        hits.push(Hit {
-                            entry: selected_index,
-                            action,
-                            x,
-                            y: 554.0,
-                            w,
-                            h: 28.0,
-                        });
-                    }
-                }
-                // Sandbox + Write chips on the permissions header row.
-                // Sandbox OFF = next launch runs unsandboxed (full token,
-                // shown red); Write gates file/registry writes while the
-                // sandbox is off (default off). The Write pill only
-                // exists while the sandbox is off — sandboxed, writes
-                // are confined by the sandbox itself and the toggle
-                // would be inert. Neither changes any capability toggle.
-                let sandbox_on =
-                    effective_sandboxed(&toggles, self.settings.wants_restricted_sandbox());
-                let write_on = toggles.iter().any(|g| g == "write");
-                let mut pills = vec![("Sandbox", sandbox_on, HitAction::ToggleSandbox, 506.0)];
-                if !sandbox_on {
-                    pills.push(("Write files", write_on, HitAction::ToggleWrite, 624.0));
-                }
-                for (label, on, action, x) in pills {
-                    let fill = if on {
-                        pal.teal
-                    } else if matches!(action, HitAction::ToggleSandbox) {
-                        Color::new(185, 28, 28, 255)
-                    } else {
-                        pal.slate
-                    };
-                    commands.push(DrawCommand::FillRoundedRectangle {
-                        x,
-                        y: 394.0,
-                        width: 110.0,
-                        height: 26.0,
-                        radius: 8.0,
-                        color: fill,
-                    });
-                    commands.push(DrawCommand::Text {
-                        content: format!("{} {}", label, if on { "ON" } else { "OFF" }),
-                        x: x + 10.0,
-                        y: 399.0,
-                        width: 94.0,
-                        height: 18.0,
-                        size: 12.0,
-                        color: if on { pal.dark_text } else { pal.text },
-                    });
-                    hits.push(Hit {
-                        entry: selected_index,
-                        action,
-                        x,
-                        y: 394.0,
-                        w: 110.0,
-                        h: 26.0,
-                    });
-                }
-            }
-        }
-
-        // Pasted-JS row: native EDIT at (24,606); Save-as uses the search
-        // box text as the experience name.
-        commands.push(DrawCommand::Text {
-            content: "Pasted JavaScript — Run executes it; Save as installs it under the search-box name:"
-                .to_string(),
-            x: 24.0,
-            y: 586.0,
-            width: 712.0,
-            height: 20.0,
-            size: 12.0,
-            color: pal.muted,
-        });
-        for (label, x, action) in [
-            ("Run", 552.0, HitAction::PasteRun),
-            ("Save as", 644.0, HitAction::SaveAsPaste),
-        ] {
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x,
-                y: 634.0,
-                width: 84.0,
-                height: 24.0,
-                radius: 8.0,
-                color: pal.orange,
-            });
-            commands.push(DrawCommand::Text {
-                content: label.to_string(),
-                x: x + 10.0,
-                y: 638.0,
-                width: 64.0,
-                height: 18.0,
-                size: 12.0,
-                color: pal.dark_text,
-            });
-            hits.push(Hit {
-                entry: usize::MAX,
-                action,
-                x,
-                y: 634.0,
-                w: 84.0,
-                h: 24.0,
-            });
-        }
-        } // end launcher view
-
-        commands.push(DrawCommand::Text {
-            content: self.status.clone(),
-            x: 24.0,
-            y: 672.0,
-            width: 712.0,
-            height: 24.0,
-            size: 12.0,
-            color: pal.muted,
-        });
-        commands.push(DrawCommand::Text {
-            content: "Drop installs an experience. Ctrl+Alt+Space toggles this window; closing hides to the tray."
-                .to_string(),
-            x: 24.0,
-            y: 696.0,
-            width: 712.0,
-            height: 24.0,
-            size: 12.0,
-            color: pal.muted,
-        });
-
-        self.hits = hits;
-        for command in commands {
-            let _ = engine_win::queue_command(launcher, command);
-        }
-    }
 }
 
 impl Supervisor {
@@ -3996,68 +2497,6 @@ impl Supervisor {
 
     /// Repaint the launcher title bar for the effective theme
     /// (DWM immersive dark mode follows theme / Windows).
-    fn apply_launcher_titlebar_theme(&self) {
-        if let Some(hwnd) = self.launcher.and_then(engine_win::hwnd_of) {
-            let dark = self
-                .settings
-                .editor_effective_dark(windows_system_dark());
-            apply_titlebar_theme(
-                windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void),
-                dark,
-            );
-        }
-    }
-
-    fn set_view(&mut self, view: ViewMode) {
-        self.view = view;
-        if view == ViewMode::Settings && self.settings_edit_hwnd != 0 {
-            // Prefill with the stored override or the effective root.
-            use windows::Win32::Foundation::HWND;
-            use windows::Win32::UI::WindowsAndMessaging::SetWindowTextW;
-            let text = self
-                .settings
-                .data_dir_override
-                .clone()
-                .unwrap_or_else(|| self.data_root.to_string_lossy().into_owned());
-            let wide_text = wide(&text);
-            unsafe {
-                let _ = SetWindowTextW(
-                    HWND(self.settings_edit_hwnd as *mut core::ffi::c_void),
-                    windows_core::PCWSTR(wide_text.as_ptr()),
-                );
-            }
-        }
-        self.dirty = true;
-    }
-
-    /// Show/hide the native EDIT children to match the current view
-    /// (settings data-folder field vs launcher paste box). Called
-    /// from draw() on the UI thread.
-    fn sync_edit_visibility(&mut self) {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOW};
-        let want_settings = self.view == ViewMode::Settings;
-        if self.settings_edit_hwnd != 0 && self.settings_edit_shown != want_settings {
-            unsafe {
-                let _ = ShowWindow(
-                    HWND(self.settings_edit_hwnd as *mut core::ffi::c_void),
-                    if want_settings { SW_SHOW } else { SW_HIDE },
-                );
-            }
-            self.settings_edit_shown = want_settings;
-        }
-        let want_paste = !want_settings;
-        if self.paste_hwnd != 0 && self.paste_edit_shown != want_paste {
-            unsafe {
-                let _ = ShowWindow(
-                    HWND(self.paste_hwnd as *mut core::ffi::c_void),
-                    if want_paste { SW_SHOW } else { SW_HIDE },
-                );
-            }
-            self.paste_edit_shown = want_paste;
-        }
-    }
-
     fn toggle_startup(&mut self, entry: usize) {
         let Some(entry_data) = self.entries.get(entry).cloned() else {
             return;
@@ -4072,7 +2511,6 @@ impl Supervisor {
                 if now_on { "on" } else { "off" }
             );
         }
-        self.dirty = true;
     }
 
     fn set_autostart_toggle(&mut self) {
@@ -4098,7 +2536,6 @@ impl Supervisor {
                 Err(e) => self.status = format!("autostart on failed: {e}"),
             }
         }
-        self.dirty = true;
     }
 
     /// Sample every running process whose sample is due (~2/s).
@@ -4220,7 +2657,6 @@ impl Supervisor {
                 self.status = format!("diagnostics capture failed: {e}");
             }
         }
-        self.dirty = true;
     }
 
     /// Separate log-tail export (supervisor + running/selected logs).
@@ -4235,18 +2671,15 @@ impl Supervisor {
             Ok(()) => self.status = format!("exported {label} to {}", zip_path.display()),
             Err(e) => self.status = format!("export failed: {e}"),
         }
-        self.dirty = true;
     }
 
     fn export_exp_zip(&mut self) {
         let Some(selected) = self.selected else {
             self.status = "export: nothing selected".to_string();
-            self.dirty = true;
             return;
         };
         let Some(entry) = self.entries.get(selected).cloned() else {
             self.status = "export: nothing selected".to_string();
-            self.dirty = true;
             return;
         };
         let zip_name = format!("FluidOS-{}.zip", sanitize_name(&entry.name));
@@ -4294,291 +2727,8 @@ impl Supervisor {
             Ok(path) => self.status = format!("log tail saved: {}", path.display()),
             Err(e) => self.status = format!("log tail export failed: {e}"),
         }
-        self.dirty = true;
     }
 
-    fn chip(
-        pal: CanvasPalette,
-        commands: &mut Vec<DrawCommand>,
-        hits: &mut Vec<Hit>,
-        x: f32,
-        y: f32,
-        w: f32,
-        label: &str,
-        value: &str,
-        on: bool,
-        action: HitAction,
-    ) {
-        let slate = pal.slate;
-        // Pill width scales with the row width so half-width rows
-        // (Sandbox + Fail-closed side by side) still get a sane pill
-        // instead of a negative one past the row's right edge.
-        let chip_w = (w * 0.34).clamp(84.0, 320.0);
-        let chip_x = x + w - chip_w;
-        commands.push(DrawCommand::Text {
-            content: label.to_string(),
-            x,
-            y: y + 5.0,
-            width: chip_x - x - 10.0,
-            height: 20.0,
-            size: 13.0,
-            color: pal.text,
-        });
-        commands.push(DrawCommand::FillRoundedRectangle {
-            x: chip_x,
-            y,
-            width: chip_w,
-            height: 28.0,
-            radius: 8.0,
-            color: if on { pal.teal } else { slate },
-        });
-        commands.push(DrawCommand::Text {
-            content: value.to_string(),
-            x: chip_x + 12.0,
-            y: y + 5.0,
-            width: chip_w - 16.0,
-            height: 20.0,
-            size: 13.0,
-            color: if on { pal.dark_text } else { pal.text },
-        });
-        hits.push(Hit {
-            entry: usize::MAX,
-            action,
-            x: chip_x,
-            y,
-            w: chip_w,
-            h: 28.0,
-        });
-    }
-
-    fn push_text(
-        commands: &mut Vec<DrawCommand>,
-        content: String,
-        x: f32,
-        y: f32,
-        w: f32,
-        size: f32,
-        color: Color,
-    ) {
-        commands.push(DrawCommand::Text {
-            content,
-            x,
-            y,
-            width: w,
-            height: 22.0,
-            size,
-            color,
-        });
-    }
-
-    /// Settings view body (drawn in place of rows/permissions/paste).
-    fn draw_settings(&mut self, commands: &mut Vec<DrawCommand>, hits: &mut Vec<Hit>) {
-        let pal = launcher_palette(self.settings.editor_effective_dark(windows_system_dark()));
-        let slate = pal.slate;
-        Self::push_text(commands, ui_string("settings.title", "en").to_string(), 24.0, 108.0, 400.0, 18.0, pal.text);
-        // Back button.
-        commands.push(DrawCommand::FillRoundedRectangle {
-            x: 640.0, y: 104.0, width: 92.0, height: 30.0, radius: 8.0, color: slate,
-        });
-        Self::push_text(commands, ui_string("settings.back", "en").to_string(), 678.0, 110.0, 60.0, 13.0, pal.text);
-        hits.push(Hit { entry: usize::MAX, action: HitAction::CloseSettings, x: 640.0, y: 104.0, w: 92.0, h: 30.0 });
-
-        Self::push_text(commands, 
-            format!("{} — current: {}", ui_string("settings.data_dir", "en"), self.data_root.display()),
-            24.0, 146.0, 712.0, 13.0, pal.muted,
-        );
-        // Native EDIT (data folder) sits at (24,172,600x24); Save beside it.
-        commands.push(DrawCommand::FillRoundedRectangle {
-            x: 632.0, y: 172.0, width: 100.0, height: 24.0, radius: 8.0, color: pal.orange,
-        });
-        Self::push_text(commands, ui_string("settings.save", "en").to_string(), 642.0, 176.0, 90.0, 13.0, pal.dark_text);
-        hits.push(Hit { entry: usize::MAX, action: HitAction::SaveSettings, x: 632.0, y: 172.0, w: 100.0, h: 24.0 });
-
-        // Settings rows are one scrollable list (33 px pitch, same
-        // pattern as the experience list): rows outside the visible
-        // band are skipped, never drawn over the buttons below, so
-        // adding a row can never stack onto them.
-        let lang_value = if self.settings.language == "auto" {
-            ui_string("settings.language.auto", "en")
-        } else {
-            ui_string("settings.language.en", "en")
-        };
-        let theme_value = match self.settings.theme_mode() {
-            "dark" => ui_string("settings.theme.dark", "en").to_string(),
-            "light" => ui_string("settings.theme.light", "en").to_string(),
-            _ => format!(
-                "{} — Windows {}",
-                ui_string("settings.theme.system", "en"),
-                if windows_system_dark() { "dark" } else { "light" }
-            ),
-        };
-        let rows: Vec<(String, String, bool, HitAction, f32, f32)> = vec![
-            (
-                ui_string("settings.autostart", "en").to_string(),
-                if self.settings.autostart { "ON" } else { "OFF" }.to_string(),
-                self.settings.autostart,
-                HitAction::ToggleAutostart,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.language", "en").to_string(),
-                lang_value.to_string(),
-                self.settings.language != "auto",
-                HitAction::CycleLanguage,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.render", "en").to_string(),
-                if self.settings.wants_dcomp() {
-                    ui_string("settings.render.dcomp", "en")
-                } else {
-                    ui_string("settings.render.hwnd", "en")
-                }
-                .to_string(),
-                self.settings.wants_dcomp(),
-                HitAction::CycleRender,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.sandbox", "en").to_string(),
-                if self.settings.wants_restricted_sandbox() {
-                    ui_string("settings.sandbox.restricted", "en")
-                } else {
-                    ui_string("settings.sandbox.job", "en")
-                }
-                .to_string(),
-                self.settings.wants_restricted_sandbox(),
-                HitAction::CycleSandbox,
-                24.0,
-                332.0,
-            ),
-            (
-                ui_string("settings.fail_closed", "en").to_string(),
-                if self.settings.sandbox_fail_closed { "ON" } else { "OFF" }.to_string(),
-                self.settings.sandbox_fail_closed,
-                HitAction::ToggleFailClosed,
-                364.0,
-                332.0,
-            ),
-            (
-                ui_string("settings.editor", "en").to_string(),
-                if self.settings.wants_webview2_editor() {
-                    ui_string("settings.editor.webview2", "en")
-                } else {
-                    ui_string("settings.editor.richedit", "en")
-                }
-                .to_string(),
-                self.settings.wants_webview2_editor(),
-                HitAction::CycleEditor,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.theme", "en").to_string(),
-                theme_value.clone(),
-                self.settings.theme_mode() != "light",
-                HitAction::CycleTheme,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.fetch_cap", "en").to_string(),
-                fmt_mb(self.settings.fetch_mb),
-                true,
-                HitAction::CycleFetchCap,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.download_cap", "en").to_string(),
-                fmt_mb(self.settings.download_mb),
-                true,
-                HitAction::CycleDownloadCap,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.stream_cap", "en").to_string(),
-                fmt_mb(self.settings.stream_mb),
-                true,
-                HitAction::CycleStreamCap,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.cpu_cap", "en").to_string(),
-                fmt_cores(self.settings.cpu_limit),
-                true,
-                HitAction::CycleCpuCap,
-                24.0,
-                672.0,
-            ),
-            (
-                ui_string("settings.disk_cap", "en").to_string(),
-                fmt_mb(self.settings.disk_limit_mb),
-                true,
-                HitAction::CycleDiskCap,
-                24.0,
-                672.0,
-            ),
-        ];
-        let max_settings_scroll = rows.len().saturating_sub(1);
-        if self.settings_scroll > max_settings_scroll {
-            self.settings_scroll = max_settings_scroll;
-        }
-        for (i, (label, value, on, action, x, w)) in rows.iter().enumerate() {
-            let visible = i as i32 - self.settings_scroll as i32;
-            if !(0..=10).contains(&visible) {
-                continue;
-            }
-            let y = 246.0 + visible as f32 * 33.0;
-            Self::chip(pal, commands, hits, *x, y, *w, label, value, *on, *action);
-        }
-        // Scroll gutter (rows end at x=696; buttons sit clear of them).
-        for (label, y, action) in [
-            ("▲", 246.0, HitAction::SettingsScrollUp),
-            ("▼", 282.0, HitAction::SettingsScrollDown),
-        ] {
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x: 704.0,
-                y,
-                width: 32.0,
-                height: 28.0,
-                radius: 8.0,
-                color: slate,
-            });
-            commands.push(DrawCommand::Text {
-                content: label.to_string(),
-                x: 713.0,
-                y: y + 5.0,
-                width: 14.0,
-                height: 18.0,
-                size: 12.0,
-                color: pal.text,
-            });
-            hits.push(Hit { entry: usize::MAX, action, x: 704.0, y, w: 32.0, h: 28.0 });
-        }
-
-        for (label, x, action) in [
-            (ui_string("settings.diagnostics", "en"), 24.0, HitAction::ExportDiagnostics),
-            (ui_string("settings.log_tail", "en"), 256.0, HitAction::ExportLogTail),
-        ] {
-            commands.push(DrawCommand::FillRoundedRectangle {
-                x, y: 616.0, width: 220.0, height: 28.0, radius: 8.0, color: slate,
-            });
-            Self::push_text(commands, label.to_string(), x + 12.0, 621.0, 200.0, 13.0, pal.text);
-            hits.push(Hit { entry: usize::MAX, action, x, y: 616.0, w: 220.0, h: 28.0 });
-        }
-
-        Self::push_text(commands, ui_string("settings.restart_note", "en").to_string(), 24.0, 652.0, 712.0, 11.0, pal.muted);
-        Self::push_text(commands, 
-            format!("Settings file: {}", self.settings_path.display()),
-            24.0, 674.0, 712.0, 11.0, pal.muted,
-        );
-    }
 }
 
 /// Sync state kept beside the Slint window (status-change detection for
@@ -4974,16 +3124,10 @@ unsafe extern "system" fn slint_drop_wndproc(
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     if sup.settings.theme_mode() == "system" {
                         sup.theme_dirty = true;
-                        sup.dirty = true;
                     }
                 }
             });
         });
-        return LRESULT(0);
-    }
-    if msg == TRAY_CALLBACK_MSG {
-        // Slint's SystemTrayIcon owns its own native HWND and callbacks;
-        // no raw Shell_NotifyIcon messages arrive on this subclass anymore.
         return LRESULT(0);
     }
     if msg == WM_HOTKEY {
@@ -5084,7 +3228,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                         sup.selected = Some(idx as usize);
                         sup.delete_armed = None;
                         sup.ensure_selected_visible();
-                        sup.dirty = true;
                     }
                 }
             });
@@ -5132,7 +3275,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                                 sup.open_editor(entry_data.path.clone());
                             } else {
                                 sup.status = "editor works on experience folders; this is a single .js file".to_string();
-                                sup.dirty = true;
                             }
                         }
                     }
@@ -5207,7 +3349,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.show_all_caps = !sup.show_all_caps;
-                    sup.dirty = true;
                 }
             });
             sync_with(&weak, &state);
@@ -5239,7 +3380,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                     if let Some(idx) = sup.selected {
                         if let Some(entry) = sup.entries.get(idx) {
                             sup.status = format!("Click delete again to permanently remove {}", entry.name);
-                            sup.dirty = true;
                         }
                     }
                 }
@@ -5271,7 +3411,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                     sup.scroll = 0;
                     sup.delete_armed = None;
                     sup.status = format!("found {} experience(s)", sup.entries.len());
-                    sup.dirty = true;
                 }
             });
             sync_with(&weak, &state);
@@ -5325,7 +3464,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.query = text.to_string();
                     sup.scroll = 0;
-                    sup.dirty = true;
                 }
             });
             sync_with(&weak, &state);
@@ -5459,7 +3597,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                         }
                         _ => {}
                     }
-                    sup.dirty = true;
                 }
             });
             sync_with(&weak, &state);
@@ -5481,7 +3618,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                                     if sup.settings.sandbox_fail_closed { "ON" } else { "OFF" }
                                 );
                             }
-                            sup.dirty = true;
                         }
                         _ => {}
                     }
@@ -5505,7 +3641,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                         sup.status =
                             "settings saved — restart FluidOS to apply a changed data folder".to_string();
                     }
-                    sup.dirty = true;
                 }
             });
             state.borrow_mut().last_data_dir = None;
@@ -5600,7 +3735,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
             if autostart_hidden {
                 sup.status =
                     "started hidden (autostart) — tray icon or Ctrl+Alt+Space to open".to_string();
-                sup.dirty = true;
             }
         }
     });
@@ -5736,29 +3870,15 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             tx,
             rx,
             selected: None,
-            launcher: None,
-            launcher_visible: !autostart_hidden,
-            tray_added: false,
-            search_hwnd: 0,
-            paste_hwnd: 0,
             query: String::new(),
             scroll: 0,
-            panel_scroll: 0,
-            panel_scroll_entry: usize::MAX,
-            settings_scroll: 0,
             delete_armed: None,
-            hits: Vec::new(),
             status: String::new(),
-            dirty: true,
             theme_dirty: false,
             counter: 0,
             open_editors: Vec::new(),
             settings,
             settings_path,
-            view: ViewMode::Launcher,
-            settings_edit_hwnd: 0,
-            settings_edit_shown: false,
-            paste_edit_shown: true,
             paste_override: String::new(),
             startup_names,
             show_all_caps: false,
@@ -5769,192 +3889,7 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             ix_seq: 0,
         });
     });
-
-    // Slint is the default launcher; FLUIDOS_UI=canvas opts back into the
-    // legacy canvas presentation layer (same thread-local Supervisor).
-    if slint_ui_requested() {
-        return run_slint_launcher(autostart_hidden);
-    }
-
-    engine_win::set_event_handler(Some(Box::new(|ev: UiEvent| {
-        SUPERVISOR.with(|cell| {
-            if let Some(sup) = cell.borrow_mut().as_mut() {
-                sup.on_event(ev);
-            }
-        });
-    })));
-    engine_win::set_tick_handler(Some(Box::new(|| {
-        SUPERVISOR.with(|cell| {
-            if let Some(sup) = cell.borrow_mut().as_mut() {
-                sup.on_tick();
-            }
-        });
-    })));
-    engine_win::set_drop_script_handler(Some(Box::new(|path: PathBuf| {
-        SUPERVISOR.with(|cell| {
-            if let Some(sup) = cell.borrow_mut().as_mut() {
-                sup.install_and_launch(path);
-                if sup.dirty {
-                    sup.draw();
-                    sup.dirty = false;
-                }
-            }
-        });
-    })));
-
-    let options = WindowOptions {
-        title: "FluidOS".to_string(),
-        x: 120,
-        y: 80,
-        width: 760,
-        height: 740,
-        visible: !autostart_hidden,
-        ..WindowOptions::default()
-    };
-    let launcher = engine_win::create_window(&options, Vec::new())?;
-    SUPERVISOR.with(|cell| {
-        if let Some(sup) = cell.borrow_mut().as_mut() {
-            sup.launcher = Some(launcher);
-            sup.draw();
-            sup.dirty = false;
-        }
-    });
-
-    // Native EDIT children on the launcher (search box + paste-JS box).
-    // The engine has no text-input widget, so these are plain child
-    // controls polled on tick. Positions match draw(): search at
-    // (84,52,300x24) beside the "Search" label; paste at (24,606,520x24).
-    #[cfg(windows)]
-    if let Some(launcher_hwnd) = engine_win::hwnd_of(launcher) {
-        unsafe {
-            use windows::Win32::Graphics::Gdi::CreateFontW;
-            use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-            use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, SendMessageW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-                SW_HIDE, WS_BORDER,
-                WS_CHILD, WS_TABSTOP, WS_VSCROLL, WS_VISIBLE,
-            };
-            use windows::Win32::Foundation::{LPARAM, WPARAM};
-            use windows_core::PCWSTR;
-            let hinstance: windows::Win32::Foundation::HINSTANCE =
-                GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
-            let font = CreateFontW(
-                -16, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, windows_core::w!("Segoe UI"),
-            );
-            const ES_AUTOHSCROLL: u32 = 0x0080;
-            const ES_MULTILINE: u32 = 0x0004;
-            let make_edit = |x: i32,
-                             y: i32,
-                             w: i32,
-                             h: i32,
-                             extra: u32|
-             -> usize {
-                let style = WS_CHILD
-                    | WS_VISIBLE
-                    | WS_BORDER
-                    | WS_TABSTOP
-                    | WINDOW_STYLE(ES_AUTOHSCROLL)
-                    | WINDOW_STYLE(extra);
-                match CreateWindowExW(
-                    WINDOW_EX_STYLE(0),
-                    windows_core::w!("EDIT"),
-                    PCWSTR::null(),
-                    style,
-                    x,
-                    y,
-                    w,
-                    h,
-                    windows::Win32::Foundation::HWND(launcher_hwnd as *mut core::ffi::c_void),
-                    None,
-                    hinstance,
-                    None,
-                ) {
-                    Ok(edit) => {
-                        let _ = SendMessageW(
-                            edit,
-                            0x0030, // WM_SETFONT
-                            WPARAM(font.0 as usize),
-                            LPARAM(1),
-                        );
-                        edit.0 as usize
-                    }
-                    Err(_) => 0,
-                }
-            };
-            let search_hwnd = make_edit(84, 52, 300, 24, 0);
-            let paste_hwnd = make_edit(24, 606, 520, 24, ES_MULTILINE);
-            let _ = paste_hwnd; // WS_VSCROLL unused: single-row paste box
-            // Settings-view data-folder field (hidden until Settings opens).
-            let settings_hwnd = make_edit(24, 172, 600, 24, ES_AUTOHSCROLL);
-            if settings_hwnd != 0 {
-                let _ = ShowWindow(
-                    windows::Win32::Foundation::HWND(settings_hwnd as *mut core::ffi::c_void),
-                    SW_HIDE,
-                );
-            }
-            SUPERVISOR.with(|cell| {
-                if let Some(sup) = cell.borrow_mut().as_mut() {
-                    sup.search_hwnd = search_hwnd;
-                    sup.paste_hwnd = paste_hwnd;
-                    sup.settings_edit_hwnd = settings_hwnd;
-                    sup.apply_launcher_titlebar_theme();
-                }
-            });
-            // Tray icon + global hotkey (Ctrl+Alt+Space) + close-to-tray veto.
-            add_tray_icon(windows::Win32::Foundation::HWND(launcher_hwnd as *mut core::ffi::c_void));
-            SUPERVISOR.with(|cell| {
-                if let Some(sup) = cell.borrow_mut().as_mut() {
-                    sup.tray_added = true;
-                }
-            });
-        }
-    }
-    let _ = engine_win::register_hotkey(launcher, 100, 0x0003, 0x20); // MOD_CONTROL|MOD_ALT, VK_SPACE
-    engine_win::set_close_veto_handler(Some(Box::new(|id| {
-        SUPERVISOR.with(|cell| {
-            cell.borrow_mut()
-                .as_mut()
-                .map(|sup| sup.on_launcher_close(id))
-                .unwrap_or(false)
-        })
-    })));
-
-    // Launch exactly the experiences explicitly marked "Launch at
-    // startup" (recents never auto-launch). With --autostart the
-    // launcher stays hidden in the tray.
-    SUPERVISOR.with(|cell| {
-        if let Some(sup) = cell.borrow_mut().as_mut() {
-            let to_launch: Vec<PathBuf> = sup
-                .entries
-                .iter()
-                .filter(|e| sup.startup_names.iter().any(|n| n == &e.name))
-                .map(|e| e.path.clone())
-                .collect();
-            for path in to_launch {
-                sup.launch(path);
-            }
-            if autostart_hidden {
-                sup.status =
-                    "started hidden (autostart) — tray icon or Ctrl+Alt+Space to open".to_string();
-                sup.dirty = true;
-            }
-        }
-    });
-
-    tracing::info!("fluidos supervisor running (launcher open)");
-    engine_win::run_message_loop()?;
-
-    // Stop all children so no orphan runtimes survive the supervisor.
-    SUPERVISOR.with(|cell| {
-        if let Some(sup) = cell.borrow_mut().as_mut() {
-            let names: Vec<String> = sup.running.iter().map(|r| r.name.clone()).collect();
-            for name in names {
-                sup.stop(&name);
-            }
-        }
-    });
-    tracing::info!("fluidos supervisor shut down");
-    Ok(())
+    run_slint_launcher(autostart_hidden)
 }
 
 // ---------------------------------------------------------------------------
@@ -6134,8 +4069,6 @@ const IDC_DELETEFILE: i32 = 110;
 const IDC_CONSOLE: i32 = 111;
 const IDC_LOADING: i32 = 112;
 const IDC_LOADINGTEXT: i32 = 113;
-const TRAY_CALLBACK_MSG: u32 = 0x8001;
-const TRAY_ICON_ID: u32 = 77;
 
 const NEW_EXPERIENCE_TEMPLATE: &str = "// New FluidOS experience.\n// Esc is a normal key event: this script decides to close on it.\nconst w = await Engine.createWindow({ title: \"My experience\", x: 120, y: 120, width: 520, height: 300 });\nw.clear(\"#14181d\");\nw.text(\"Hello from my experience\", 32, 40, 24, \"#ffffff\");\nw.onKeyDown((ev) => { if (ev.keyCode === 27) w.close(); });\nEngine.log(\"new experience running\");\n";
 
