@@ -1,12 +1,12 @@
 # FluidOS (Programmable Desktop Experience Engine)
 
 Rust + Win32 native engine. **Builds 1–3 are proven working** (native layer →
-QuickJS scripting → supervisor/launcher/editor product shell). The most recent
-additions are the **network extension** (`fetch`/`fetchStream`/`download`/
-WebSocket, runtime-proven), **experience lifecycle** (headless stay-alive,
-runtime-proven), and the **shapes expansion** (custom polygon + SVG path
-masks, runtime `setShape()`; runtime-proven). The
-full architecture was fixed up front, so later builds fill in inside the same
+QuickJS scripting → supervisor/launcher/editor product shell), and the Build 4
+core architecture is coded and compiling (latest green Actions run: `#157` on
+`08d5e5a`). The launcher is now a native **Slint** UI with a system tray,
+scan-filtered permission chips, and an empty state; the legacy canvas launcher
+was removed and `engine-host` was split into focused modules. The
+full architecture was fixed up front, so later work fills in inside the same
 crates instead of forcing recodes. Remaining known/scheduled work is listed
 under [Planned builds](#planned-builds).
 
@@ -18,16 +18,23 @@ compiles — it only runs the downloaded `.exe`.
 - `crates/engine-core` — config, settings, errors, logging. No Windows deps.
 - `crates/engine-win` — Win32 windows (all HWNDs on the UI thread),
   Direct2D/DirectWrite rendering, WIC images, and the legacy external
-  test-file runner (`src/platform/test_runner.rs`) fed by drag-and-drop.
+  test-file runner (`src/platform/test_runner.rs`) fed by drag-and-drop, plus
+  the DirectComposition backend and UIA provider.
 - `crates/engine-script` — the JS bridge: QuickJS (`rquickjs`), the public
   `Engine.*` / `Engine.system.*` APIs, storage, timers, input events,
   network/WebSocket, and experience-folder loading.
 - `crates/engine-host` — the `fluidos` binary: supervisor + launcher + editor
-  (default mode) and the per-experience runtime mode (`--runtime`).
+  (default mode) and the per-experience runtime mode (`--runtime`), split into
+  `main.rs`, `supervisor.rs`, `launcher_ui.rs`, `process.rs`, `runtime.rs`,
+  `editor.rs`, `util.rs`, `sandbox.rs`, `diagnostics.rs`, `ix.rs`, `webedit.rs`;
+  the launcher UI lives in `ui/launcher.slint` with `ui/icons/` and
+  `ui/logo-f.*`. `build.rs` embeds `assets/fluidos.ico` on Windows.
 - `config/engine.json` — example config; a missing `engine.json` also works.
 - `assets/test.jpg` — image asset usable by JS experiences.
 - `assets/monaco/` — vendored Monaco editor for the built-in editor
   (mapped to `https://fluidos.local/` in WebView2).
+- `assets/fluidos-tray.png` — icon for the native Slint tray (`FluidOSTray`).
+- `docs/API_REFERENCE.md`, `docs/SCRIPTING_GUIDE.md`, `SPEC.md` — reference docs.
 - `github-workflows/build.yml` — copy of the manual GitHub Actions workflow.
   On GitHub the live copy must sit at **`.github/workflows/build.yml`**.
 
@@ -148,14 +155,18 @@ runtimes; if the supervisor dies unexpectedly, runtimes notice the broken
 pipe and exit (no orphans). There is no console window in normal use (GUI
 subsystem exe): the supervisor's own log lines go to `data/supervisor.log`.
 
-- **Launcher extras:** header buttons Refresh / New / Delete (delete is
-  two-click to confirm and refuses while running), a search box filtering
-  the list, scrolling for long lists, icon tiles, recently-used experiences
-  first, paste-JS quick-run (paste code at the bottom: Run in place, or
-  Save-as under the search-box name), and a tray icon: closing the launcher
-  hides it to the tray instead of exiting (tray left-click toggles it,
-  right-click → Exit; `Ctrl+Alt+Space` also toggles it). Experiences and the
-  supervisor keep running while the launcher is hidden.
+- **Launcher extras:** a native Slint launcher (`crates/engine-host/ui/launcher.slint`,
+  theme-aware palette, SVG icon tiles). Header buttons Refresh / New / Delete
+  (delete is two-click to confirm and refuses while running), a search box
+  filtering the list, scrolling for long lists, recently-used experiences
+  first, and paste-JS quick-run (paste code at the bottom: Run in place, or
+  Save-as under the search-box name). **Empty state:** when there are no
+  experiences, the Experiences view shows a centered "No experiences yet"
+  page with an "Add experience" button and drop-for-file/folder hint. The
+  system tray uses Slint's `SystemTrayIcon`: closing the launcher hides it to
+  the tray instead of exiting, left-click opens the launcher, right-click shows
+  a popup menu (Open FluidOS / Exit FluidOS), and `Ctrl+Alt+Space` toggles
+  visibility. Experiences and the supervisor keep running while hidden.
 - **Editor:** *Edit* on a folder experience opens the built-in editor
   (file list + code text area with syntax highlighting and a console pane
   showing the tail of the experience log). **Save writes the file; Restart
@@ -204,12 +215,8 @@ Rules:
   for every running experience. There are no idle timeouts — the heartbeat
   is the liveness proof.
 - Status: runtime-proven (last window closes, callback votes stay, JS
-  timers keep running headless). The **panel scan-filter** is implemented:
-  the launcher statically scans the entry script for requested gated APIs
-  and by default shows only those chips (plus the always-visible Sandbox
-  chip), with a "Show all chips" toggle as the fallback for
-  dynamically-dispatched APIs. (The scan is a display filter only —
-  runtime gating is the enforcement.)
+  timers keep running headless). See [Permissions](#permissions) for the
+  launcher's chip scan-filter.
 
 ## Network API (`Engine.*`, toggle: network)
 
@@ -279,10 +286,17 @@ no runtime prompt — the launcher toggles are the single source of truth, the
 same for folder experiences and single `.js` files. (Headless is the one
 special case: see [lifecycle](#experience-lifecycle-headless-stay-alive).)
 
-Capabilities (19 toggles): `battery`, `volume`, `media`, `clipboard`,
+Capabilities (20 toggles): `battery`, `volume`, `media`, `clipboard`,
 `stats`, `notify`, `screenshot`, `shell`, `network`, `display`, `windows`,
 `processes`, `files`, `registry`, `hotkeys`, `brightness`, `wifi`, `devices`,
-`headless`.
+`headless`, `messaging`.
+
+By default the launcher shows only the chips for capabilities requested by
+the selected experience's entry script (static scan, including `Engine.system`
+aliases such as `const S = Engine.system`), plus the always-visible Sandbox
+chip. **Show all** reveals every chip for dynamically-dispatched APIs. The
+scan is a display filter only — runtime gating is the enforcement — and chip
+widths stay constant when toggled so neighboring chips never shift.
 
 Plus two chips on the Permissions header row: **Sandbox** (per experience,
 default ON; OFF launches unsandboxed with a full-user token — confirmation
@@ -391,7 +405,7 @@ permission chips.
 3. **Product shell (done, proven)** — supervisor/process-per-experience +
    named-pipe IPC, launcher (search, recents, tray, paste-JS quick-run,
    create/delete), built-in editor (explicit Save; Restart applies saved
-   files; highlighting + console pane), permissions (19 toggles incl.
+   files; highlighting + console pane), permissions (20 toggles incl.
    Headless), `Engine.system.*`, DPI-aware rendering, log rotation,
    resource-limited runtimes (job objects, JS deadline, heartbeat watchdog
    kill), authenticated IPC, exe icon, releases.
@@ -454,14 +468,13 @@ permission chips.
      ignores it there, backdrop windows will need a non-region,
      non-layered mode. Still deferred: flexible interaction modes (needs
      definition) and SVG arc (A) commands.
-   - **Launcher UI rewrite (remaining Build 4 work):** the launcher theme
-     live-switch repaint lag (editor side is fixed; launcher chrome briefly
-     lags the caption on theme change) is addressed with the new launcher UI
-     rather than patched in the current one. (Panel scan-filtering shipped
-     ahead of the rewrite — see the lifecycle section.)
-   - **Panel scan-filter (implemented):** entry-script scan shows only
-     requested permission chips by default, Sandbox always visible, with a
-     show-all fallback toggle.
+   - **Slint launcher (implemented):** `ui/launcher.slint` replaced the legacy
+     canvas launcher (canvas code removed), with a theme-aware palette, Slint
+     `SystemTrayIcon` + popup menu, `Ctrl+Alt+Space`, chip scan-filter, and
+     the zero-experience empty state. `engine-host` was modularized into
+     focused components. The launcher theme live-switch repaint lag
+     (editor side is fixed; launcher chrome briefly lags on theme change)
+     remains a polish item.
    - Optional extras: default audio-output device switching (needs an
      undocumented COM interface). Still not done: AppContainer tokens
      (above), device switching, and the distribution work (untouched by
