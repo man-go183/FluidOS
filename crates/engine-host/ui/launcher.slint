@@ -458,7 +458,7 @@ export component LauncherWindow inherits Window {
                     Timer { interval: 40ms; running: !exp-view.v-in; triggered => { exp-view.v-in = true; } }
                     VerticalLayout {
                         // header
-                        Rectangle {
+                        if root.exp-count > 0: Rectangle {
                             height: 64px;
                             background: transparent;
                             VerticalLayout {
@@ -537,7 +537,7 @@ export component LauncherWindow inherits Window {
                             }
                         }
                         // main columns
-                        HorizontalLayout {
+                        if root.exp-count > 0: HorizontalLayout {
                             padding-left: 20px;
                             padding-right: 20px;
                             padding-top: 18px;
@@ -1218,6 +1218,50 @@ export component LauncherWindow inherits Window {
                                     x: parent.width - 8px;
                                     y: detail-flick.content-height > 0px ? max(0px, -detail-flick.content-y * detail-flick.height / detail-flick.content-height) : 0px;
                                     height: detail-flick.content-height > 0px ? max(24px, detail-flick.height * detail-flick.height / detail-flick.content-height) : 0px;
+                                }
+                            }
+                        }
+                        if root.exp-count == 0: Rectangle {
+                            vertical-stretch: 1;
+                            background: transparent;
+                            VerticalLayout {
+                                alignment: center;
+                                cross-axis-alignment: center;
+                                spacing: 12px;
+                                Rectangle {
+                                    width: 56px;
+                                    height: 56px;
+                                    border-radius: 8px;
+                                    background: Palette.ctl-bg;
+                                    border-width: 1px;
+                                    border-color: Palette.ctl-b1;
+                                    Image {
+                                        x: (parent.width - self.width) / 2;
+                                        y: (parent.height - self.height) / 2;
+                                        source: @image-url("icons/file.svg");
+                                        width: 26px;
+                                        height: 26px;
+                                        colorize: Palette.muted;
+                                    }
+                                }
+                                Text {
+                                    text: "No experiences yet";
+                                    color: Palette.text;
+                                    font-size: 16px;
+                                    font-weight: 650;
+                                    horizontal-alignment: center;
+                                }
+                                Text {
+                                    text: "Drop a .js file or folder here, or add one from disk.";
+                                    color: Palette.muted2;
+                                    font-size: 13px;
+                                    horizontal-alignment: center;
+                                }
+                                PrimaryBtn {
+                                    label: "Add experience";
+                                    btn-width: 144px;
+                                    btn-height: 35px;
+                                    clicked => { root.install-pick(); }
                                 }
                             }
                         }
