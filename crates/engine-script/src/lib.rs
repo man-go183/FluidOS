@@ -82,6 +82,11 @@ struct ScriptRuntime {
 
 thread_local! {
     static CURRENT: RefCell<Option<ScriptRuntime>> = const { RefCell::new(None) };
+    /// True while an outer call holds rquickjs's internal runtime borrow via
+    /// `Context::with`. A native API that pumps Win32 messages (ShellExecuteW,
+    /// file dialogs, etc.) can re-enter the message loop on this thread; event
+    /// and tick dispatch must not re-borrow the same `RefCell` runtime.
+    static IN_JS_CALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Lifecycle (headless) state, crate-level so the host heartbeat thread
@@ -4098,6 +4103,10 @@ fn make_system_object<'js>(
         "openUrl",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, url: String| -> Result<bool, Error> {
             require_permission(&ctx, &shell_state, "shell")?;
+            let url = url.trim();
+            if url.is_empty() {
+                return Err(js_err(&ctx, "openUrl: url must not be empty"));
+            }
             audit_call(&shell_state, "openUrl");
             use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -4122,6 +4131,10 @@ fn make_system_object<'js>(
         "openPath",
         Function::new(ctx.clone(), move |ctx: Ctx<'js>, path: String| -> Result<bool, Error> {
             require_permission(&ctx, &open_path_state, "shell")?;
+            let path = path.trim();
+            if path.is_empty() {
+                return Err(js_err(&ctx, "openPath: path must not be empty"));
+            }
             audit_call(&open_path_state, "openPath");
             use windows::Win32::UI::Shell::ShellExecuteW;
             use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -5234,11 +5247,28 @@ fn finish_value(value: &Value) {
 fn with_current<R>(f: impl FnOnce(Ctx, &ScriptRuntime) -> R) -> Option<R> {
     CURRENT.with(|cell| {
         let guard = cell.borrow();
-        guard.as_ref().map(|rt| rt.context.with(|ctx| f(ctx, rt)))
+        guard.as_ref().and_then(|rt| {
+            if IN_JS_CALL.with(|busy| busy.get()) {
+                tracing::debug!(target: "js", "skipping re-entrant JS runtime access during native message pump");
+                return None;
+            }
+            IN_JS_CALL.with(|busy| busy.set(true));
+            struct JsCallGuard;
+            impl Drop for JsCallGuard {
+                fn drop(&mut self) {
+                    IN_JS_CALL.with(|busy| busy.set(false));
+                }
+            }
+            let _js_call_guard = JsCallGuard;
+            Some(rt.context.with(|ctx| f(ctx, rt)))
+        })
     })
 }
 
 fn dispatch_event(ev: UiEvent) {
+    if IN_JS_CALL.with(|busy| busy.get()) {
+        return;
+    }
     let started = std::time::Instant::now();
     arm_js_deadline();
     let _ = with_current(|ctx, _rt| {
@@ -5278,6 +5308,9 @@ fn dispatch_event(ev: UiEvent) {
 }
 
 fn tick_js() {
+    if IN_JS_CALL.with(|busy| busy.get()) {
+        return;
+    }
     let started = std::time::Instant::now();
     arm_js_deadline();
     let _ = with_current(|ctx, rt| {
