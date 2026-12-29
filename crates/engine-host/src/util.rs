@@ -242,12 +242,70 @@ pub(crate) fn scan_requested_capabilities(script_path: &Path) -> Vec<String> {
         ("printers", "devices"),
         ("bluetoothDevices", "devices"),
     ];
+    let aliases = system_alias_names(&src);
     for (method, cap) in SYSTEM_METHODS {
-        if text_contains_call(&src, &format!("system.{method}")) {
-            add(cap);
+        for prefix in &aliases {
+            if text_contains_call(&src, &format!("{prefix}.{method}")) {
+                add(cap);
+                break;
+            }
         }
     }
     caps.iter().map(|c| c.to_string()).collect()
+}
+
+/// Identifiers assigned `Engine.system` (e.g. `const S = Engine.system`),
+/// so `S.battery()` is detected alongside `Engine.system.battery()`.
+fn system_alias_names(src: &str) -> Vec<String> {
+    let mut names = vec!["system".to_string()];
+    for (i, _) in src.match_indices("Engine.system") {
+        let before = &src[..i];
+        let bytes = before.as_bytes();
+        let mut p = bytes.len();
+        while p > 0 && (bytes[p - 1] as char).is_whitespace() {
+            p -= 1;
+        }
+        if p == 0 || bytes[p - 1] != b'=' {
+            continue;
+        }
+        p -= 1;
+        while p > 0 && (bytes[p - 1] as char).is_whitespace() {
+            p -= 1;
+        }
+        let end = p;
+        let mut start = p;
+        while start > 0
+            && (bytes[start - 1].is_ascii_alphanumeric()
+                || bytes[start - 1] == b'_'
+                || bytes[start - 1] == b'$')
+        {
+            start -= 1;
+        }
+        if start == end {
+            continue;
+        }
+        let ident = &before[start..end];
+        if ident == "const" || ident == "let" || ident == "var" {
+            continue;
+        }
+        if !names.iter().any(|n| n == ident) {
+            names.push(ident.to_string());
+        }
+    }
+    names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_system_aliases() {
+        let src = "const S = Engine.system;\nS.battery();\nEngine.system.volume();\n";
+        let names = system_alias_names(src);
+        assert!(names.iter().any(|n| n == "S"));
+        assert!(names.iter().any(|n| n == "system"));
+    }
 }
 
 
@@ -669,4 +727,3 @@ pub(crate) fn register_toast_aumid() {
     #[cfg(not(windows))]
     {}
 }
-

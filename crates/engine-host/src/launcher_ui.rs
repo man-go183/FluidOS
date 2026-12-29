@@ -114,7 +114,7 @@ pub(crate) fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>
                 } else {
                     toggles.iter().any(|g| g == id)
                 };
-                if sup.show_all_caps || on || *id == "headless" {
+                if sup.show_all_caps || on || requested.iter().any(|cap| cap == id) {
                     caps.push(Cap {
                         id: (*id).into(),
                         label: (*label).into(),
@@ -122,7 +122,6 @@ pub(crate) fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>
                     });
                 }
             }
-            let _ = requested;
             let caps_sig: Vec<(String, String, bool)> = caps
                 .iter()
                 .map(|c| (c.id.to_string(), c.label.to_string(), c.on))
@@ -1095,4 +1094,3 @@ pub(crate) fn paste_slint_text(weak: &slint::Weak<LauncherWindow>, save_as: bool
     let scratch = RefCell::new(SlintSyncState::default());
     sync_slint_ui(&ui, &scratch);
 }
-
