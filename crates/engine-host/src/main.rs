@@ -1542,18 +1542,6 @@ impl Supervisor {
         indices
     }
 
-    fn ensure_selected_visible(&mut self) {
-        let Some(selected) = self.selected else { return };
-        let display = self.display_indices();
-        if let Some(position) = display.iter().position(|&i| i == selected) {
-            if position < self.scroll {
-                self.scroll = position;
-            } else if position >= self.scroll + 4 {
-                self.scroll = position - 3;
-            }
-        }
-    }
-
     /// Install a dropped path into Experiences/ and launch the installed
     /// copy. This is the end-user install flow: dropping a folder or a
     /// single .js on the launcher makes it a permanent, listed experience
@@ -1968,19 +1956,16 @@ impl Supervisor {
             self.status = "editor already open for this experience".to_string();
             return;
         }
-        let launcher_hwnd = self
-            .launcher
-            .and_then(engine_win::hwnd_of)
-            .unwrap_or_else(|| {
-                #[cfg(windows)]
-                {
-                    SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst)
-                }
-                #[cfg(not(windows))]
-                {
-                    0
-                }
-            });
+        let launcher_hwnd = {
+            #[cfg(windows)]
+            {
+                SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst)
+            }
+            #[cfg(not(windows))]
+            {
+                0
+            }
+        };
         self.open_editors.push(path.clone());
         let data_root = self.data_root.clone();
         let prefer_web = self.settings.wants_webview2_editor();
@@ -2003,7 +1988,6 @@ impl Supervisor {
                 self.entries = scan_entries(&self.experiences_dir);
                 if let Some(index) = self.entries.iter().position(|e| e.name == name) {
                     self.selected = Some(index);
-                    self.ensure_selected_visible();
                 }
                 self.status = format!("created {name}");
                 self.open_editor(dir);
@@ -2041,7 +2025,6 @@ impl Supervisor {
             Ok(()) => {
                 self.entries = scan_entries(&self.experiences_dir);
                 self.selected = None;
-                self.scroll = 0;
                 self.status = format!("deleted {}", entry.name);
             }
             Err(e) => {
@@ -2071,8 +2054,7 @@ impl Supervisor {
                     self.entries = scan_entries(&self.experiences_dir);
                     if let Some(index) = self.entries.iter().position(|e| e.name == name) {
                         self.selected = Some(index);
-                        self.ensure_selected_visible();
-                    }
+                        }
                     self.status = format!("saved as {name}");
                 }
                 Err(e) => {
@@ -3227,7 +3209,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                     if idx >= 0 && (idx as usize) < sup.entries.len() {
                         sup.selected = Some(idx as usize);
                         sup.delete_armed = None;
-                        sup.ensure_selected_visible();
                     }
                 }
             });
@@ -3408,7 +3389,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
                             sup.selected = None;
                         }
                     }
-                    sup.scroll = 0;
                     sup.delete_armed = None;
                     sup.status = format!("found {} experience(s)", sup.entries.len());
                 }
@@ -3463,7 +3443,6 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
             SUPERVISOR.with(|cell| {
                 if let Some(sup) = cell.borrow_mut().as_mut() {
                     sup.query = text.to_string();
-                    sup.scroll = 0;
                 }
             });
             sync_with(&weak, &state);
@@ -3871,7 +3850,6 @@ fn run_supervisor(config: &EngineConfig, data_root: &Path, autostart_hidden: boo
             rx,
             selected: None,
             query: String::new(),
-            scroll: 0,
             delete_armed: None,
             status: String::new(),
             theme_dirty: false,
