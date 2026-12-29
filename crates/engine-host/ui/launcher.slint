@@ -1009,7 +1009,8 @@ export component LauncherWindow inherits Window {
                                                                 text: cap.label;
                                                                 color: cap.on ? Palette.chip-on-text : Palette.icon-c;
                                                                 font-size: 13px;
-                                                                font-weight: cap.on ? 600 : 400;
+                                                                // Constant weight: no chip width change (and no reflow) when toggled.
+                                                                font-weight: 600;
                                                                 vertical-alignment: center;
                                                                 animate color { duration: 180ms; easing: ease-out; }
                                                             }
