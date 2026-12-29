@@ -1726,3 +1726,24 @@ export component LauncherWindow inherits Window {
         }
     }
 }
+
+// Native Slint system tray: Slint owns the Shell_NotifyIcon lifetime,
+// icon, popup menu, and re-adding after Explorer restarts.
+export component FluidOSTray inherits SystemTrayIcon {
+    icon: @image-url("../../../assets/fluidos-tray.png");
+    tooltip: "FluidOS";
+    callback open-fluidos();
+    callback exit-fluidos();
+    clicked => { root.open-fluidos(); }
+    Menu {
+        MenuItem {
+            title: "Open FluidOS";
+            activated => { root.open-fluidos(); }
+        }
+        MenuSeparator {}
+        MenuItem {
+            title: "Exit FluidOS";
+            activated => { root.exit-fluidos(); }
+        }
+    }
+}

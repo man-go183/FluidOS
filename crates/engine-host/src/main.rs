@@ -4794,127 +4794,20 @@ fn sync_slint_ui(ui: &LauncherWindow, state: &RefCell<SlintSyncState>) {
 }
 
 #[cfg(windows)]
-struct SlintTrayState {
-    weak: slint::Weak<LauncherWindow>,
-    visible: std::sync::atomic::AtomicBool,
+thread_local! {
+    static SLINT_TRAY_WEAK: RefCell<Option<slint::Weak<FluidOSTray>>> = RefCell::new(None);
+    static SLINT_LAUNCHER_WEAK: RefCell<Option<slint::Weak<LauncherWindow>>> = RefCell::new(None);
+    static SLINT_LAUNCHER_VISIBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 #[cfg(windows)]
-static SLINT_TRAY_STATE: std::sync::OnceLock<std::sync::Arc<SlintTrayState>> =
-    std::sync::OnceLock::new();
-
-#[cfg(windows)]
-static SLINT_TRAY_INSTALLED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-#[cfg(windows)]
-static SLINT_TRAY_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Dedicated hidden top-level owner window for the tray icon and hotkey.
-/// It is never hidden or destroyed when the Slint launcher hides to tray,
-/// so Windows keeps the notification-area icon visible.
-#[cfg(windows)]
-fn create_slint_tray_window() -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::Foundation::{HINSTANCE, HWND};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
-    };
-    let existing = SLINT_TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
-    if existing != 0 {
-        return Some(HWND(existing as *mut core::ffi::c_void));
-    }
-    unsafe {
-        let instance = HINSTANCE(GetModuleHandleW(windows_core::PCWSTR::null()).ok()?.0);
-        let mut class = WNDCLASSW::default();
-        class.lpfnWndProc = Some(slint_tray_wndproc);
-        class.hInstance = instance;
-        class.lpszClassName = windows_core::w!("FluidOSTrayWindow");
-        let _ = RegisterClassW(&class);
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0),
-            windows_core::w!("FluidOSTrayWindow"),
-            windows_core::PCWSTR::null(),
-            WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            instance,
-            None,
-        )
-        .ok()?;
-        SLINT_TRAY_HWND.store(hwnd.0 as usize, std::sync::atomic::Ordering::SeqCst);
-        Some(hwnd)
-    }
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn slint_tray_wndproc(
-    hwnd: windows::Win32::Foundation::HWND,
-    msg: u32,
-    wparam: windows::Win32::Foundation::WPARAM,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    use windows::Win32::Foundation::{HWND, LRESULT, WPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, WM_HOTKEY};
-    if msg == TRAY_CALLBACK_MSG {
-        let mouse = (lparam.0 & 0xFFFF) as u32;
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            if mouse == 0x0205 {
-                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
-                match show_tray_menu(hwnd, visible) {
-                    TRAY_MENU_OPEN => {
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
-                    }
-                    TRAY_MENU_EXIT => {
-                        remove_tray_icon(hwnd);
-                        SLINT_TRAY_INSTALLED.store(false, std::sync::atomic::Ordering::SeqCst);
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            slint_window_hide(&state);
-                            slint::quit_event_loop();
-                        });
-                    }
-                    _ => {}
-                }
-            } else if mouse == 0x0202 {
-                let state = state.clone();
-                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-            }
-        }
-        return LRESULT(0);
-    }
-    if msg == WM_HOTKEY {
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            let state = state.clone();
-            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-        }
-        return LRESULT(0);
-    }
-    DefWindowProcW(HWND(hwnd.0), msg, WPARAM(wparam.0), lparam)
-}
-
-#[cfg(windows)]
-fn reassert_slint_tray_icon() {
-    let Some(hwnd) = create_slint_tray_window() else { return };
-    remove_tray_icon(hwnd);
-    let ok = add_tray_icon(hwnd);
-    tracing::info!(hwnd = hwnd.0 as usize, ok, "slint tray: re-asserted icon");
-}
-
-#[cfg(windows)]
-fn slint_window_show(state: &SlintTrayState) {
-    if let Some(ui) = state.weak.upgrade() {
+fn slint_tray_show_launcher(initial: bool) {
+    let was_visible = SLINT_LAUNCHER_VISIBLE.with(|c| c.replace(true));
+    if let Some(ui) = SLINT_LAUNCHER_WEAK.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())) {
         let _ = ui.show();
-        reassert_slint_tray_icon();
-        state
-            .visible
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if !initial {
+            tracing::info!("tray: showing launcher");
+        }
         if SLINT_LAUNCHER_HWND.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             install_slint_drop_target(&ui, ui.as_weak());
         }
@@ -4925,16 +4818,18 @@ fn slint_window_show(state: &SlintTrayState) {
                 .unwrap_or(true)
         }));
     }
+    if let Some(tray) = SLINT_TRAY_WEAK.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())) {
+        let _ = tray.show();
+    }
+    let _ = was_visible;
 }
 
 #[cfg(windows)]
-fn slint_window_hide(state: &SlintTrayState) {
-    if let Some(ui) = state.weak.upgrade() {
+fn slint_tray_hide_launcher() {
+    if let Some(ui) = SLINT_LAUNCHER_WEAK.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())) {
         ui.hide();
-        reassert_slint_tray_icon();
-        let was_visible = state
-            .visible
-            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!("tray close: hiding launcher to tray");
+        let was_visible = SLINT_LAUNCHER_VISIBLE.with(|c| c.replace(false));
         if was_visible {
             ui.set_status_text("FluidOS hidden — tray icon or Ctrl+Alt+Space to reopen".into());
             ui.set_status_shown(true);
@@ -4943,42 +4838,22 @@ fn slint_window_hide(state: &SlintTrayState) {
 }
 
 #[cfg(windows)]
-fn slint_window_toggle(state: &SlintTrayState) {
-    if state.visible.load(std::sync::atomic::Ordering::SeqCst) {
-        slint_window_hide(state);
+fn slint_tray_toggle_launcher() {
+    if SLINT_LAUNCHER_VISIBLE.with(|c| c.get()) {
+        slint_tray_hide_launcher();
     } else {
-        slint_window_show(state);
+        slint_tray_show_launcher(false);
     }
 }
 
-/// Attach the tray icon and Ctrl+Alt+Space to a dedicated hidden owner window
-/// on the main thread, so hiding the Slint launcher never drops the icon.
 #[cfg(windows)]
-fn install_slint_tray(ui: &LauncherWindow, state: std::sync::Arc<SlintTrayState>) {
-    use std::sync::atomic::Ordering;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
-
-    let _ = SLINT_TRAY_STATE.set(state);
-    if SLINT_TRAY_INSTALLED.load(Ordering::SeqCst) {
-        return;
+fn slint_tray_exit() {
+    tracing::info!("tray: exit selected");
+    if let Some(tray) = SLINT_TRAY_WEAK.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade())) {
+        let _ = tray.hide();
     }
-    let Some(hwnd) = create_slint_tray_window() else {
-        tracing::warn!("slint tray: failed to create tray owner window");
-        return;
-    };
-    install_slint_drop_target(ui, ui.as_weak());
-    let icon_ok = add_tray_icon(hwnd);
-    let hotkey_ok = unsafe {
-        RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20).is_ok()
-    };
-    if !icon_ok || !hotkey_ok {
-        tracing::warn!(icon_ok, hotkey_ok, "slint tray: setup incomplete");
-    } else {
-        tracing::info!("slint tray: icon and Ctrl+Alt+Space registered");
-    }
-    // Only latch once the icon is actually installed, so the 100ms timer
-    // retries if Explorer wasn't ready or a ghost icon blocked NIM_ADD.
-    SLINT_TRAY_INSTALLED.store(icon_ok, Ordering::SeqCst);
+    slint_tray_hide_launcher();
+    slint::quit_event_loop();
 }
 
 /// Build 4 Slint launcher path: same thread-local Supervisor, Slint owns
@@ -5107,52 +4982,20 @@ unsafe extern "system" fn slint_drop_wndproc(
         return LRESULT(0);
     }
     if msg == TRAY_CALLBACK_MSG {
-        let mouse = (lparam.0 & 0xFFFF) as u32;
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            if mouse == 0x0205 {
-                // WM_RBUTTONUP: context menu (Open / Exit), same as canvas.
-                let visible = state.visible.load(std::sync::atomic::Ordering::SeqCst);
-                match show_tray_menu(hwnd, visible) {
-                    TRAY_MENU_OPEN => {
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || slint_window_show(&state));
-                    }
-                    TRAY_MENU_EXIT => {
-                        remove_tray_icon(hwnd);
-                        SLINT_TRAY_INSTALLED.store(false, std::sync::atomic::Ordering::SeqCst);
-                        let state = state.clone();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            slint_window_hide(&state);
-                            slint::quit_event_loop();
-                        });
-                    }
-                    _ => {}
-                }
-            } else if mouse == 0x0202 {
-                // WM_LBUTTONUP: toggle launcher visibility.
-                let state = state.clone();
-                let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-            }
-        }
+        // Slint's SystemTrayIcon owns its own native HWND and callbacks;
+        // no raw Shell_NotifyIcon messages arrive on this subclass anymore.
         return LRESULT(0);
     }
     if msg == WM_HOTKEY {
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            let state = state.clone();
-            let _ = slint::invoke_from_event_loop(move || slint_window_toggle(&state));
-        }
+        tracing::info!("tray: Ctrl+Alt+Space received");
+        let _ = slint::invoke_from_event_loop(slint_tray_toggle_launcher);
         return LRESULT(0);
     }
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE {
         // Close X hides to tray directly in the WndProc: never forward to
         // winit/DefWindowProcW, which would destroy the window and exit.
-        if let Some(state) = SLINT_TRAY_STATE.get() {
-            let state = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                tracing::info!("tray close: hiding launcher to tray");
-                slint_window_hide(&state);
-            });
-        }
+        tracing::info!("tray close: WM_CLOSE received");
+        let _ = slint::invoke_from_event_loop(slint_tray_hide_launcher);
         return LRESULT(0);
     }
     let prev = SLINT_PREV_WNDPROC.lock().ok().and_then(|g| *g);
@@ -5187,6 +5030,14 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
     SLINT_LAUNCHER_HWND.store(hwnd_val as usize, std::sync::atomic::Ordering::SeqCst);
     *SLINT_DROP_WEAK.lock().unwrap_or_else(|e| e.into_inner()) = Some(weak);
     unsafe {
+        // Ctrl+Alt+Space global hotkey lives on the real launcher HWND.
+        use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS};
+        static HOTKEY_DONE: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if !HOTKEY_DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let ok = RegisterHotKey(hwnd, 100, HOT_KEY_MODIFIERS(0x0001 | 0x0002), 0x20).is_ok();
+            tracing::info!(ok, "slint tray: Ctrl+Alt+Space registered");
+        }
         let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if prev != 0 {
             *SLINT_PREV_WNDPROC.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -5199,23 +5050,27 @@ fn install_slint_drop_target(ui: &LauncherWindow, weak: slint::Weak<LauncherWind
 
 fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     let ui = LauncherWindow::new().map_err(|e| CoreError::Message(e.to_string()))?;
+    let tray = FluidOSTray::new().map_err(|e| CoreError::Message(e.to_string()))?;
     let state = std::rc::Rc::new(RefCell::new(SlintSyncState::default()));
     let weak = ui.as_weak();
 
-    // Close hides to the tray (Rust-side window API; the .slint Window
-    // element has no close-requested callback).
-    #[cfg(windows)]
-    let slint_tray_state = std::sync::Arc::new(SlintTrayState {
-        weak: weak.clone(),
-        visible: std::sync::atomic::AtomicBool::new(!autostart_hidden),
-    });
     #[cfg(windows)]
     {
-        let tray_state = slint_tray_state.clone();
+        SLINT_LAUNCHER_WEAK.with(|c| *c.borrow_mut() = Some(weak.clone()));
+        SLINT_TRAY_WEAK.with(|c| *c.borrow_mut() = Some(tray.as_weak()));
+        SLINT_LAUNCHER_VISIBLE.with(|c| c.set(!autostart_hidden));
         ui.window().on_close_requested(move || {
-            slint_window_hide(&tray_state);
+            slint_tray_hide_launcher();
             slint::CloseRequestResponse::HideWindow
         });
+        tray.on_open_fluidos(|| {
+            let _ = slint::invoke_from_event_loop(|| slint_tray_show_launcher(false));
+        });
+        tray.on_exit_fluidos(|| {
+            let _ = slint::invoke_from_event_loop(slint_tray_exit);
+        });
+        tray.show().map_err(|e| CoreError::Message(e.to_string()))?;
+        tracing::info!("slint tray: SystemTrayIcon visible");
     }
 
     {
@@ -5753,10 +5608,9 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
 
     let timer_weak = ui.as_weak();
     let timer_state = state.clone();
-    let tray_state = slint_tray_state.clone();
     let timer = slint::Timer::default();
     let mut last_titlebar_dark: Option<bool> = None;
-    let mut tray_retry_ticks: u32 = 0;
+    let mut alive_ticks: u32 = 0;
     timer.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || {
         let Some(ui) = timer_weak.upgrade() else { return };
         #[cfg(windows)]
@@ -5764,11 +5618,14 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
             install_slint_drop_target(&ui, ui.as_weak());
         }
         #[cfg(windows)]
-        if !SLINT_TRAY_INSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
-            tray_retry_ticks += 1;
-            if tray_retry_ticks >= 10 {
-                tray_retry_ticks = 0;
-                install_slint_tray(&ui, tray_state.clone());
+        {
+            alive_ticks += 1;
+            if alive_ticks >= 300 {
+                alive_ticks = 0;
+                tracing::info!(
+                    visible = SLINT_LAUNCHER_VISIBLE.with(|c| c.get()),
+                    "fluidos supervisor alive"
+                );
             }
         }
         #[cfg(windows)]
@@ -5813,9 +5670,8 @@ fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     if autostart_hidden {
         ui.hide();
     }
-    #[cfg(windows)]
-    install_slint_tray(&ui, slint_tray_state.clone());
     slint::run_event_loop().map_err(|e| CoreError::Message(e.to_string()))?;
+    tracing::info!("fluidos supervisor event loop exited");
     drop(timer);
 
     // Stop all children so no orphan runtimes survive the supervisor.
@@ -8469,6 +8325,13 @@ fn run() -> CoreResult<()> {
         );
         register_toast_aumid();
     }
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        tracing::error!(location = %loc, message = %info, "fluidos panic");
+    }));
 
     if let Some(path) = runtime_path {
         let pipe = pipe_name.unwrap_or_default();
