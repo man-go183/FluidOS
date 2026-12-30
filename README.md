@@ -27,9 +27,8 @@ and permission controls.
 
 FluidOS runs on **Windows 10/11 (x64)**. Rust is not required to use it.
 
-1. In this repo's **Actions** tab, run **Build FluidOS (manual)**.
-2. Download the `fluidos-build3` artifact and unzip it.
-3. Run `fluidos.exe`. Drop a `.js` file or an experience folder onto the
+1. Download the build and unzip it.
+2. Run `fluidos.exe`. Drop a `.js` file or an experience folder onto the
    launcher (or click **+**) to install and launch it. `fluidos.exe <path>`
    runs a file directly.
 
@@ -54,17 +53,4 @@ overridable in Settings or via `FLUIDOS_DATA_DIR`).
   editor, runtime, sandbox; UI in `ui/launcher.slint`.
 - `assets/` — executable and tray icons, sample image, vendored Monaco editor.
 - `config/engine.json` — example config (a missing file is fine).
-- `.github/workflows/build.yml` — manual build workflow
-  (`github-workflows/build.yml` is a copy).
 - `docs/`, `SPEC.md` — documentation and design notes.
-
-## Building from source (optional)
-
-Requires Rust and MSVC on Windows:
-
-```sh
-cargo test --workspace
-cargo build --release --workspace
-```
-
-The exe is at `target/release/fluidos.exe`; copy `assets/` next to it.
