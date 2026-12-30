@@ -22,18 +22,86 @@ Conventions used below:
 | API | Returns | Notes |
 |---|---|---|
 | `Engine.version` | string | API version string |
-| `Engine.createWindow(opts)` | window handle | `await` friendly. Opts: `title, x, y, width, height, style ("titled"\|"borderless"), shape ("rect"\|"rounded"\|"ellipse"), radius, alpha, alwaysOnTop, clickThrough` |
+| `Engine.createWindow(opts)` | window handle | `await` friendly. See [Window options](#window-options) |
 | `Engine.closeWindow(handleOrId)` | — | |
 | `Engine.getWindowState(handleOrId)` | state object \| `null` | |
 | `Engine.onEvent(fn)` | — | global handler, receives every event for every window of this experience |
 | `Engine.log(...args)` | — | also `console.log/warn/error` → `data/<experience>/supervisor.log` |
-| `Engine.fetch(url)` | `{ status, ok, text }` | blocking WinHTTP GET, http/https, body capped at 10 MiB. Toggle: `network` |
+| `Engine.setAlive(bool)` | — | declares headless stay-alive; needs Headless chip + `onLastWindowClosed` |
+| `Engine.onLastWindowClosed(fn)` | — | return exactly `true` to stay headless; see [Lifecycle](#lifecycle) |
+| `Engine.fetch(url[, opts])` | `{ status, ok, text, bytes }` | WinHTTP, http/https; methods, headers, body, proxy, timeoutMs. Toggle: `network` |
+| `Engine.fetchStream(url[, opts])` | `{ status, ok, total }` | `onChunk(bytes, totalSeen)` per chunk. Toggle: `network` |
+| `Engine.download(url, relPath)` | `{ status, ok, path, bytesWritten }` | into `data/<experience>/`. Toggles: `network`, `files` (when writes are restricted) |
+| `Engine.webSocket(url[, opts])` | socket | `send`, `poll(timeoutMs)`, `close`; `protocols`, `timeoutMs`. Toggle: `network` |
+| `Engine.send(name, data)` | boolean | supervisor-brokered message to running instances; mailboxed if stopped (cap 100). Toggle: `messaging` |
+| `Engine.broadcast(data)` | boolean | to every other running experience (never mailboxed). Toggle: `messaging` |
+| `await Engine.request(name, data[, timeoutMs])` | reply | first responder wins; rejects on timeout (default 10s). Toggle: `messaging` |
+| `Engine.onMessage((data, from, at) => {})` | — | held until registered. Toggle: `messaging` |
+| `Engine.onRequest((data, from) => valueOrPromise)` | — | resolved value is the reply. Toggle: `messaging` |
+| `await Engine.listExperiences()` | array | `[{name, instance, running, headless}]` |
+| `Engine.selfName()` | string | this experience's folder name |
 | `Engine.storage.set(key, value)` | `true` | string store, persisted |
 | `Engine.storage.get(key)` | string \| `null` | |
 | `Engine.storage.delete(key)` | boolean (existed) | |
 | `Engine.storage.keys()` | `string[]` sorted | |
 | `Engine.storage.clear()` | — | |
 | `setTimeout(fn, ms, ...args)` / `setInterval` / `clearTimeout(id)` / `clearInterval(id)` | timer id | serviced from the message loop |
+
+### Window options
+
+`createWindow(opts)` accepts:
+
+| Option | Details |
+|---|---|
+| `title`, `x`, `y`, `width`, `height` | `style`: `"titled"` (default) or `"borderless"` |
+| `alpha` | `0..255` (default `255`); `< 255` makes a layered window |
+| `alwaysOnTop`, `clickThrough`, `visible` | booleans (all default `false` except `visible: true`) |
+| `shape` | `"rect"` / `"rounded"` / `"ellipse"` / `"custom"` / `"svg"`; see [Shapes](#shapes) |
+| `radius`, `points`, `path`, `viewBox` | shape parameters; see [Shapes](#shapes) |
+| `backdrop` | `"auto"` / `"none"` / `"mica"` / `"acrylic"` / `"tabbed"`; see [Backdrops](#backdrops) |
+| `backdropTint`, `backdropOpacity`, `backdropBlur` | shaped-acrylic knobs; see [Backdrops](#backdrops) |
+| `monitor` | display index (`Engine.system.displays()` order) or `"primary"`; given `x`/`y` relative to it, omitted axes center |
+| `anchor`, `placement`, `offsetX`, `offsetY` | `anchor`: rect (e.g. another `getState()`); `placement`: `below` (default) / `above` / `left` / `right`. Wins over `x`/`y`/`monitor` |
+| `transformX`, `transformY`, `transformScale` | DirectComposition visual transform; ignored on the HWND backend |
+
+### Shapes
+
+| `shape` | Extra options | Details |
+|---|---|---|
+| `rect` / `rectangle` | — | Default; rectangular region. |
+| `rounded` | `radius` (px, default **18**; also inline `"rounded:24"`) | Rounded rectangle region. |
+| `ellipse` | — | Elliptical region. |
+| `custom` | `points: [[x,y], …]` (required, normalized `0..=1` fractions of width/height) | Polygon mask; scales with resizes. Fewer than 3 points falls back to a rectangle. |
+| `svg` | `path: "M…"` (required), optional `viewBox: [w, h]` | Path flattened to polygon points. Supported: `M L H V C Q S Z` (curves flattened); `A` arcs are rejected. Without `viewBox`, fitted to bounding box. |
+
+Resizing preserves the current shape. Changing shape rebuilds the composition
+acrylic clip on acrylic windows.
+
+### Backdrops
+
+`backdrop` / `w.setBackdrop(kind[, opts])` accepts `auto | none | mica | acrylic | tabbed`
+(aliases `mainwindow` = mica, `transient` = acrylic; default `none`). Materials
+are visible through transparent window pixels (`alpha: 0` or `#AARRGGBB` colors).
+
+- **Windows 11:** `DWMWA_SYSTEMBACKDROP_TYPE` sets the material (mica =
+  `DWMSBT_MAINWINDOW`, acrylic = `DWMSBT_TRANSIENTWINDOW`, tabbed =
+  `DWMSBT_TABBEDWINDOW`, auto = `DWMSBT_AUTO`); tint/blur are OS-controlled.
+- **Windows 10:** `DWMWA_SYSTEMBACKDROP_TYPE` is ignored, so all kinds fall
+  back to `DwmExtendFrameIntoClientArea`, `DwmEnableBlurBehindWindow`, and
+  accent acrylic (`WCA_ACCENT_POLICY`, state 4, default tint `0x99000000`).
+- **Shaped acrylic:** `backdrop: "acrylic"` on an opaque (`alpha: 255`),
+  non-`clickThrough` window with any shape uses the DirectComposition acrylic
+  engine (Direct2D Gaussian blur + tint sprite clipped to the shape); falls
+  back to DWM if engine creation fails.
+
+| Knob | `createWindow` / `setBackdrop` | Default | Applies to |
+|---|---|---|---|
+| Tint color | `backdropTint` / `tint` (`#RRGGBB`) | `#0A0A0E` | Shaped acrylic only; alpha forced opaque |
+| Tint strength | `backdropOpacity` / `opacity` (`0..1`) | `0.45` | Shaped acrylic only; updates live |
+| Blur radius | `backdropBlur` / `blur` (px, `>= 0`) | `16` | Shaped acrylic only; rebuilds the engine |
+
+`mica` / `tabbed` / `auto`, `alpha < 255`, and click-through windows use DWM
+only and ignore these knobs.
 
 ### Window handle
 
@@ -50,7 +118,11 @@ Conventions used below:
 | `w.setClickThrough(bool)` | — | mouse passes through the window |
 | `w.setAlwaysOnTop(bool)` | — | |
 | `w.setPosition(x, y)` / `w.setSize(w, h)` | — | |
-| `w.close()` | — | closing the last visible window ends the experience process |
+| `w.setShape(kind[, opts])` | — | `rect\|rounded\|ellipse\|custom\|svg`; see [Shapes](#shapes) |
+| `w.setBackdrop(kind[, opts])` | — | see [Backdrops](#backdrops) |
+| `w.setTransform(x, y, scale)` | — | DComp backend only |
+| `w.setVisible(bool)` / `w.hide()` / `w.show()` | — | independent visibility (hidden window still exists) |
+| `w.close()` | — | closes the window; ends the runtime unless staying headless |
 | `w.getState()` | `{id,x,y,width,height,alpha,clickThrough,alwaysOnTop}` \| `null` | |
 | `w.onMouseDown(fn)` `w.onMouseUp(fn)` `w.onMouseMove(fn)` `w.onMouseDoubleClick(fn)` `w.onKeyDown(fn)` `w.onKeyUp(fn)` | — | per-window handlers |
 | `w.onEvent(fn)` | — | all event types for this window |
@@ -59,6 +131,22 @@ Conventions used below:
 
 Esc is a normal `keyDown` event (virtual-key code 27). The engine never
 force-closes on Esc — handle it in your script if you want Esc to close.
+
+## Lifecycle
+
+By default closing the last **existing** window ends the runtime. To stay
+alive with zero windows (timers, network, file watchers) until Stop:
+
+```js
+Engine.setAlive(true);
+Engine.onLastWindowClosed(() => true);
+```
+
+All three must agree: `Engine.setAlive(true)` was called, the **Headless**
+toggle is effectively on, and `onLastWindowClosed` returns exactly `true`
+(silence, a non-`true` return, or a throw → stop). The decision is re-asked
+whenever the window count returns to zero. A running headless experience is
+marked `· headless` in the launcher.
 
 ## Engine.system
 
@@ -93,8 +181,8 @@ force-closes on Esc — handle it in your script if you want Esc to close.
 | `toast(title, body)` | `notify` | WinRT toast (attributed to FluidOS), boolean — best-effort |
 | `screenshot([path])` | `screenshot` | full-screen BMP, returns saved path |
 | `screenshotRegion(x, y, w, h[, path])` | `screenshot` | screen-region BMP clamped to the screen, returns saved path |
-| `openUrl(url)` | `shell` | boolean (ShellExecute) |
-| `openPath(path)` | `shell` | boolean (ShellExecute "open") |
+| `openUrl(url)` | `shell` | boolean (ShellExecute); empty URLs rejected |
+| `openPath(path)` | `shell` | boolean (ShellExecute "open"); empty paths rejected |
 | `network()` | `network` | `{ ipv4: [...], wifi: bool, ethernet: bool }` |
 | `displays()` | `display` | `[{ name, primary, x, y, width, height, dpi }]` |
 | `screen()` | `display` | `{ width, height }` of the primary display |
@@ -122,9 +210,14 @@ undocumented `IPolicyConfig` COM interface — deliberately not exposed).
 
 ## Permissions (capability toggles)
 
-All 18 capability toggles live in the launcher per experience and persist in
-`data/<experience>/permissions.json`, plus two header-row chips (see below).
-Mapping:
+20 toggles live in the launcher per experience and persist in
+`data/<experience>/permissions.json`, plus header-row chips (see below).
+By default the launcher shows only the chips requested by the selected
+experience's entry script (static scan, including `Engine.system` aliases
+like `const S = Engine.system`), plus the always-visible Sandbox chip;
+**Show all** reveals the rest for dynamically-dispatched APIs. The scan is
+a display filter only — runtime gating is the enforcement. Chip widths stay
+constant when toggled so neighboring chips don't shift.
 
 | Toggle | APIs |
 |---|---|
@@ -136,7 +229,7 @@ Mapping:
 | `notify` | `notify`, `toast` |
 | `screenshot` | `screenshot`, `screenshotRegion` |
 | `shell` | `openUrl`, `openPath` |
-| `network` | `Engine.fetch`, `network()` |
+| `network` | `Engine.fetch`, `Engine.fetchStream`, `Engine.download`, `Engine.webSocket`, `network()` |
 | `display` | `displays`, `screen` |
 | `windows` | `listWindows`, `focusWindow`, `closeAppWindow` |
 | `processes` | `processes`, `killProcess` |
@@ -146,23 +239,31 @@ Mapping:
 | `brightness` | `brightness`, `setBrightness` |
 | `wifi` | `wifi`, `wifiConnect` |
 | `devices` | `printers`, `bluetoothDevices` |
-| Sandbox (per-experience chip) | launch token: ON = restricted Low-integrity sandbox (default); OFF = full-user token with Job limits (confirmation required; explicit per-experience choice wins over the Settings default) |
-| Write files (chip, shown only while sandbox is OFF; reset OFF on every sandbox ON→OFF transition) | `writeFile`, `registryWriteString` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
+| `headless` | `Engine.setAlive` / `onLastWindowClosed` stay-alive (see [Lifecycle](#lifecycle)) |
+| `messaging` | `Engine.send`, `broadcast`, `request`, `onMessage`, `onRequest` |
+
+| Header chip | Effect |
+|---|---|
+| Sandbox (per-experience chip) | ON = restricted Low-integrity sandbox (default); OFF = full-user token with Job limits (confirmation required; explicit per-experience choice wins over the Settings default) |
+| Write files (shown only while sandbox is OFF; reset OFF on every sandbox ON→OFF transition) | `writeFile`, `registryWriteString`, `download` — only consulted while sandbox is OFF; sandboxed writes and `storage.*` are unaffected |
 | CPU (per-experience chip, preset cycle) | Job Object CPU-rate hard cap in cores (0.5/1/2/4); per-experience value clamped by the Settings ceiling (default 2 cores, max 4) |
 | Disk data (per-experience chip, preset cycle) | `data/<experience>/` quota (64 MiB/256 MiB/1 GiB presets): `storage.set` rejects over-quota writes, supervisor warns on breach; clamped by the Settings ceiling (default 256 MiB) |
 | Sandbox fail-closed (Settings toggle) | ON: a failed sandbox spawn refuses to launch instead of falling back to the weaker Job-only spawn |
 
-Sensitive calls (`clipboardSet`, `screenshot`, `screenshotRegion`, `openUrl`, `openPath`, `registryWriteString`, `killProcess`, `writeFile`, `download`) write an `AUDIT` line (api + experience) to the experience log.
+Sensitive calls (`clipboardSet`, `screenshot`, `screenshotRegion`, `openUrl`,
+`openPath`, `registryWriteString`, `killProcess`, `writeFile`, `download`)
+write an `AUDIT` line (api + experience) to the experience log.
 
 ## Settings, profiling, sandbox (launcher)
 
 - **Settings** (launcher header button): data-folder override (restart
   to apply), autostart-at-login (starts hidden in the tray), language
   Auto/English (English only today; Auto follows the Windows UI
-  language), render backend (HWND default vs DirectComposition),
-  sandbox mode, and editor backend (WebView2+Monaco vs RichEdit).
-  Backend/sandbox/editor changes apply to experiences/editors started
-  afterwards.
+  language), theme (System/Dark/Light), render backend
+  (DirectComposition default vs HWND), sandbox mode, editor backend
+  (WebView2+Monaco vs RichEdit), and network cap ceilings (`fetch_mb`,
+  `download_mb`, `stream_mb`). Backend/sandbox/editor changes apply to
+  experiences/editors started afterwards.
 - **Launch at startup** is per-experience (chip beside Permissions,
   default OFF). Only marked experiences launch at FluidOS start;
   recents only affect list order.

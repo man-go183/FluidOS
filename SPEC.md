@@ -2,8 +2,8 @@
 
 ## Experience lifecycle (decided 2026-12-23)
 
-Current behavior being replaced: closing an experience's last visible
-window ends its runtime process. No headless mode exists.
+Implemented: closing an experience's last visible window ends its runtime
+process unless it opts into headless stay-alive via the contract below.
 
 Decisions:
 
@@ -39,8 +39,9 @@ Decisions:
    over the pipe (liveness proof). Idle caps revisited only if abuse
    appears.
 
-Not decided yet: inter-experience wake-up triggers for headless
-experiences (future comms work).
+Inter-experience messaging is implemented (`Engine.send/broadcast/request`,
+`onMessage/onRequest`); wake-up of headless experiences from incoming
+messages is not implemented.
 
 ## Roadmap order (from friend's review discussion, 2026-12-23)
 
@@ -70,9 +71,11 @@ already outdated — the full network extension shipped and is proven):
    sensitive APIs. Still open: AppContainer tokens — needs
    `CreateAppContainerToken`, undocumented/absent in windows 0.58.)
 
-Deferred Build 4 UI bits (panel scan-filtering, launcher theme lag) ride
-along with the launcher UI work whenever that happens; they are not the
-next feature.
+**Launcher UI (implemented 2026-12-29):** native Slint launcher
+(`ui/launcher.slint`) with SystemTrayIcon, panel scan-filtering,
+permission chip stability, and zero-experience empty state replaced the
+legacy canvas launcher. The theme live-switch repaint lag remains a polish
+item.
 
 **Build 4 launcher technology (decided by user, 2026-12-25): Slint.**
 The launcher UI moves from hand-drawn Win32 canvas (engine-win) to
@@ -101,17 +104,21 @@ with zero behaviour change. Already-split areas (engine-core modules,
 engine-win UIA/test runner, engine-host sandbox/webedit/diagnostics) stay
 as-is.
 
-## Implementation status (2026-12-23)
+## Implementation status (updated 2026-12-29)
 
 Lifecycle implemented, built, and **runtime-proven** (supervisor-81:
 last window closed, `onLastWindowClosed` voted stay, JS ticks continued
 headless indefinitely; shapes expansion — custom polygon + SVG path masks
-+ `w.setShape()` — also runtime-proven same build). Repo head at proof
-time: `99f64bd` + README doc commit. **Panel scan-filter implemented**
-(same build round, after user correction — it is host logic, not UI work
-to defer): entry scan → requested chips only + Sandbox + show-all
-fallback, cached by (path, mtime).
++ `w.setShape()` — also runtime-proven same build). **Panel scan-filter
+implemented** (entry scan → requested chips only + Sandbox + show-all
+fallback, including `Engine.system` aliases, with constant chip widths).
 
 Update 2026-12-25: shapes + inter-experience communication both
-runtime-proven (see roadmap items 2–3). Next per roadmap: security
-strengthening and formal extension architecture passes.
+runtime-proven (see roadmap items 2–3).
+
+Update 2026-12-29: Slint launcher replaced the canvas launcher, tray and
+empty state shipped, and three current-head fixes landed (empty openUrl/
+openPath crash guard, permission chip scan-filter for `Engine.system`
+aliases, constant permission chip font weight). Latest green Actions
+build: `#157` on `08d5e5a`; runtime verification of the new head is
+pending.

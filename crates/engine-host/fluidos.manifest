@@ -3,9 +3,8 @@
   <assemblyIdentity type="win32" name="FluidOS" version="0.1.0.0" processorArchitecture="*"/>
   <!-- Compatibility only: declaring supported OS versions stops the
        version lie (GetVersionEx/RtlGetVersion reporting 6.2 on
-       Windows 10/11). Deliberately NO dpiAwareness or trustInfo
-       elements — DPI and UAC behavior stay exactly as without a
-       manifest. -->
+       Windows 10/11). No dpiAwareness or trustInfo here: Per-Monitor
+       v2 DPI awareness is set in code and UAC behavior is unchanged. -->
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/> <!-- Windows 7 -->

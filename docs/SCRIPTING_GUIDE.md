@@ -58,6 +58,12 @@ and **Write files** (pill shown only while the sandbox is off, reset OFF
 every time the sandbox is turned off; while the sandbox is off, file and
 registry writes are blocked until it is on).
 
+By default the launcher shows only chips for APIs used by the selected
+entry script (plus Sandbox); click **Show all** to see the rest. The scan
+only filters which chips are displayed — the toggle state is what enforces
+access. There are 20 toggles in total, including **Headless** and
+**Messaging** (see [API_REFERENCE.md](API_REFERENCE.md#permissions-capability-toggles)).
+
 ## Writing code
 
 Top-level `await` and `setTimeout`/`setInterval` work. Timers and event
@@ -90,6 +96,9 @@ Notes:
   Experiences that need to live without windows (watchers, timers) should
   keep a hidden window or simply not create windows at all — a script
   that never creates a window keeps running until stopped or it errors.
+  To stay alive after the last window closes, call `Engine.setAlive(true)`
+  and `Engine.onLastWindowClosed(() => true)` and turn on the **Headless**
+  toggle; see [Lifecycle](API_REFERENCE.md#lifecycle).
 - **Redrawing is immediate**: draw calls queue and paint on the next
   repaint. For animation, redraw on a timer tick.
 - **Storage** (`Engine.storage`) is per-experience and persists across
@@ -109,9 +118,9 @@ Notes:
   The editor also creates/renames/deletes root-level files and shows a
   console pane with the tail of the experience log.
 - **Launcher lifetime**: closing the launcher hides it to the tray
-  (experiences keep running). Tray icon: left-click toggles the launcher,
-  right-click → Exit stops everything. `Ctrl+Alt+Space` toggles the
-  launcher too.
+  (experiences keep running). Tray icon: left-click opens the launcher,
+  right-click shows a menu (Open FluidOS / Exit FluidOS; Exit stops
+  everything). `Ctrl+Alt+Space` toggles the launcher.
 
 ## Debugging
 
@@ -147,7 +156,8 @@ Common failures and what they mean:
 - **Settings** (launcher header button): data-folder override (restart
   to apply), autostart-at-login (starts hidden in the tray), language
   Auto/English (English only today; Auto follows the Windows UI
-  language), render backend (HWND default vs DirectComposition),
+  language), theme (System/Dark/Light), render backend
+  (DirectComposition default vs HWND),
   sandbox mode, and editor backend (WebView2+Monaco vs RichEdit).
   Backend/sandbox/editor changes apply to experiences/editors started
   afterwards.
