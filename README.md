@@ -27,10 +27,14 @@ and permission controls.
 
 FluidOS runs on **Windows 10/11 (x64)**. Rust is not required to use it.
 
-1. Download the build and unzip it.
+1. Download the latest build — [`fluidos-build3`](https://github.com/man-go183/FluidOS/actions/runs/52578608965#artifacts)
+   (GitHub sign-in required; expires 2027-03-29) — and unzip it.
 2. Run `fluidos.exe`. Drop a `.js` file or an experience folder onto the
    launcher (or click **+**) to install and launch it. `fluidos.exe <path>`
    runs a file directly.
+
+**Unsigned build:** `fluidos.exe` is not code-signed, so Windows SmartScreen
+may warn before the first run.
 
 Experiences live in `Experiences/`. `settings.json` sits next to the exe;
 logs, storage, and permission state live in `data/` next to the exe (both
