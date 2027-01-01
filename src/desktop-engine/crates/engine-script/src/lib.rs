@@ -816,6 +816,24 @@ fn shape_from_js(shape: &str, opts: Option<&Object>) -> Result<WindowShape, Stri
         "rounded" => Ok(WindowShape::Rounded {
             radius: inline_radius.or(radius_opt).unwrap_or(18.0),
         }),
+        "corners" => {
+            let base = inline_radius.or(radius_opt).unwrap_or(18.0);
+            let get_r = |o: &Object, names: &[&str]| -> Option<f32> {
+                names.iter().find_map(|n| get_opt::<f32>(o, n).ok().flatten())
+            };
+            let (top_left, top_right, bottom_right, bottom_left) = match opts {
+                Some(o) => (
+                    get_r(o, &["topLeft", "tl"]).unwrap_or(base),
+                    get_r(o, &["topRight", "tr"]).unwrap_or(base),
+                    get_r(o, &["bottomRight", "br"]).unwrap_or(base),
+                    get_r(o, &["bottomLeft", "bl"]).unwrap_or(base),
+                ),
+                None => (base, base, base, base),
+            };
+            Ok(WindowShape::Corners {
+                top_left, top_right, bottom_right, bottom_left,
+            })
+        }
         "custom" => {
             let o = opts.ok_or_else(|| {
                 "shape 'custom' requires options with points: [[x,y],...] (0..=1 fractions)"
@@ -837,7 +855,7 @@ fn shape_from_js(shape: &str, opts: Option<&Object>) -> Result<WindowShape, Stri
             )?))
         }
         other => Err(format!(
-            "unknown window shape '{other}' (rect|rounded|ellipse|custom|svg)"
+            "unknown window shape '{other}' (rect|rounded|ellipse|corners|custom|svg)"
         )),
     }
 }
@@ -1324,16 +1342,46 @@ fn make_window_handle<'js>(
         })?,
     )?;
     obj.set(
+        "startDrag",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
+            engine_win::start_drag(id)
+                .map_err(|e| js_err(&ctx, &format!("startDrag failed: {e}")))
+        })?,
+    )?;
+    obj.set(
         "setShape",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'js>, shape: String, rest: Rest<Value<'js>>| -> Result<(), Error> {
-                let opts_value = rest.first().cloned();
-                let opts_obj = opts_value.as_ref().and_then(|v| v.as_object());
+                let args: Vec<Value<'js>> = rest.iter().cloned().collect();
+                let first_is_num = args.first().map(|v| v.as_number().is_some()).unwrap_or(false);
+                let (opts_obj, dur_idx) = if first_is_num {
+                    (None, 0)
+                } else {
+                    (args.first().and_then(|v| v.as_object()), 1)
+                };
                 let built = shape_from_js(&shape, opts_obj)
                     .map_err(|m| js_err(&ctx, &m))?;
-                engine_win::set_window_shape(id, built)
-                    .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
+                let duration_ms = args.get(dur_idx)
+                    .and_then(|v| v.as_number())
+                    .unwrap_or(0.0)
+                    .max(0.0) as u32;
+                let easing = match args.get(dur_idx + 1)
+                    .and_then(|v| v.as_string())
+                    .and_then(|s| s.to_string_lossy().ok())
+                    .as_deref()
+                {
+                    Some("linear") => engine_win::Easing::Linear,
+                    Some("easeInOut") | Some("ease-in-out") => engine_win::Easing::EaseInOut,
+                    _ => engine_win::Easing::EaseOut,
+                };
+                if duration_ms == 0 {
+                    engine_win::set_window_shape(id, built)
+                        .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
+                } else {
+                    engine_win::set_window_shape_with_animation(id, built, duration_ms, easing)
+                        .map_err(|e| js_err(&ctx, &format!("setShape failed: {e}")))
+                }
             },
         )?,
     )?;

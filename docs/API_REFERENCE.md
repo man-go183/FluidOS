@@ -56,8 +56,8 @@ Conventions used below:
 | `title`, `x`, `y`, `width`, `height` | `style`: `"titled"` (default) or `"borderless"` |
 | `alpha` | `0..255` (default `255`); `< 255` makes a layered window |
 | `alwaysOnTop`, `clickThrough`, `visible` | booleans (all default `false` except `visible: true`) |
-| `shape` | `"rect"` / `"rounded"` / `"ellipse"` / `"custom"` / `"svg"`; see [Shapes](#shapes) |
-| `radius`, `points`, `path`, `viewBox` | shape parameters; see [Shapes](#shapes) |
+| `shape` | `"rect"` / `"rounded"` / `"ellipse"` / `"corners"` / `"custom"` / `"svg"`; see [Shapes](#shapes) |
+| `radius`, `topLeft`, `topRight`, `bottomRight`, `bottomLeft`, `points`, `path`, `viewBox` | shape parameters; see [Shapes](#shapes) |
 | `backdrop` | `"auto"` / `"none"` / `"mica"` / `"acrylic"` / `"tabbed"`; see [Backdrops](#backdrops) |
 | `backdropTint`, `backdropOpacity`, `backdropBlur` | shaped-acrylic knobs; see [Backdrops](#backdrops) |
 | `monitor` | display index (`Engine.system.displays()` order) or `"primary"`; given `x`/`y` relative to it, omitted axes center |
@@ -71,11 +71,22 @@ Conventions used below:
 | `rect` / `rectangle` | — | Default; rectangular region. |
 | `rounded` | `radius` (px, default **18**; also inline `"rounded:24"`) | Rounded rectangle region. |
 | `ellipse` | — | Elliptical region. |
+| `corners` | `topLeft`, `topRight`, `bottomRight`, `bottomLeft` (px; shorthands `tl`,`tr`,`br`,`bl`; `radius` sets all four, default **18**) | Independent corner radii. Adjacent radii are scaled down together if they would overlap on an edge. |
 | `custom` | `points: [[x,y], …]` (required, normalized `0..=1` fractions of width/height) | Polygon mask; scales with resizes. Fewer than 3 points falls back to a rectangle. |
 | `svg` | `path: "M…"` (required), optional `viewBox: [w, h]` | Path flattened to polygon points. Supported: `M L H V C Q S Z` (curves flattened); `A` arcs are rejected. Without `viewBox`, fitted to bounding box. |
 
 Resizing preserves the current shape. Changing shape rebuilds the composition
-acrylic clip on acrylic windows.
+acrylic clip on acrylic windows (custom polygon clips update in place during
+shape animation).
+
+Animating shapes: `w.setShape(kind[, opts][, durationMs[, easing]])` morphs the
+window outline between any two shapes over `durationMs` (`opts` may be omitted
+or `null` when the shape has no options, e.g.
+`w.setShape("ellipse", 700, "easeInOut")`; optional easing:
+`"linear"`, `"easeInOut"` (default), `"easeOut"` — same names as element
+`animate`). Duration `0` or omitted applies instantly. Shape animation steps
+on the same 16 ms timer as retained UI animations; calling `setShape` again
+cancels the in-flight morph.
 
 ### Backdrops
 
@@ -118,7 +129,8 @@ only and ignore these knobs.
 | `w.setClickThrough(bool)` | — | mouse passes through the window |
 | `w.setAlwaysOnTop(bool)` | — | |
 | `w.setPosition(x, y)` / `w.setSize(w, h)` | — | |
-| `w.setShape(kind[, opts])` | — | `rect\|rounded\|ellipse\|custom\|svg`; see [Shapes](#shapes) |
+| `w.startDrag()` | — | Start a native OS window move; call inside a `mouseDown` handler (e.g. to drag a borderless window by a custom header). Ends on mouse release. |
+| `w.setShape(kind[, opts[, durationMs[, easing]]])` | — | `rect\|rounded\|ellipse\|corners\|custom\|svg`; `durationMs > 0` morphs; see [Shapes](#shapes) |
 | `w.setBackdrop(kind[, opts])` | — | see [Backdrops](#backdrops) |
 | `w.setTransform(x, y, scale)` | — | DComp backend only |
 | `w.setVisible(bool)` / `w.hide()` / `w.show()` | — | independent visibility (hidden window still exists) |

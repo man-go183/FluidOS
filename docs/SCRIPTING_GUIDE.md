@@ -85,6 +85,15 @@ Engine.onEvent((ev) => Engine.log("event", ev.type, ev.windowId));
 
 Notes:
 
+- Window shapes (`shape` / `w.setShape`) shape the OS window itself;
+  `w.setShape(kind[, opts][, durationMs[, easing]])` animates between any
+  two shapes over `durationMs` (0 = instant). See the API reference.
+  Example: `w.setShape("corners", { topLeft: 40, topRight: 8, bottomRight: 40, bottomLeft: 8 })`
+  then `w.setShape("ellipse", 600, "easeInOut")` to morph it into an ellipse.
+- For a custom header on a `style: "borderless"` window, call `w.startDrag()`
+  from a `mouseDown` handler inside the header area to let Windows move the
+  window natively until the mouse is released.
+
 - Closing an experience's **last visible window ends its process**.
   Experiences that need to live without windows (watchers, timers) should
   keep a hidden window or simply not create windows at all — a script

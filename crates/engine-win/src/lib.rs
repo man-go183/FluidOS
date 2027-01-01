@@ -6,6 +6,7 @@
 //! All HWNDs are owned on the calling UI thread (Win32 requirement).
 
 use engine_core::{CoreError, CoreResult};
+mod shape;
 
 /// `WM_USER + 2137` (3161): cross-thread app message. The editor thread
 /// posts this to the launcher/supervisor window; `window_proc` forwards it
@@ -38,6 +39,15 @@ pub enum WindowShape {
     Rectangle,
     Rounded { radius: f32 },
     Ellipse,
+    /// Independent corner radii in pixels (top-left, top-right,
+    /// bottom-right, bottom-left). Radii are clamped so adjacent corners
+    /// never overlap on an edge.
+    Corners {
+        top_left: f32,
+        top_right: f32,
+        bottom_right: f32,
+        bottom_left: f32,
+    },
     /// Custom polygon mask. Points are normalized fractions (0..=1 of the
     /// window width/height), scaled to pixels when the region is applied —
     /// so the mask follows resizes. Fewer than 3 points means rectangle.
@@ -295,6 +305,17 @@ pub enum Easing {
     EaseInOut,
 }
 
+impl Easing {
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Easing::Linear => t,
+            Easing::EaseOut => 1.0 - (1.0 - t).powi(3),
+            Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
 /// Description of one retained native UI element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ElementSpec {
@@ -444,6 +465,25 @@ pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
     #[cfg(not(windows))]
     {
         let _ = (id, shape);
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
+}
+
+/// Animate a window's shape from its current shape to `shape` over
+/// `duration_ms`. `duration_ms == 0` applies immediately.
+pub fn set_window_shape_with_animation(
+    id: WindowId,
+    shape: WindowShape,
+    duration_ms: u32,
+    easing: Easing,
+) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_window_shape_with_animation(id, shape, duration_ms, easing)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, shape, duration_ms, easing);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
 }
@@ -665,6 +705,18 @@ pub fn ui_step(now_ms: u64) -> bool {
     { platform::ui_step(now_ms) }
     #[cfg(not(windows))]
     { let _ = now_ms; false }
+}
+
+/// Begin a native mouse-drag move of a window from its current cursor
+/// position (call from a `mouseDown` handler to drag a borderless window).
+pub fn start_drag(id: WindowId) -> CoreResult<()> {
+    #[cfg(windows)]
+    { platform::start_drag(id) }
+    #[cfg(not(windows))]
+    {
+        let _ = id;
+        Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
+    }
 }
 
 /// Hit-test the retained UI tree and update hover state / native cursor.
@@ -1065,13 +1117,13 @@ mod platform {
     use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-        GetMessageW,
+        GetCursorPos, GetMessageW, GetWindowRect, ReleaseCapture, SetCapture,
         GetWindowLongPtrW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW,
         CS_VREDRAW,
         GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOW, SWP_FRAMECHANGED,
         SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WINDOW_EX_STYLE, WM_CHAR, WM_DESTROY,
-        WM_CLOSE, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
         SW_HIDE, WM_ERASEBKGND, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW,
@@ -1091,6 +1143,21 @@ mod platform {
     pub use test_runner::run_test_file;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+    #[derive(Clone)]
+    struct ShapeAnim {
+        from: WindowShape,
+        to: WindowShape,
+        start_ms: u64,
+        duration_ms: u32,
+        easing: Easing,
+    }
+
+    #[derive(Clone, Copy)]
+    struct DragState {
+        start_cursor: (i32, i32),
+        start_pos: (i32, i32),
+    }
 
     struct NativeWindow {
         #[allow(dead_code)]
@@ -1123,6 +1190,10 @@ mod platform {
         text_formats: HashMap<(String, u32, u16, bool, String, u8), IDWriteTextFormat>,
         /// Retained native element tree (layout, clipping, hover, animations).
         ui: ui::UiTree,
+        /// In-flight window-shape morph (stepped by `ui_step`).
+        shape_anim: Option<ShapeAnim>,
+        /// Active native window drag started by `start_drag`.
+        drag: Option<DragState>,
     }
 
     /// Live DirectComposition objects for one window. Kept alive for
@@ -1338,6 +1409,25 @@ mod platform {
                     let region =
                         CreateEllipticRgn(-d, -d, width as i32 + 1 + d, height as i32 + 1 + d);
                     SetWindowRgn(hwnd, region, true);
+                }
+                WindowShape::Corners { .. } => {
+                    if let Some(points) = crate::shape::shape_polygon(&options.shape, width, height) {
+                        let pts = if dilate {
+                            dilate_polygon(&points, width, height)
+                        } else {
+                            points
+                                .iter()
+                                .map(|(fx, fy)| POINT {
+                                    x: (fx * width as f32).round() as i32,
+                                    y: (fy * height as f32).round() as i32,
+                                })
+                                .collect()
+                        };
+                        let region = CreatePolygonRgn(&pts, WINDING);
+                        SetWindowRgn(hwnd, region, true);
+                    } else {
+                        SetWindowRgn(hwnd, None, true);
+                    }
                 }
                 WindowShape::Custom(points) => {
                     if points.len() >= 3 {
@@ -1692,7 +1782,7 @@ mod platform {
             // windows MUST keep their redirection bitmap, otherwise the
             // HWND target draws to a surface DWM never displays (window
             // shows the default white rect with content behind it).
-            if shaped_acrylic_wanted(options) || dcomp_wanted() {
+            if shaped_acrylic_wanted(options, options.width.max(1) as u32, options.height.max(1) as u32) || dcomp_wanted() {
                 ex_style |= WS_EX_NOREDIRECTIONBITMAP;
             }
             if options.click_through {
@@ -1743,13 +1833,15 @@ mod platform {
                 cursor: None,
                 text_formats: HashMap::new(),
                 ui: ui::UiTree::new(),
+                shape_anim: None,
+                drag: None,
             };
             WINDOWS.with(|cell| {
                 cell.borrow_mut().insert(id, state);
             });
 
             DragAcceptFiles(hwnd, true);
-            if shaped_acrylic_wanted(options) {
+            if shaped_acrylic_wanted(options, options.width.max(1) as u32, options.height.max(1) as u32) {
                 WINDOWS.with(|cell| {
                     if let Some(state) = cell.borrow_mut().get_mut(&id) {
                         refresh_acrylic(state);
@@ -1949,21 +2041,24 @@ mod platform {
     /// opaque window alpha, not click-through, any shape (rectangle
     /// included — ClipSpec::Rect is the unclipped engine). DWM stays
     /// as the fallback when engine creation fails (refresh_acrylic).
-    fn shaped_acrylic_wanted(options: &WindowOptions) -> bool {
+    fn shaped_acrylic_wanted(options: &WindowOptions, width: u32, height: u32) -> bool {
         matches!(options.backdrop, Some(BackdropKind::TransientWindow))
             && options.alpha == 255
             && !options.click_through
-            && acrylic_clip_spec(&options.shape).is_some()
+            && acrylic_clip_spec(&options.shape, width, height).is_some()
     }
 
     /// The Composition clip for a shape. Every shape has a spec now
     /// (rectangle included); None only for degenerate custom polygons
     /// (<3 points), which keep the DWM path.
-    fn acrylic_clip_spec(shape: &WindowShape) -> Option<acrylic::ClipSpec> {
+    fn acrylic_clip_spec(shape: &WindowShape, width: u32, height: u32) -> Option<acrylic::ClipSpec> {
         match shape {
             WindowShape::Rectangle => Some(acrylic::ClipSpec::Rect),
             WindowShape::Rounded { radius } => Some(acrylic::ClipSpec::Rounded(*radius)),
             WindowShape::Ellipse => Some(acrylic::ClipSpec::Ellipse),
+            WindowShape::Corners { .. } => {
+                crate::shape::shape_polygon(shape, width, height).map(acrylic::ClipSpec::Custom)
+            }
             WindowShape::Custom(points) if points.len() >= 3 => {
                 Some(acrylic::ClipSpec::Custom(points.clone()))
             }
@@ -1974,34 +2069,48 @@ mod platform {
     /// Attaches/detaches/resizes the Composition acrylic engine to match
     /// the window's current options. Attach failure keeps the DWM path.
     fn refresh_acrylic(state: &mut NativeWindow) {
-        let want_spec = if shaped_acrylic_wanted(&state.options) {
-            acrylic_clip_spec(&state.options.shape)
+        let want_spec = if shaped_acrylic_wanted(&state.options, state.width, state.height) {
+            acrylic_clip_spec(&state.options.shape, state.width, state.height)
         } else {
             None
         };
         // Detach when unwanted, or when the shape changed under a live
         // engine (its clip geometry is fixed at construction).
         let mut detached = false;
-        if state.acrylic.is_some() {
-            let stale = match (&want_spec, state.acrylic.as_ref()) {
-                (Some(want), Some(engine)) => {
-                    // Blur is baked into the effect: a blur change
-                    // rebuilds the engine like a shape change. Tint
-                    // color/opacity update live below (no rebuild).
-                    engine.spec() != want
-                        || (engine.blur_amount() - state.options.backdrop_blur).abs()
-                            > f32::EPSILON
+        let mut stale = false;
+        {
+            // Blur is baked into the effect: a blur change rebuilds the
+            // engine like a shape change. Custom polygon clips can update
+            // their mask in place (used during shape morph animation).
+            if let (Some(acrylic::ClipSpec::Custom(pts)), Some(engine)) =
+                (&want_spec, state.acrylic.as_mut())
+            {
+                if matches!(engine.spec(), acrylic::ClipSpec::Custom(_))
+                    && (engine.blur_amount() - state.options.backdrop_blur).abs() <= f32::EPSILON
+                    && engine.update_clip_points(pts.clone()).is_ok()
+                {
+                    stale = false;
+                } else {
+                    stale = true;
                 }
-                _ => want_spec.is_none(),
-            };
-            if stale {
-                tracing::info!(window_id = state.id.0, want_spec = ?want_spec, "shaped acrylic detaching (unwanted or shape changed)");
-                state.acrylic = None;
-                state.dcomp = None;
-                state.target = None;
-                state.hwnd_target = None;
-                detached = true;
+            } else {
+                stale = match (&want_spec, state.acrylic.as_ref()) {
+                    (Some(want), Some(engine)) => {
+                        engine.spec() != want
+                            || (engine.blur_amount() - state.options.backdrop_blur).abs()
+                                > f32::EPSILON
+                    }
+                    _ => want_spec.is_none(),
+                };
             }
+        }
+        if stale && state.acrylic.is_some() {
+            tracing::info!(window_id = state.id.0, want_spec = ?want_spec, "shaped acrylic detaching (unwanted or shape changed)");
+            state.acrylic = None;
+            state.dcomp = None;
+            state.target = None;
+            state.hwnd_target = None;
+            detached = true;
         }
         if want_spec.is_some() && state.acrylic.is_none() {
             let spec = want_spec.clone().unwrap();
@@ -2051,25 +2160,81 @@ mod platform {
         }
     }
 
-    pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
-        let hwnd = get_hwnd(id)?;
-        WINDOWS.with(|cell| {
-            if let Some(state) = cell.borrow_mut().get_mut(&id) {
-                state.options.shape = shape;
-                refresh_acrylic(state);
-                // Region always carries the shape (see creation): with
-                // acrylic active it clips the Composition presentation
-                // to the exact shape; without it, it is the shape.
-                let options = state.options.clone();
-                apply_shape(hwnd, &options, state.width, state.height, state.acrylic.is_some());
-            }
-        });
+    fn apply_shape_state(state: &mut NativeWindow, shape: WindowShape) {
+        let hwnd = state.hwnd;
+        state.options.shape = shape;
+        refresh_acrylic(state);
+        // Region always carries the shape (see creation): with acrylic
+        // active it clips the Composition presentation to the exact
+        // shape; without it, it is the shape.
+        let options = state.options.clone();
+        apply_shape(hwnd, &options, state.width, state.height, state.acrylic.is_some());
         unsafe {
             // No background erase: WM_ERASEBKGND is suppressed, so D2D
             // overwrites the whole client area without flashing the old bg.
             let _ = InvalidateRect(hwnd, None, false);
         }
+    }
+
+    pub fn set_window_shape(id: WindowId, shape: WindowShape) -> CoreResult<()> {
+        get_hwnd(id)?;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.shape_anim = None;
+                apply_shape_state(state, shape);
+            }
+        });
         Ok(())
+    }
+
+    pub fn set_window_shape_with_animation(
+        id: WindowId,
+        shape: WindowShape,
+        duration_ms: u32,
+        easing: Easing,
+    ) -> CoreResult<()> {
+        get_hwnd(id)?;
+        if duration_ms == 0 {
+            return set_window_shape(id, shape);
+        }
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("set_window_shape: window not found"))?;
+            let from = state.options.shape.clone();
+            state.shape_anim = Some(ShapeAnim {
+                from,
+                to: shape,
+                start_ms: ui::now_ms(),
+                duration_ms,
+                easing,
+            });
+            Ok::<(), CoreError>(())
+        })
+    }
+
+    fn step_shape_anim(state: &mut NativeWindow, now_ms: u64) -> bool {
+        let Some(anim) = state.shape_anim.clone() else { return false; };
+        let t = if anim.duration_ms == 0 {
+            1.0
+        } else {
+            (now_ms.saturating_sub(anim.start_ms) as f32 / anim.duration_ms as f32).clamp(0.0, 1.0)
+        };
+        if t >= 1.0 {
+            state.shape_anim = None;
+            apply_shape_state(state, anim.to);
+            true
+        } else if let Some(interp) = crate::shape::morph_shapes(
+            &anim.from,
+            &anim.to,
+            anim.easing.apply(t),
+            state.width,
+            state.height,
+        ) {
+            apply_shape_state(state, interp);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_cursor(id: WindowId, style: CursorStyle) -> CoreResult<()> {
@@ -2084,6 +2249,66 @@ mod platform {
             let _ = InvalidateRect(hwnd, None, false);
         }
         Ok(())
+    }
+
+    /// Start a native window move (call on mouseDown). Mouse capture and
+    /// movement are handled in `window_proc` so dragging never blocks JS.
+    pub fn start_drag(id: WindowId) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        let mut cursor = POINT::default();
+        let mut rect = RECT::default();
+        unsafe {
+            GetCursorPos(&mut cursor).map_err(|e| err(format!("GetCursorPos failed: {e}")))?;
+            GetWindowRect(hwnd, &mut rect).map_err(|e| err(format!("GetWindowRect failed: {e}")))?;
+            let _ = SetCapture(hwnd);
+        }
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.drag = Some(DragState {
+                    start_cursor: (cursor.x, cursor.y),
+                    start_pos: (rect.left, rect.top),
+                });
+            }
+        });
+        Ok(())
+    }
+
+    fn apply_drag(hwnd: HWND) {
+        let drag = WINDOWS.with(|cell| {
+            cell.borrow()
+                .values()
+                .find(|s| s.hwnd == hwnd)
+                .and_then(|s| s.drag)
+        });
+        let Some(drag) = drag else { return; };
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_err() {
+            return;
+        }
+        let dx = cursor.x - drag.start_cursor.0;
+        let dy = cursor.y - drag.start_cursor.1;
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                drag.start_pos.0 + dx,
+                drag.start_pos.1 + dy,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn end_drag(hwnd: HWND) {
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().values_mut().find(|s| s.hwnd == hwnd) {
+                state.drag = None;
+            }
+        });
+        unsafe {
+            let _ = ReleaseCapture();
+        }
     }
 
     fn resolve_cursor(style: &CursorStyle) -> CoreResult<Option<HCURSOR>> {
@@ -2255,6 +2480,7 @@ mod platform {
             let mut active = false;
             for state in cell.borrow_mut().values_mut() {
                 active |= state.ui.step(now_ms);
+                active |= step_shape_anim(state, now_ms);
             }
             active
         })
@@ -2577,6 +2803,7 @@ mod platform {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
+                apply_drag(hwnd);
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 if let Some(id) = WINDOWS.with(|cell| {
@@ -2595,11 +2822,27 @@ mod platform {
                 LRESULT(0)
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP => {
+                if msg == WM_LBUTTONUP {
+                    let dragging = WINDOWS.with(|cell| {
+                        cell.borrow().values().any(|s| s.hwnd == hwnd && s.drag.is_some())
+                    });
+                    if dragging {
+                        end_drag(hwnd);
+                    }
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let button = if msg == WM_LBUTTONUP { 1 } else if msg == WM_RBUTTONUP { 2 } else { 3 };
                 dispatch_ui_event(hwnd, UiEventKind::MouseUp, x, y, button, 0, '\0');
                 LRESULT(0)
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                WINDOWS.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().values_mut().find(|s| s.hwnd == hwnd) {
+                        state.drag = None;
+                    }
+                });
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_LBUTTONDBLCLK => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;

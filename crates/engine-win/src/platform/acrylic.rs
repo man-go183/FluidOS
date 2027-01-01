@@ -641,6 +641,18 @@ impl AcrylicEngine {
         self.blur_amount
     }
 
+    /// Update a custom-shape alpha mask in place (no composition rebuild);
+    /// used while a window-shape morph is animating.
+    pub fn update_clip_points(&mut self, points: Vec<(f32, f32)>) -> Result<(), String> {
+        if !matches!(self.spec, ClipSpec::Custom(_)) || points.len() < 3 {
+            return Err("update_clip_points: engine is not using a custom mask".to_string());
+        }
+        let (width, height) = self.mask_size;
+        self.redraw_mask(&points, width, height)?;
+        self.spec = ClipSpec::Custom(points);
+        Ok(())
+    }
+
     /// Live tint color/opacity update (no rebuild; blur amount is
     /// baked into the effect and rebuilds via the caller instead).
     pub fn set_tint(&self, tint: crate::Color, opacity: f32) {
