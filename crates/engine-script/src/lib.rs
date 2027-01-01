@@ -447,7 +447,7 @@ fn make_element_handle<'js>(
     obj.set("id", el_id)?;
     obj.set(
         "set",
-        Function::new(ctx.clone(), move |ctx: Ctx<'_>, prop: String, value: Value<'_>| -> Result<(), Error> {
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>, prop: String, value: Value<'js>| -> Result<(), Error> {
             let v = parse_ui_value(&ctx, &prop, value)?;
             engine_win::ui_set(window, el_id, &prop, v)
                 .map_err(|e| js_err(&ctx, &format!("element.set failed: {e}")))
@@ -456,7 +456,7 @@ fn make_element_handle<'js>(
     let a_ctx = ctx.clone();
     obj.set(
         "animate",
-        Function::new(a_ctx, move |ctx: Ctx<'_>, prop: String, to: Value<'_>, duration_ms: f64, easing: Opt<String>| -> Result<(), Error> {
+        Function::new(a_ctx, move |ctx: Ctx<'js>, prop: String, to: Value<'js>, duration_ms: f64, easing: Opt<String>| -> Result<(), Error> {
             use engine_win::Easing;
             let v = parse_ui_value(&ctx, &prop, to)?;
             let e = match easing.0.as_deref() {
@@ -1207,7 +1207,7 @@ fn make_window_handle<'js>(
         "measureText",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, content: String, size: f32, opts: Opt<Object<'_>>| -> Result<Value<'js>, Error> {
+            move |ctx: Ctx<'js>, content: String, size: f32, opts: Opt<Object<'js>>| -> Result<Value<'js>, Error> {
                 let opts = parse_text_options(&ctx, opts.0.as_ref())?;
                 let (w, h) = engine_win::measure_text(&content, size, opts_width(&opts), size * 1.9, &opts)
                     .map_err(|e| js_err(&ctx, &format!("measureText failed: {e}")))?;
@@ -1250,7 +1250,7 @@ fn make_window_handle<'js>(
         "set",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>, prop: String, value: Value<'_>| -> Result<(), Error> {
+            move |ctx: Ctx<'js>, prop: String, value: Value<'js>| -> Result<(), Error> {
                 let v = parse_ui_value(&ctx, &prop, value)?;
                 engine_win::ui_set(id, 1, &prop, v)
                     .map_err(|e| js_err(&ctx, &format!("set failed: {e}")))
