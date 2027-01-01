@@ -13,19 +13,11 @@ windows with the `Engine` API. Two forms:
 
    ```
    Experiences/<my-widget>/
-     main.js            <- entry point (default name)
-     assets/pic.png     <- relative paths resolve inside this folder
+      main.js            <- entry point
+      assets/pic.png     <- relative paths resolve inside this folder
    ```
 
-   `experience.json` is optional; it only overrides the display name and
-   entry file:
-
-   ```json
-   { "name": "My Widget", "main": "app.js" }
-   ```
-
-   Without it, the folder name is the experience name and `main.js` is the
-   entry point.
+   The folder name is the experience name and `main.js` is the entry point.
 
 2. **Single `.js` file** — quick tests. Its name is the file stem; relative
    assets resolve next to the file.
