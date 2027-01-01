@@ -1218,12 +1218,13 @@ fn make_window_handle<'js>(
             },
         )?,
     )?;
+    let font_state = state.clone();
     obj.set(
         "loadFont",
         Function::new(
             ctx.clone(),
             move |ctx: Ctx<'_>, path: String, family: Opt<String>| -> Result<bool, Error> {
-                let resolved = scoped_path(&state, &path)
+                let resolved = scoped_path(&font_state, &path)
                     .map_err(|m| js_err(&ctx, &m))?;
                 engine_win::load_font(&resolved, family.0.as_deref().unwrap_or(""))
                     .map_err(|e| js_err(&ctx, &format!("loadFont failed: {e}")))?;
