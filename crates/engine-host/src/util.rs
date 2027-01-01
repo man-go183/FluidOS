@@ -220,6 +220,10 @@ pub(crate) fn scan_requested_capabilities(script_path: &Path) -> Vec<String> {
         ("screenshotRegion", "screenshot"),
         ("openUrl", "shell"),
         ("openPath", "shell"),
+        ("openApp", "shell"),
+        ("openWith", "shell"),
+        ("findApp", "shell"),
+        ("listInstalledApps", "shell"),
         ("network", "network"),
         ("displays", "display"),
         ("screen", "display"),
@@ -230,6 +234,15 @@ pub(crate) fn scan_requested_capabilities(script_path: &Path) -> Vec<String> {
         ("killProcess", "processes"),
         ("readFile", "files"),
         ("writeFile", "files"),
+        ("readBytes", "files"),
+        ("writeBytes", "files"),
+        ("deleteFile", "files"),
+        ("copyFile", "files"),
+        ("moveFile", "files"),
+        ("renameFile", "files"),
+        ("createFolder", "files"),
+        ("deleteFolder", "files"),
+        ("fileInfo", "files"),
         ("fileExists", "files"),
         ("listFiles", "files"),
         ("watchFolder", "files"),
@@ -305,6 +318,23 @@ mod tests {
         let names = system_alias_names(src);
         assert!(names.iter().any(|n| n == "S"));
         assert!(names.iter().any(|n| n == "system"));
+    }
+
+    #[test]
+    fn detects_new_file_and_app_calls() {
+        let dir = std::env::temp_dir().join(format!("fluidos-scan-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("scan.js");
+        std::fs::write(
+            &path,
+            "const S = Engine.system;\nS.writeBytes('a.bin', [1]);\nS.openApp('notepad');\nS.listInstalledApps();\n",
+        )
+        .unwrap();
+        let caps = scan_requested_capabilities(&path);
+        assert!(caps.contains(&"files".to_string()));
+        assert!(caps.contains(&"shell".to_string()));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }
 

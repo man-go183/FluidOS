@@ -259,6 +259,7 @@ fn execute_line(
                     height: parse_f32(t[5], "H")?,
                     size: parse_f32(t[6], "SIZE")?,
                     color: parse_color(t[7])?,
+                    opts: Default::default(),
                 },
             )?;
             Ok(format!("drew text on '{}'", t[1]))

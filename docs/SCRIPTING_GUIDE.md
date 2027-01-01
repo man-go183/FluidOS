@@ -103,8 +103,14 @@ Notes:
   repaint. For animation, redraw on a timer tick.
 - **Storage** (`Engine.storage`) is per-experience and persists across
   launches (`data/<experience>/storage.json`). Values are strings.
-- **Files**: `Engine.system.readFile/writeFile/listFiles` only see paths
-  *inside* the experience folder — absolute paths and `..` are rejected.
+- **Files**: `Engine.system` file APIs (`readFile`, `writeFile`, `readBytes`,
+  `writeBytes`, `deleteFile`, `copyFile`, `moveFile`/`renameFile`,
+  `createFolder`, `deleteFolder`, `fileInfo`, `fileExists`, `listFiles`,
+  `watchFolder`) only see paths *inside* the experience folder — absolute
+  paths and `..` are rejected, and writes need the Write toggle while the
+  sandbox is off. `listFiles(dir, true)` walks recursively.
+- **Apps**: `openApp(nameOrPath[, args])`, `openWith(app, file)`, `findApp(name)`
+  and `listInstalledApps()` are under the **Open apps & links** (`shell`) toggle.
 - **Watching files**: `watchFolder("notes", (events) => …)` delivers
   `"added:name"` / `"removed:name"` / `"modified:name"` /
   `"renamed-from:name"` / `"renamed-to:name"` batches on the next tick.

@@ -136,8 +136,218 @@ pub enum DrawCommand {
     FillRectangle { x: f32, y: f32, width: f32, height: f32, color: Color },
     FillRoundedRectangle { x: f32, y: f32, width: f32, height: f32, radius: f32, color: Color },
     FillEllipse { cx: f32, cy: f32, radius_x: f32, radius_y: f32, color: Color },
-    Text { content: String, x: f32, y: f32, width: f32, height: f32, size: f32, color: Color },
+    Text { content: String, x: f32, y: f32, width: f32, height: f32, size: f32, color: Color, opts: TextOptions },
     Image { path: std::path::PathBuf, x: f32, y: f32, width: f32, height: f32, opacity: f32 },
+}
+
+/// Native mouse cursor style for a window or a retained element.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorStyle {
+    Default,
+    Arrow,
+    Hand,
+    Text,
+    Wait,
+    Crosshair,
+    NotAllowed,
+    SizeNS,
+    SizeWE,
+    SizeNESW,
+    SizeNWSE,
+    SizeAll,
+    Help,
+    /// Path to a `.cur` / `.ani` file, relative to the experience folder or absolute.
+    Custom(String),
+}
+
+impl CursorStyle {
+    pub fn from_name(name: &str) -> Self {
+        match name {
+            "arrow" | "default" => Self::Default,
+            "pointer" | "hand" => Self::Hand,
+            "text" | "ibeam" => Self::Text,
+            "wait" => Self::Wait,
+            "crosshair" => Self::Crosshair,
+            "notAllowed" | "not-allowed" | "no" => Self::NotAllowed,
+            "sizeNS" | "ns-resize" => Self::SizeNS,
+            "sizeWE" | "ew-resize" => Self::SizeWE,
+            "sizeNESW" | "nesw-resize" => Self::SizeNESW,
+            "sizeNWSE" | "nwse-resize" => Self::SizeNWSE,
+            "sizeAll" | "move" => Self::SizeAll,
+            "help" => Self::Help,
+            other if other.ends_with(".cur") || other.ends_with(".ani") => Self::Custom(other.to_string()),
+            _ => Self::Default,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextVAlign {
+    #[default]
+    Top,
+    Center,
+    Bottom,
+}
+
+/// Typography options for a text draw call. `font` may name any installed
+/// family or one registered with `loadFont`. `locale` is a BCP-47 tag.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextOptions {
+    pub font: String,
+    pub weight: u16,
+    pub italic: bool,
+    pub locale: String,
+    pub align: TextAlign,
+    pub valign: TextVAlign,
+    pub wrap: bool,
+    pub ellipsis: bool,
+}
+
+impl Default for TextOptions {
+    fn default() -> Self {
+        Self {
+            font: "Segoe UI".to_string(),
+            weight: 400,
+            italic: false,
+            locale: "en-US".to_string(),
+            align: TextAlign::Left,
+            valign: TextVAlign::Top,
+            wrap: false,
+            ellipsis: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ElementKind {
+    #[default]
+    Container,
+    Rect,
+    RoundedRect,
+    Ellipse,
+    Text,
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutDirection {
+    #[default]
+    None,
+    Row,
+    Column,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutAlign {
+    #[default]
+    Start,
+    Center,
+    End,
+    Stretch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayoutJustify {
+    #[default]
+    Start,
+    Center,
+    End,
+    SpaceBetween,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layout {
+    pub direction: LayoutDirection,
+    pub gap: f32,
+    /// top, right, bottom, left
+    pub padding: [f32; 4],
+    pub align: LayoutAlign,
+    pub justify: LayoutJustify,
+    pub clip: bool,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            direction: LayoutDirection::None,
+            gap: 0.0,
+            padding: [0.0; 4],
+            align: LayoutAlign::Start,
+            justify: LayoutJustify::Start,
+            clip: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Easing {
+    #[default]
+    EaseOut,
+    Linear,
+    EaseInOut,
+}
+
+/// Description of one retained native UI element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementSpec {
+    pub kind: ElementKind,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub fill: Option<Color>,
+    pub opacity: f32,
+    pub text: String,
+    pub text_size: f32,
+    pub text_opts: TextOptions,
+    pub image: Option<std::path::PathBuf>,
+    pub image_opacity: f32,
+    pub cursor: CursorStyle,
+    pub hover_fill: Option<Color>,
+    pub hover_cursor: Option<CursorStyle>,
+    /// Automatic tween duration (ms) for property changes and hover states.
+    pub transition_ms: u32,
+    pub easing: Easing,
+    pub layout: Layout,
+    pub clip: bool,
+    pub visible: bool,
+}
+
+impl Default for ElementSpec {
+    fn default() -> Self {
+        Self {
+            kind: ElementKind::Container,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            radius: 0.0,
+            fill: None,
+            opacity: 1.0,
+            text: String::new(),
+            text_size: 16.0,
+            text_opts: TextOptions::default(),
+            image: None,
+            image_opacity: 1.0,
+            cursor: CursorStyle::Default,
+            hover_fill: None,
+            hover_cursor: None,
+            transition_ms: 0,
+            easing: Easing::EaseOut,
+            layout: Layout::default(),
+            clip: false,
+            visible: true,
+        }
+    }
 }
 
 pub fn create_window(options: &WindowOptions, commands: Vec<DrawCommand>) -> CoreResult<WindowId> {
@@ -349,6 +559,121 @@ pub fn queue_command(id: WindowId, command: DrawCommand) -> CoreResult<()> {
         let _ = (id, command);
         Err(CoreError::Message("engine-win currently supports Windows only".to_string()))
     }
+}
+
+/// Set the native mouse cursor for a window (arrow/hand/text/custom .cur...).
+pub fn set_cursor(id: WindowId, style: CursorStyle) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::set_cursor(id, style)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (id, style);
+        Ok(())
+    }
+}
+
+/// Register a private font file (`.ttf`/`.otf`) for DirectWrite/Direct2D
+/// text rendering in this process. `family` is the name JS passes to `text()`.
+pub fn load_font(path: &std::path::Path, family: &str) -> CoreResult<()> {
+    #[cfg(windows)]
+    {
+        platform::load_font(path, family)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, family);
+        Ok(())
+    }
+}
+
+/// Measure the rendered width/height of a string with the given font options.
+pub fn measure_text(content: &str, size: f32, width: f32, height: f32, opts: &TextOptions) -> CoreResult<(f32, f32)> {
+    #[cfg(windows)]
+    {
+        platform::measure_text(content, size, width, height, opts)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (content, size, width, height, opts);
+        Ok((0.0, 0.0))
+    }
+}
+
+/// Coalesced repaint of all windows, called once per vsync frame by the JS tick.
+pub fn repaint_all() {
+    #[cfg(windows)]
+    {
+        platform::repaint_all();
+    }
+}
+
+/// Dynamic property value for retained native UI elements.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UiValue {
+    Num(f32),
+    Color(Color),
+    Text(String),
+    Bool(bool),
+    Cursor(CursorStyle),
+    LayoutDirection(LayoutDirection),
+    LayoutAlign(LayoutAlign),
+    LayoutJustify(LayoutJustify),
+    Easing(Easing),
+}
+
+pub fn ui_create(id: WindowId, parent: u64, spec: ElementSpec) -> CoreResult<u64> {
+    #[cfg(windows)]
+    { platform::ui_create(id, parent, spec) }
+    #[cfg(not(windows))]
+    { let _ = (id, parent, spec); Ok(1) }
+}
+
+pub fn ui_append(id: WindowId, parent: u64, child: u64) -> CoreResult<()> {
+    #[cfg(windows)]
+    { platform::ui_append(id, parent, child) }
+    #[cfg(not(windows))]
+    { let _ = (id, parent, child); Ok(()) }
+}
+
+pub fn ui_remove(id: WindowId, el: u64) -> CoreResult<()> {
+    #[cfg(windows)]
+    { platform::ui_remove(id, el) }
+    #[cfg(not(windows))]
+    { let _ = (id, el); Ok(()) }
+}
+
+pub fn ui_set(id: WindowId, el: u64, prop: &str, value: UiValue) -> CoreResult<()> {
+    #[cfg(windows)]
+    { platform::ui_set(id, el, prop, value) }
+    #[cfg(not(windows))]
+    { let _ = (id, el, prop, value); Ok(()) }
+}
+
+pub fn ui_animate(id: WindowId, el: u64, prop: &str, to: UiValue, duration_ms: u32, easing: Easing) -> CoreResult<()> {
+    #[cfg(windows)]
+    { platform::ui_animate(id, el, prop, to, duration_ms, easing) }
+    #[cfg(not(windows))]
+    { let _ = (id, el, prop, to, duration_ms, easing); Ok(()) }
+}
+
+/// Advance all active retained-UI animations on this thread. Returns true if
+/// any animation is still running (caller should keep painting).
+pub fn ui_step(now_ms: u64) -> bool {
+    #[cfg(windows)]
+    { platform::ui_step(now_ms) }
+    #[cfg(not(windows))]
+    { let _ = now_ms; false }
+}
+
+/// Hit-test the retained UI tree and update hover state / native cursor.
+/// Returns the element id under the pointer, if any.
+pub fn ui_hover(id: WindowId, x: i32, y: i32) -> CoreResult<Option<u64>> {
+    #[cfg(windows)]
+    { platform::ui_hover(id, x, y) }
+    #[cfg(not(windows))]
+    { let _ = (id, x, y); Ok(None) }
 }
 
 /// Snapshot of a window's current options/state (`None` if it doesn't exist).
@@ -672,10 +997,11 @@ pub fn unregister_hotkey(id: WindowId, hotkey_id: i32) -> CoreResult<()> {
 #[cfg(windows)]
 mod platform {
     use super::{
-        elements_from_commands, Color, CoreError, CoreResult, DrawCommand, DropScriptHandler,
-        FrameStats, TestReport, TickHandler, UiElement, UiElementKind, UiEvent, UiEventHandler,
-        BackdropKind, UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo,
-        WindowStyle,
+        elements_from_commands, Color, CoreError, CoreResult, CursorStyle, DrawCommand, DropScriptHandler,
+        Easing, ElementKind, ElementSpec, FrameStats, LayoutAlign, LayoutDirection,
+        LayoutJustify, TestReport, TickHandler, UiElement, UiElementKind, UiEvent,
+        UiEventHandler, UiValue, BackdropKind, TextAlign, TextOptions, TextVAlign,
+        UiEventKind, WindowId, WindowOptions, WindowShape, WindowStateInfo, WindowStyle,
     };
     use std::cell::{Cell, RefCell};
     use std::collections::{HashMap, VecDeque};
@@ -694,7 +1020,12 @@ mod platform {
     };
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
-        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL, IDWriteFactory,
+        DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
+        DWRITE_FONT_WEIGHT_NORMAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+        DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+        DWRITE_WORD_WRAPPING_WRAP, IDWriteFactory, IDWriteTextFormat,
     };
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
     use windows::Win32::Graphics::Direct3D11::{
@@ -712,7 +1043,8 @@ mod platform {
     use windows::core::Interface as _;
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateEllipticRgn, CreatePolygonRgn, CreateRoundRectRgn, EndPaint,
-        InvalidateRect, PAINTSTRUCT, SetWindowRgn, UpdateWindow, WINDING,
+        AddFontResourceExW, FR_PRIVATE, InvalidateRect, PAINTSTRUCT, RemoveFontResourceExW,
+        SetWindowRgn, UpdateWindow, WINDING,
     };
     use windows::Win32::Graphics::Dwm::{
         DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
@@ -742,15 +1074,20 @@ mod platform {
         WM_CLOSE, WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
         WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-        SW_HIDE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_APPWINDOW, WS_EX_LAYERED,
+        SW_HIDE, WM_ERASEBKGND, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW,
+        WS_EX_APPWINDOW, WS_EX_LAYERED,
         WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        LoadCursorFromFileW, LoadCursorW, SetCursor, HCURSOR,
+        IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO,
+        IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS};
 
     mod test_runner;
     mod uia;
     mod acrylic;
+    mod ui;
     pub use test_runner::run_test_file;
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -780,6 +1117,12 @@ mod platform {
         acrylic: Option<acrylic::AcrylicEngine>,
         dwrite: Option<IDWriteFactory>,
         images: HashMap<PathBuf, ID2D1Bitmap>,
+        /// Native cursor currently selected for this window.
+        cursor: Option<HCURSOR>,
+        /// Cached DirectWrite formats (font/size/weight/italic/locale/alignment/wrap).
+        text_formats: HashMap<(String, u32, u16, bool, String, u8), IDWriteTextFormat>,
+        /// Retained native element tree (layout, clipping, hover, animations).
+        ui: ui::UiTree,
     }
 
     /// Live DirectComposition objects for one window. Kept alive for
@@ -910,6 +1253,8 @@ mod platform {
         static EVENT_DISPATCHING: Cell<bool> = const { Cell::new(false) };
         static TICK_DISPATCHING: Cell<bool> = const { Cell::new(false) };
         static TICK_PENDING: Cell<bool> = const { Cell::new(false) };
+        static CUSTOM_CURSORS: RefCell<HashMap<String, HCURSOR>> = RefCell::new(HashMap::new());
+        static LOADED_FONTS: RefCell<Vec<(PathBuf, String)>> = RefCell::new(Vec::new());
     }
 
     fn err(message: String) -> CoreError {
@@ -1251,13 +1596,14 @@ mod platform {
     pub fn set_tick_handler(handler: Option<TickHandler>) {
         let active = handler.is_some();
         TICK_HANDLER.with(|cell| *cell.borrow_mut() = handler);
-        if active {
-            // Thread timer (NULL hwnd): messages arrive with hwnd invalid in
-            // run_message_loop and are routed to the tick handler.
-            unsafe {
-                SetTimer(None, 1, 50, None);
+            if active {
+                // Thread timer (NULL hwnd): messages arrive with hwnd invalid in
+                // run_message_loop and are routed to the tick handler.
+                unsafe {
+                    // ~60 Hz pacing; DComp Present(1) syncs to vsync when active.
+                    SetTimer(None, 1, 16, None);
+                }
             }
-        }
     }
 
     pub fn set_drop_script_handler(handler: Option<DropScriptHandler>) {
@@ -1394,6 +1740,9 @@ mod platform {
                 acrylic: None,
                 dwrite: None,
                 images: HashMap::new(),
+                cursor: None,
+                text_formats: HashMap::new(),
+                ui: ui::UiTree::new(),
             };
             WINDOWS.with(|cell| {
                 cell.borrow_mut().insert(id, state);
@@ -1716,9 +2065,216 @@ mod platform {
             }
         });
         unsafe {
-            let _ = InvalidateRect(hwnd, None, true);
+            // No background erase: WM_ERASEBKGND is suppressed, so D2D
+            // overwrites the whole client area without flashing the old bg.
+            let _ = InvalidateRect(hwnd, None, false);
         }
         Ok(())
+    }
+
+    pub fn set_cursor(id: WindowId, style: CursorStyle) -> CoreResult<()> {
+        let hwnd = get_hwnd(id)?;
+        let cursor = resolve_cursor(&style)?;
+        WINDOWS.with(|cell| {
+            if let Some(state) = cell.borrow_mut().get_mut(&id) {
+                state.cursor = cursor;
+            }
+        });
+        unsafe {
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        Ok(())
+    }
+
+    fn resolve_cursor(style: &CursorStyle) -> CoreResult<Option<HCURSOR>> {
+        let cursor = match style {
+            CursorStyle::Default | CursorStyle::Arrow => unsafe { LoadCursorW(None, IDC_ARROW).ok() },
+            CursorStyle::Hand => unsafe { LoadCursorW(None, IDC_HAND).ok() },
+            CursorStyle::Text => unsafe { LoadCursorW(None, IDC_IBEAM).ok() },
+            CursorStyle::Wait => unsafe { LoadCursorW(None, IDC_WAIT).ok() },
+            CursorStyle::Crosshair => unsafe { LoadCursorW(None, IDC_CROSS).ok() },
+            CursorStyle::NotAllowed => unsafe { LoadCursorW(None, IDC_NO).ok() },
+            CursorStyle::SizeNS => unsafe { LoadCursorW(None, IDC_SIZENS).ok() },
+            CursorStyle::SizeWE => unsafe { LoadCursorW(None, IDC_SIZEWE).ok() },
+            CursorStyle::SizeNESW => unsafe { LoadCursorW(None, IDC_SIZENESW).ok() },
+            CursorStyle::SizeNWSE => unsafe { LoadCursorW(None, IDC_SIZENWSE).ok() },
+            CursorStyle::SizeAll => unsafe { LoadCursorW(None, IDC_SIZEALL).ok() },
+            CursorStyle::Help => unsafe { LoadCursorW(None, IDC_HELP).ok() },
+            CursorStyle::Custom(path) => {
+                let key = path.clone();
+                if let Some(h) = CUSTOM_CURSORS.with(|cell| cell.borrow().get(&key).copied()) {
+                    Some(h)
+                } else {
+                    let wide = to_wide(path);
+                    let h = unsafe { LoadCursorFromFileW(PCWSTR(wide.as_ptr())) }.ok();
+                    if let Some(h) = h {
+                        CUSTOM_CURSORS.with(|cell| cell.borrow_mut().insert(key, h));
+                    }
+                    h
+                }
+            }
+        };
+        Ok(cursor)
+    }
+
+    pub fn load_font(path: &std::path::Path, family: &str) -> CoreResult<()> {
+        if !path.is_file() {
+            return Err(err(format!("loadFont: file not found: {}", path.display())));
+        }
+        let wide = to_wide(&path.to_string_lossy());
+        let added = unsafe { AddFontResourceExW(PCWSTR(wide.as_ptr()), FR_PRIVATE, None) };
+        if added == 0 {
+            return Err(err(format!("loadFont: AddFontResourceExW failed for {}", path.display())));
+        }
+        LOADED_FONTS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if !list.iter().any(|(p, _)| p == path) {
+                list.push((path.to_path_buf(), family.to_string()));
+            }
+        });
+        Ok(())
+    }
+
+    pub fn measure_text(
+        content: &str,
+        size: f32,
+        width: f32,
+        height: f32,
+        opts: &TextOptions,
+    ) -> CoreResult<(f32, f32)> {
+        let format = text_format(opts, size)?;
+        let wide: Vec<u16> = content.encode_utf16().collect();
+        unsafe {
+            let factory = shared_dwrite()?;
+            let layout = factory
+                .CreateTextLayout(&wide, &format, width.max(1.0), height.max(1.0))
+                .map_err(|e| err(format!("measureText: CreateTextLayout failed: {e}")))?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout
+                .GetMetrics(&mut metrics)
+                .map_err(|e| err(format!("measureText: GetMetrics failed: {e}")))?;
+            Ok((metrics.width, metrics.height))
+        }
+    }
+
+    fn shared_dwrite() -> CoreResult<IDWriteFactory> {
+        thread_local! {
+            static SHARED_DWRITE: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
+        }
+        if let Some(f) = SHARED_DWRITE.with(|cell| cell.borrow().clone()) {
+            return Ok(f);
+        }
+        let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+            .map_err(|e| err(format!("DWriteCreateFactory failed: {e}")))?;
+        SHARED_DWRITE.with(|cell| *cell.borrow_mut() = Some(factory.clone()));
+        Ok(factory)
+    }
+
+    /// Build a cached DirectWrite format for the given typography options.
+    fn text_format(opts: &TextOptions, size: f32) -> CoreResult<IDWriteTextFormat> {
+        let weight = DWRITE_FONT_WEIGHT(opts.weight.clamp(100, 950) as i32);
+        let style = if opts.italic { DWRITE_FONT_STYLE_ITALIC } else { DWRITE_FONT_STYLE_NORMAL };
+        let font = if opts.font.is_empty() { "Segoe UI" } else { &opts.font };
+        let locale = if opts.locale.is_empty() { "en-US" } else { &opts.locale };
+        let factory = shared_dwrite()?;
+        unsafe {
+            let font_wide = to_wide(font);
+            let locale_wide = to_wide(locale);
+            let format = factory
+                .CreateTextFormat(
+                    PCWSTR(font_wide.as_ptr()),
+                    None,
+                    weight,
+                    style,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size.max(1.0),
+                    PCWSTR(locale_wide.as_ptr()),
+                )
+                .map_err(|e| err(format!("CreateTextFormat failed: {e}")))?;
+            let align = match opts.align {
+                TextAlign::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                TextAlign::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                TextAlign::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            };
+            let valign = match opts.valign {
+                TextVAlign::Top => DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+                TextVAlign::Center => DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                TextVAlign::Bottom => DWRITE_PARAGRAPH_ALIGNMENT_FAR,
+            };
+            let wrap = if opts.wrap { DWRITE_WORD_WRAPPING_WRAP } else { DWRITE_WORD_WRAPPING_NO_WRAP };
+            format.SetTextAlignment(align).map_err(|e| err(format!("SetTextAlignment failed: {e}")))?;
+            format.SetParagraphAlignment(valign).map_err(|e| err(format!("SetParagraphAlignment failed: {e}")))?;
+            format.SetWordWrapping(wrap).map_err(|e| err(format!("SetWordWrapping failed: {e}")))?;
+            Ok(format)
+        }
+    }
+
+    // --- Retained native UI tree ---
+    pub fn ui_create(id: WindowId, parent: u64, spec: ElementSpec) -> CoreResult<u64> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_create: window not found"))?;
+            Ok(state.ui.create(parent, spec))
+        })
+    }
+
+    pub fn ui_append(id: WindowId, parent: u64, child: u64) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_append: window not found"))?;
+            state.ui.append(parent, child)
+        })
+    }
+
+    pub fn ui_remove(id: WindowId, el: u64) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_remove: window not found"))?;
+            state.ui.remove(el)
+        })
+    }
+
+    pub fn ui_set(id: WindowId, el: u64, prop: &str, value: UiValue) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_set: window not found"))?;
+            state.ui.set(el, prop, value, ui::now_ms())
+        })
+    }
+
+    pub fn ui_animate(id: WindowId, el: u64, prop: &str, to: UiValue, duration_ms: u32, easing: Easing) -> CoreResult<()> {
+        WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_animate: window not found"))?;
+            state.ui.animate(el, prop, to, duration_ms, easing, ui::now_ms())
+        })
+    }
+
+    pub fn ui_step(now_ms: u64) -> bool {
+        WINDOWS.with(|cell| {
+            let mut active = false;
+            for state in cell.borrow_mut().values_mut() {
+                active |= state.ui.step(now_ms);
+            }
+            active
+        })
+    }
+
+    pub fn ui_hover(id: WindowId, x: i32, y: i32) -> CoreResult<Option<u64>> {
+        let (found, cursor) = WINDOWS.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let state = map.get_mut(&id).ok_or_else(|| err("ui_hover: window not found"))?;
+            let w = state.width as f32;
+            let h = state.height as f32;
+            let (found, style) = state.ui.hover(x as f32, y as f32, w, h, ui::now_ms());
+            state.cursor = resolve_cursor(&style)?;
+            Ok((found, style))
+        })?;
+        // Ask Windows to re-evaluate WM_SETCURSOR immediately.
+        unsafe {
+            SetCursor(resolve_cursor(&cursor)?.unwrap_or_default());
+        }
+        Ok(found)
     }
 
     /// Updates shaped-acrylic style knobs (any subset). Tint updates
@@ -1974,6 +2530,25 @@ mod platform {
                 paint(hwnd);
                 LRESULT(0)
             }
+            // Suppress parent-background erase: D2D paints the full client
+            // area on each frame, so erasing first only causes flicker.
+            WM_ERASEBKGND => LRESULT(1),
+            WM_SETCURSOR => {
+                let cursor = WINDOWS.with(|cell| {
+                    cell.borrow()
+                        .values()
+                        .find(|s| s.hwnd == hwnd)
+                        .and_then(|s| s.cursor)
+                });
+                if let Some(cursor) = cursor {
+                    unsafe {
+                        SetCursor(cursor);
+                    }
+                    LRESULT(1)
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                }
+            }
             WM_SIZE => {
                 on_size(hwnd, lparam);
                 LRESULT(0)
@@ -2004,6 +2579,11 @@ mod platform {
             WM_MOUSEMOVE => {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+                if let Some(id) = WINDOWS.with(|cell| {
+                    cell.borrow().iter().find(|(_, s)| s.hwnd == hwnd).map(|(id, _)| *id)
+                }) {
+                    let _ = ui_hover(id, x, y);
+                }
                 dispatch_ui_event(hwnd, UiEventKind::MouseMove, x, y, 0, 0, '\0');
                 LRESULT(0)
             }
@@ -2718,8 +3298,8 @@ mod platform {
                                 Err(e) => tracing::error!(error = %e, "brush create failed"),
                             }
                         }
-                        DrawCommand::Text { content, x, y, width, height, size, color } => {
-                            match draw_text(state, &target, content, *x, *y, *width, *height, *size, *color) {
+                        DrawCommand::Text { content, x, y, width, height, size, color, opts } => {
+                            match draw_text(&mut state.text_formats, &target, content, *x, *y, *width, *height, *size, *color, opts) {
                                 Ok(()) => {}
                                 Err(e) => tracing::error!(error = %e, "draw text failed"),
                             }
@@ -2753,6 +3333,15 @@ mod platform {
                         }
                     }
                 }
+                if !state.ui.is_empty() {
+                    state.ui.render(
+                        &mut state.text_formats,
+                        &mut state.images,
+                        &target,
+                        target_size.width as f32,
+                        target_size.height as f32,
+                    );
+                }
                 if let Err(e) = target.EndDraw(None, None) {
                     // Standard D2D recovery: drop the target so the next
                     // paint recreates it (device-lost / stale target cases).
@@ -2783,9 +3372,8 @@ mod platform {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_text(
-        state: &mut NativeWindow,
+        formats: &mut HashMap<(String, u32, u16, bool, String, u8), IDWriteTextFormat>,
         target: &ID2D1RenderTarget,
         content: &str,
         x: f32,
@@ -2794,23 +3382,33 @@ mod platform {
         height: f32,
         size: f32,
         color: Color,
+        opts: &TextOptions,
     ) -> CoreResult<()> {
+        let key = (
+            opts.font.clone(),
+            (size * 10.0) as u32,
+            opts.weight,
+            opts.italic,
+            opts.locale.clone(),
+            opts.align as u8 | ((opts.valign as u8) << 2) | ((opts.wrap as u8) << 4),
+        );
+        if !formats.contains_key(&key) {
+            let format = text_format(opts, size)?;
+            formats.insert(key.clone(), format);
+        }
+        let format = formats.get(&key).unwrap();
+        let factory = shared_dwrite()?;
         unsafe {
-            let dwrite = ensure_dwrite(state)?;
-            let format = dwrite
-                .CreateTextFormat(
-                    w!("Segoe UI"),
-                    None,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    DWRITE_FONT_STYLE_NORMAL,
-                    DWRITE_FONT_STRETCH_NORMAL,
-                    size,
-                    w!("en-US"),
-                )
-                .map_err(|e| err(format!("CreateTextFormat failed: {e}")))?;
-            let wide: Vec<u16> = content.encode_utf16().collect();
-            let layout = dwrite
-                .CreateTextLayout(&wide, &format, width, height)
+            let w = width.max(1.0);
+            let h = height.max(1.0);
+            let display: String = if opts.ellipsis && !opts.wrap {
+                ellipsize(&factory, format, content, w, h)
+            } else {
+                content.to_string()
+            };
+            let wide: Vec<u16> = display.encode_utf16().collect();
+            let layout = factory
+                .CreateTextLayout(&wide, format, w, h)
                 .map_err(|e| err(format!("CreateTextLayout failed: {e}")))?;
             let brush = target
                 .CreateSolidColorBrush(&color_to_d2d(color), None)
@@ -2823,6 +3421,37 @@ mod platform {
             );
             Ok(())
         }
+    }
+
+    fn ellipsize(factory: &IDWriteFactory, format: &IDWriteTextFormat, text: &str, width: f32, height: f32) -> String {
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            let layout = factory.CreateTextLayout(&wide, format, width, height);
+            let Ok(layout) = layout else { return text.to_string() };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut metrics).is_err() || metrics.width <= width {
+                return text.to_string();
+            }
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+            let cw: Vec<u16> = candidate.encode_utf16().collect();
+            let fits = unsafe {
+                factory.CreateTextLayout(&cw, format, width, height)
+                    .and_then(|l| {
+                        let mut m = DWRITE_TEXT_METRICS::default();
+                        l.GetMetrics(&mut m)?;
+                        Ok(m.width <= width)
+                    })
+                    .unwrap_or(false)
+            };
+            if fits { lo = mid; } else { hi = mid - 1; }
+        }
+        chars[..lo].iter().collect::<String>() + "…"
     }
 }
 
@@ -2864,6 +3493,7 @@ mod tests {
                 height: 20.0,
                 size: 14.0,
                 color: Color::WHITE,
+                opts: Default::default(),
             },
             DrawCommand::Image {
                 path: std::path::PathBuf::from("assets/cat.png"),

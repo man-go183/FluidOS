@@ -48,7 +48,7 @@ pub(crate) const CAPABILITIES: [(&str, &str); 20] = [
     ("stats", "CPU/RAM/disk"),
     ("notify", "Notifications"),
     ("screenshot", "Screenshot"),
-    ("shell", "Open links"),
+    ("shell", "Open apps & links"),
     ("network", "Network"),
     ("display", "Display"),
     ("windows", "Windows"),
@@ -1681,4 +1681,3 @@ impl Supervisor {
     }
 
 }
-

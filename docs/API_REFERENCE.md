@@ -183,6 +183,10 @@ marked `· headless` in the launcher.
 | `screenshotRegion(x, y, w, h[, path])` | `screenshot` | screen-region BMP clamped to the screen, returns saved path |
 | `openUrl(url)` | `shell` | boolean (ShellExecute); empty URLs rejected |
 | `openPath(path)` | `shell` | boolean (ShellExecute "open"); empty paths rejected |
+| `openApp(target[, args])` | `shell` | boolean (ShellExecute "open"); resolves executable names via PATH / Windows folders |
+| `openWith(app, file)` | `shell` | boolean (launches `app` with quoted `file` as argument) |
+| `findApp(name)` | `shell` | full executable path string \| `null` |
+| `listInstalledApps()` | `shell` | `[{name, location, icon}]` from uninstall registry keys + App Paths (max 500) |
 | `network()` | `network` | `{ ipv4: [...], wifi: bool, ethernet: bool }` |
 | `displays()` | `display` | `[{ name, primary, x, y, width, height, dpi }]` |
 | `screen()` | `display` | `{ width, height }` of the primary display |
@@ -193,8 +197,16 @@ marked `· headless` in the launcher.
 | `killProcess(exeName)` | `processes` | exact exe name (e.g. `"notepad.exe"`) → terminates matches, boolean |
 | `readFile(relPath)` | `files` | file text (UTF-8) |
 | `writeFile(relPath, text)` | `files` | `true`; creates parent folders |
+| `readBytes(relPath)` | `files` | `Uint8Array` |
+| `writeBytes(relPath, data)` | `files` | `true`; `data` = string, `Uint8Array`, `ArrayBuffer`, or byte array |
+| `deleteFile(relPath)` | `files` | `true` |
+| `copyFile(from, to)` | `files` | `true`; creates destination parent folders |
+| `moveFile(from, to)` / `renameFile(from, to)` | `files` | `true`; files or empty directories |
+| `createFolder(relPath)` | `files` | `true` (creates parents) |
+| `deleteFolder(relPath[, recursive])` | `files` | `true`; recursive defaults to `false` (empty folder only) |
+| `fileInfo(relPath)` | `files` | `{name, path, isFile, isDir, size, modified}` \| `null` |
 | `fileExists(relPath)` | `files` | boolean |
-| `listFiles(relPath)` | `files` | entry names sorted; directories end with `/` |
+| `listFiles(relPath[, recursive])` | `files` | entry names sorted; directories end with `/`; recursive returns paths relative to `relPath` |
 | `watchFolder(relPath, cb)` | `files` | `true`; `cb(events)` on the tick with `["added:name", "removed:name", "modified:name", "renamed-from:name", "renamed-to:name"]` |
 | `registryRead(root, path, name)` | `registry` | `REG_SZ` as string, `REG_DWORD` as decimal string; `root` ∈ `HKCU HKLM HKCR HKU HKCC` |
 | `registryWriteString(root, path, name, value)` | `registry` | `true`; creates the key if needed |
@@ -228,12 +240,12 @@ constant when toggled so neighboring chips don't shift.
 | `stats` | `cpu`, `memory`, `disk`, `uptimeSeconds`, `cpuCount`, `osVersion`, `computerName`, `userName`, `env`, `isElevated`, `drives`, `gpu` |
 | `notify` | `notify`, `toast` |
 | `screenshot` | `screenshot`, `screenshotRegion` |
-| `shell` | `openUrl`, `openPath` |
+| `shell` | `openUrl`, `openPath`, `openApp`, `openWith`, `findApp`, `listInstalledApps` |
 | `network` | `Engine.fetch`, `Engine.fetchStream`, `Engine.download`, `Engine.webSocket`, `network()` |
 | `display` | `displays`, `screen` |
 | `windows` | `listWindows`, `focusWindow`, `closeAppWindow` |
 | `processes` | `processes`, `killProcess` |
-| `files` | `readFile`, `writeFile`, `fileExists`, `listFiles`, `watchFolder` |
+| `files` | `readFile`, `writeFile`, `readBytes`, `writeBytes`, `deleteFile`, `copyFile`, `moveFile`, `renameFile`, `createFolder`, `deleteFolder`, `fileInfo`, `fileExists`, `listFiles`, `watchFolder` |
 | `registry` | `registryRead`, `registryWriteString` |
 | `hotkeys` | `registerHotKey`, `unregisterHotKey` |
 | `brightness` | `brightness`, `setBrightness` |
@@ -251,8 +263,35 @@ constant when toggled so neighboring chips don't shift.
 | Sandbox fail-closed (Settings toggle) | ON: a failed sandbox spawn refuses to launch instead of falling back to the weaker Job-only spawn |
 
 Sensitive calls (`clipboardSet`, `screenshot`, `screenshotRegion`, `openUrl`,
-`openPath`, `registryWriteString`, `killProcess`, `writeFile`, `download`)
+`openPath`, `openApp`, `openWith`, `registryWriteString`, `killProcess`,
+`writeFile`, `writeBytes`, `deleteFile`, `copyFile`, `moveFile`, `renameFile`,
+`createFolder`, `deleteFolder`, `download`)
 write an `AUDIT` line (api + experience) to the experience log.
+
+### File management
+
+All file APIs resolve `relPath` inside the experience folder (`scoped_path`):
+absolute paths and `..` escapes are rejected. Mutations also obey the
+launcher's Write toggle whenever the sandbox is off.
+
+```js
+const S = Engine.system;
+S.writeBytes("assets/icon.bin", new Uint8Array([1, 2, 3]));
+const bytes = S.readBytes("assets/icon.bin");
+const info = S.fileInfo("assets/icon.bin"); // { size, modified, ... }
+S.createFolder("backups");
+S.copyFile("assets/icon.bin", "backups/icon.bin");
+S.listFiles("", true); // recursive tree, relative paths
+S.moveFile("backups/icon.bin", "assets/icon.bin");
+S.deleteFile("backups/icon.bin");
+```
+
+`openApp` resolves an executable name (`"notepad"`) against `PATH`,
+`%WINDIR%\System32`, and `%WINDIR%`; otherwise the target is passed to
+ShellExecuteW directly (so file paths and URLs work too). `openWith` runs
+`app` with the quoted `file` path. `listInstalledApps` reads the standard
+Windows uninstall registry keys and `App Paths`; `icon` is the `DisplayIcon`
+path (without any `,index` suffix).
 
 ## Settings, profiling, sandbox (launcher)
 
@@ -287,3 +326,35 @@ write an `AUDIT` line (api + experience) to the experience log.
 - **Editor**: WebView2 + Monaco when available (assets/monaco ships
   in the artifact), RichEdit fallback otherwise. Force RichEdit with
   `FLUIDOS_EDITOR=richedit`.
+
+## Native UI (retained elements, native rendering)
+
+Experience windows support a retained native element tree alongside the
+immediate-mode `clear()/fillRect()/text()/image()` calls. No WebView2 is used.
+
+- **Frame pacing**: the JS tick runs on a ~16 ms timer; `requestAnimationFrame(fn)`
+  and `cancelAnimationFrame(id)` are available. Painting is coalesced into one
+  synchronous frame per tick/event, with `WM_ERASEBKGND` suppressed.
+- **Cursor**: `w.setCursor(style)` sets a native Win32 cursor for the window
+  (`default`, `arrow`, `pointer`/`hand`, `text`, `wait`, `crosshair`,
+  `notAllowed`, `sizeNS`, `sizeWE`, `sizeNESW`, `sizeNWSE`, `sizeAll`,
+  `help`, or a path to a `.cur`/`.ani` file). Elements can also set
+  `cursor` and `hoverCursor` and hover switches them automatically.
+- **Typography**: `w.text(text, x, y, size, color, maxWidth?, opts?)` accepts
+  `{font, weight, italic, locale, align, valign, wrap, ellipsis}`.
+  `w.loadFont(relPath, family?)` registers a private `.ttf`/`.otf` from the
+  experience folder; `w.measureText(text, size, opts?)` returns `{width,height}`.
+- **Elements**: `w.createElement({type, x, y, width, height, radius, fill,
+  hoverFill, opacity, text, textSize, font, weight, locale, align, valign,
+  wrap, ellipsis, image, cursor, hoverCursor, transitionMs, easing,
+  layout, gap, padding, clip, visible})` returns a handle with
+  `set(prop, value)`, `animate(prop, to, ms, easing?)`, `append(child)`,
+  `remove()`. Types: `container`, `rect`, `rounded`, `ellipse`,
+  `text`, `image`. Root layout: `w.set(prop, value)`.
+- **Layout**: `layout: "row"|"column"`, `gap`, `padding` ("1-4 comma
+  numbers" or "top,right,bottom,left"), `layoutAlign` (start/center/end/
+  stretch), `layoutJustify` (start/center/end/spaceBetween), `clip: true`.
+- **Animations**: properties `x/y/width/height/radius/opacity/textSize/
+  imageOpacity` and `fill` tween natively on the frame loop. Set
+  `transitionMs` or call `animate(...)` with
+  `easing: "easeOut"|"linear"|"easeInOut"`.

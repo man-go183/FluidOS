@@ -146,6 +146,21 @@ globalThis.__fluidosTick = function () {
 globalThis.__fluidosRegisterEvent = function (kind, windowId, fn) {
   globalThis.__fluidosEventHandlers.push({ kind, windowId, fn });
 };
+globalThis.__fluidosRaf = new Map();
+globalThis.__fluidosRafSeq = 1;
+globalThis.requestAnimationFrame = function (fn) {
+  const id = globalThis.__fluidosRafSeq++;
+  globalThis.__fluidosRaf.set(id, fn);
+  return id;
+};
+globalThis.cancelAnimationFrame = function (id) { globalThis.__fluidosRaf.delete(id); };
+globalThis.__fluidosRafTick = function (ts) {
+  const batch = Array.from(globalThis.__fluidosRaf.entries());
+  globalThis.__fluidosRaf.clear();
+  for (const [id, fn] of batch) {
+    try { fn(ts); } catch (e) { console.error(e); }
+  }
+};
 globalThis.__fluidosDispatchEvent = function (ev) {
   for (const h of globalThis.__fluidosEventHandlers) {
     if (h.kind != null && h.kind !== ev.type) continue;
@@ -235,6 +250,243 @@ fn parse_color(text: &str) -> Result<Color, String> {
         )),
         _ => Err(format!("invalid color '{text}' (want #RRGGBB)")),
     }
+}
+
+fn parse_text_options(ctx: &Ctx<'_>, obj: Option<&Object<'_>>) -> Result<engine_win::TextOptions, Error> {
+    let mut opts = engine_win::TextOptions::default();
+    let Some(obj) = obj else { return Ok(opts) };
+    if let Some(font) = get_opt::<String>(obj, "font").map_err(|m| js_err(ctx, &m))? {
+        opts.font = font;
+    }
+    if let Some(weight) = get_opt::<u16>(obj, "weight").map_err(|m| js_err(ctx, &m))? {
+        opts.weight = weight;
+    }
+    if let Some(italic) = get_opt::<bool>(obj, "italic").map_err(|m| js_err(ctx, &m))? {
+        opts.italic = italic;
+    }
+    if let Some(locale) = get_opt::<String>(obj, "locale").map_err(|m| js_err(ctx, &m))? {
+        opts.locale = locale;
+    }
+    if let Some(align) = get_opt::<String>(obj, "align").map_err(|m| js_err(ctx, &m))? {
+        opts.align = match align.as_str() {
+            "center" | "centre" => engine_win::TextAlign::Center,
+            "right" | "end" => engine_win::TextAlign::Right,
+            _ => engine_win::TextAlign::Left,
+        };
+    }
+    if let Some(valign) = get_opt::<String>(obj, "valign").map_err(|m| js_err(ctx, &m))? {
+        opts.valign = match valign.as_str() {
+            "center" | "middle" => engine_win::TextVAlign::Center,
+            "bottom" => engine_win::TextVAlign::Bottom,
+            _ => engine_win::TextVAlign::Top,
+        };
+    }
+    if let Some(wrap) = get_opt::<bool>(obj, "wrap").map_err(|m| js_err(ctx, &m))? {
+        opts.wrap = wrap;
+    }
+    if let Some(ellipsis) = get_opt::<bool>(obj, "ellipsis").map_err(|m| js_err(ctx, &m))? {
+        opts.ellipsis = ellipsis;
+    }
+    Ok(opts)
+}
+
+fn opts_width(opts: &engine_win::TextOptions) -> f32 {
+    if opts.wrap { 800.0 } else { 4000.0 }
+}
+
+fn parse_ui_value(ctx: &Ctx<'_>, prop: &str, value: Value<'_>) -> Result<engine_win::UiValue, Error> {
+    use engine_win::{CursorStyle, Easing, LayoutAlign, LayoutDirection, LayoutJustify, UiValue};
+    if let Some(b) = value.as_bool() {
+        return Ok(UiValue::Bool(b));
+    }
+    let num = js_number(&value);
+    if let Some(n) = num {
+        return Ok(UiValue::Num(n));
+    }
+    let text = value_to_string(ctx, &value);
+    match prop {
+        "fill" | "hoverFill" => {
+            let c = parse_color(&text).map_err(|m| js_err(ctx, &m))?;
+            Ok(UiValue::Color(c))
+        }
+        "cursor" | "hoverCursor" => Ok(UiValue::Cursor(CursorStyle::from_name(&text))),
+        "easing" => Ok(UiValue::Easing(match text.as_str() {
+            "linear" => Easing::Linear,
+            "easeInOut" | "ease-in-out" => Easing::EaseInOut,
+            _ => Easing::EaseOut,
+        })),
+        "layout" => Ok(UiValue::LayoutDirection(match text.as_str() {
+            "row" | "horizontal" => LayoutDirection::Row,
+            "column" | "vertical" => LayoutDirection::Column,
+            _ => LayoutDirection::None,
+        })),
+        "layoutAlign" => Ok(UiValue::LayoutAlign(match text.as_str() {
+            "center" => LayoutAlign::Center,
+            "end" => LayoutAlign::End,
+            "stretch" => LayoutAlign::Stretch,
+            _ => LayoutAlign::Start,
+        })),
+        "layoutJustify" => Ok(UiValue::LayoutJustify(match text.as_str() {
+            "center" => LayoutJustify::Center,
+            "end" => LayoutJustify::End,
+            "spaceBetween" | "space-between" => LayoutJustify::SpaceBetween,
+            _ => LayoutJustify::Start,
+        })),
+        _ => Ok(UiValue::Text(text)),
+    }
+}
+
+fn parse_element_spec(ctx: &Ctx<'_>, obj: &Object<'_>) -> Result<engine_win::ElementSpec, Error> {
+    use engine_win::{CursorStyle, Easing, ElementKind, LayoutDirection};
+    let mut spec = engine_win::ElementSpec::default();
+    spec.kind = match get_opt::<String>(obj, "type").map_err(|m| js_err(ctx, &m))?.as_deref() {
+        Some("rect") => ElementKind::Rect,
+        Some("rounded") | Some("roundedRect") => ElementKind::RoundedRect,
+        Some("ellipse") => ElementKind::Ellipse,
+        Some("text") => ElementKind::Text,
+        Some("image") => ElementKind::Image,
+        _ => ElementKind::Container,
+    };
+    let num = |key: &str| -> Result<Option<f32>, Error> {
+        let v = obj.get::<_, Option<Value>>(key).map_err(|e| js_err(ctx, &format!("{e}")))?;
+        Ok(v.and_then(|v| js_number(&v)))
+    };
+    let boolean = |key: &str| -> Result<Option<bool>, Error> {
+        get_opt::<bool>(obj, key).map_err(|m| js_err(ctx, &m))
+    };
+    let text = |key: &str| -> Result<Option<String>, Error> {
+        get_opt::<String>(obj, key).map_err(|m| js_err(ctx, &m))
+    };
+    if let Some(v) = num("x")? { spec.x = v; }
+    if let Some(v) = num("y")? { spec.y = v; }
+    if let Some(v) = num("width")? { spec.width = v; }
+    if let Some(v) = num("height")? { spec.height = v; }
+    if let Some(v) = num("radius")? { spec.radius = v; }
+    if let Some(v) = num("opacity")? { spec.opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = num("textSize")? { spec.text_size = v.max(1.0); }
+    if let Some(v) = num("imageOpacity")? { spec.image_opacity = v.clamp(0.0, 1.0); }
+    if let Some(v) = num("transitionMs")? { spec.transition_ms = v.max(0.0) as u32; }
+    if let Some(v) = num("gap")? { spec.layout.gap = v; }
+    if let Some(v) = text("fill")? { spec.fill = Some(parse_color(&v).map_err(|m| js_err(ctx, &m))?); }
+    if let Some(v) = text("hoverFill")? { spec.hover_fill = Some(parse_color(&v).map_err(|m| js_err(ctx, &m))?); }
+    if let Some(v) = text("text")? { spec.text = v; }
+    if let Some(v) = text("font")? { spec.text_opts.font = v; }
+    if let Some(v) = text("locale")? { spec.text_opts.locale = v; }
+    if let Some(v) = text("align")? {
+        spec.text_opts.align = match v.as_str() {
+            "center" | "centre" => engine_win::TextAlign::Center,
+            "right" | "end" => engine_win::TextAlign::Right,
+            _ => engine_win::TextAlign::Left,
+        };
+    }
+    if let Some(v) = text("valign")? {
+        spec.text_opts.valign = match v.as_str() {
+            "center" | "middle" => engine_win::TextVAlign::Center,
+            "bottom" => engine_win::TextVAlign::Bottom,
+            _ => engine_win::TextVAlign::Top,
+        };
+    }
+    if let Some(v) = text("cursor")? { spec.cursor = CursorStyle::from_name(&v); }
+    if let Some(v) = text("hoverCursor")? { spec.hover_cursor = Some(CursorStyle::from_name(&v)); }
+    if let Some(v) = text("easing")? {
+        spec.easing = match v.as_str() {
+            "linear" => Easing::Linear,
+            "easeInOut" | "ease-in-out" => Easing::EaseInOut,
+            _ => Easing::EaseOut,
+        };
+    }
+    if let Some(v) = text("layout")? {
+        spec.layout.direction = match v.as_str() {
+            "row" | "horizontal" => LayoutDirection::Row,
+            "column" | "vertical" => LayoutDirection::Column,
+            _ => LayoutDirection::None,
+        };
+    }
+    if let Some(v) = text("layoutAlign")? {
+        spec.layout.align = match v.as_str() {
+            "center" => engine_win::LayoutAlign::Center,
+            "end" => engine_win::LayoutAlign::End,
+            "stretch" => engine_win::LayoutAlign::Stretch,
+            _ => engine_win::LayoutAlign::Start,
+        };
+    }
+    if let Some(v) = text("layoutJustify")? {
+        spec.layout.justify = match v.as_str() {
+            "center" => engine_win::LayoutJustify::Center,
+            "end" => engine_win::LayoutJustify::End,
+            "spaceBetween" | "space-between" => engine_win::LayoutJustify::SpaceBetween,
+            _ => engine_win::LayoutJustify::Start,
+        };
+    }
+    if let Some(v) = text("padding")? {
+        let nums: Vec<f32> = v.split(',').filter_map(|s| s.trim().parse().ok()).collect();
+        spec.layout.padding = match nums.len() {
+            1 => [nums[0]; 4],
+            2 => [nums[0], nums[1], nums[0], nums[1]],
+            3 => [nums[0], nums[1], nums[2], nums[1]],
+            4 => [nums[0], nums[1], nums[2], nums[3]],
+            _ => return Err(js_err(ctx, "padding expects 1-4 numbers")),
+        };
+    }
+    if let Some(v) = num("weight")? { spec.text_opts.weight = v.clamp(100.0, 950.0) as u16; }
+    if let Some(v) = boolean("italic")? { spec.text_opts.italic = v; }
+    if let Some(v) = boolean("wrap")? { spec.text_opts.wrap = v; }
+    if let Some(v) = boolean("ellipsis")? { spec.text_opts.ellipsis = v; }
+    if let Some(v) = boolean("clip")? { spec.clip = v; spec.layout.clip = v; }
+    if let Some(v) = boolean("visible")? { spec.visible = v; }
+    if let Some(v) = text("image")? { spec.image = Some(std::path::PathBuf::from(v)); }
+    Ok(spec)
+}
+
+fn make_element_handle<'js>(
+    ctx: Ctx<'js>,
+    window: WindowId,
+    el_id: u64,
+) -> Result<Object<'js>, Error> {
+    let obj = Object::new(ctx.clone())?;
+    obj.set("id", el_id)?;
+    obj.set(
+        "set",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, prop: String, value: Value<'_>| -> Result<(), Error> {
+            let v = parse_ui_value(&ctx, &prop, value)?;
+            engine_win::ui_set(window, el_id, &prop, v)
+                .map_err(|e| js_err(&ctx, &format!("element.set failed: {e}")))
+        })?,
+    )?;
+    let a_ctx = ctx.clone();
+    obj.set(
+        "animate",
+        Function::new(a_ctx, move |ctx: Ctx<'_>, prop: String, to: Value<'_>, duration_ms: f64, easing: Opt<String>| -> Result<(), Error> {
+            use engine_win::Easing;
+            let v = parse_ui_value(&ctx, &prop, to)?;
+            let e = match easing.0.as_deref() {
+                Some("linear") => Easing::Linear,
+                Some("easeInOut") | Some("ease-in-out") => Easing::EaseInOut,
+                _ => Easing::EaseOut,
+            };
+            engine_win::ui_animate(window, el_id, &prop, v, duration_ms.max(0.0) as u32, e)
+                .map_err(|err| js_err(&ctx, &format!("element.animate failed: {err}")))
+        })?,
+    )?;
+    obj.set(
+        "append",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>, child: Value<'_>| -> Result<(), Error> {
+            let child_id = match child.as_object() {
+                Some(o) => o.get::<_, Option<u64>>("id").ok().flatten(),
+                None => child.as_int().map(|i| i as u64),
+            }.ok_or_else(|| js_err(&ctx, "element.append: expected a child element"))?;
+            engine_win::ui_append(window, el_id, child_id)
+                .map_err(|e| js_err(&ctx, &format!("element.append failed: {e}")))
+        })?,
+    )?;
+    obj.set(
+        "remove",
+        Function::new(ctx.clone(), move |ctx: Ctx<'_>| -> Result<(), Error> {
+            engine_win::ui_remove(window, el_id)
+                .map_err(|e| js_err(&ctx, &format!("element.remove failed: {e}")))
+        })?,
+    )?;
+    Ok(obj)
 }
 
 fn value_window_id(value: &Value) -> Result<WindowId, String> {
@@ -906,9 +1158,11 @@ fn make_window_handle<'js>(
                   y: f32,
                   size: f32,
                   color: String,
-                  max_width: Opt<f32>|
+                  max_width: Opt<f32>,
+                  opts: Opt<Object<'_>>|
                   -> Result<(), Error> {
                 let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
+                let opts = parse_text_options(&ctx, opts.0.as_ref())?;
                 queue(
                     &ctx,
                     id,
@@ -916,13 +1170,78 @@ fn make_window_handle<'js>(
                         content,
                         x,
                         y,
-                        width: max_width.0.unwrap_or(800.0),
-                        height: size * 1.8,
+                        width: max_width.0.unwrap_or_else(|| opts_width(&opts)),
+                        height: size * 1.9,
                         size,
                         color: parsed,
+                        opts,
                     },
                     "text",
                 )
+            },
+        )?,
+    )?;
+    obj.set(
+        "setCursor",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, style: String| -> Result<(), Error> {
+                engine_win::set_cursor(id, engine_win::CursorStyle::from_name(&style))
+                    .map_err(|e| js_err(&ctx, &format!("setCursor failed: {e}")))
+            },
+        )?,
+    )?;
+    obj.set(
+        "measureText",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, content: String, size: f32, opts: Opt<Object<'_>>| -> Result<Value<'js>, Error> {
+                let opts = parse_text_options(&ctx, opts.0.as_ref())?;
+                let (w, h) = engine_win::measure_text(&content, size, opts_width(&opts), size * 1.9, &opts)
+                    .map_err(|e| js_err(&ctx, &format!("measureText failed: {e}")))?;
+                let obj = Object::new(ctx.clone())?;
+                obj.set("width", w)?;
+                obj.set("height", h)?;
+                obj.into_js(&ctx)
+            },
+        )?,
+    )?;
+    obj.set(
+        "loadFont",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, path: String, family: Opt<String>| -> Result<bool, Error> {
+                let resolved = scoped_path(&state, &path)
+                    .map_err(|m| js_err(&ctx, &m))?;
+                engine_win::load_font(&resolved, family.0.as_deref().unwrap_or(""))
+                    .map_err(|e| js_err(&ctx, &format!("loadFont failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+    obj.set(
+        "createElement",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, opts: Object<'js>| -> Result<Object<'js>, Error> {
+                let parent = get_opt::<u64>(&opts, "parent")
+                    .map_err(|m| js_err(&ctx, &m))?
+                    .unwrap_or(1);
+                let spec = parse_element_spec(&ctx, &opts)?;
+                let el_id = engine_win::ui_create(id, parent, spec)
+                    .map_err(|e| js_err(&ctx, &format!("createElement failed: {e}")))?;
+                make_element_handle(ctx, id, el_id)
+            },
+        )?,
+    )?;
+    obj.set(
+        "set",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>, prop: String, value: Value<'_>| -> Result<(), Error> {
+                let v = parse_ui_value(&ctx, &prop, value)?;
+                engine_win::ui_set(id, 1, &prop, v)
+                    .map_err(|e| js_err(&ctx, &format!("set failed: {e}")))
             },
         )?,
     )?;
@@ -2123,6 +2442,251 @@ fn scoped_path(state: &ScriptState, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("path '{rel}' escapes the experience folder"));
     }
     Ok(resolved)
+}
+
+/// Recursive listing relative to `root`, using `/` separators; dirs end with `/`.
+fn walk_relative(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = match path.strip_prefix(root) {
+            Ok(p) if !p.as_os_str().is_empty() => {
+                format!("{}/{}", p.to_string_lossy().replace('\\', "/"), name)
+            }
+            _ => name,
+        };
+        if path.is_dir() {
+            out.push(format!("{rel}/"));
+            walk_relative(root, &path, out)?;
+        } else {
+            out.push(rel);
+        }
+    }
+    Ok(())
+}
+
+/// Shared ShellExecuteW runner. Returns true when the shell accepted the launch.
+fn shell_execute(operation: Option<&str>, file: &str, params: Option<&str>) -> bool {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows_core::PCWSTR;
+    let op = operation.map(wide).unwrap_or_default();
+    let file_wide = wide(file);
+    let params_wide = params.map(wide).unwrap_or_default();
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            if op.is_empty() { PCWSTR::null() } else { PCWSTR(op.as_ptr()) },
+            PCWSTR(file_wide.as_ptr()),
+            if params_wide.is_empty() { PCWSTR::null() } else { PCWSTR(params_wide.as_ptr()) },
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    h.0 as isize > 32
+}
+
+fn quote_arg(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\\\""))
+}
+
+/// Resolve an executable name via PATH and common Windows system folders.
+fn find_executable(name: &str) -> Option<String> {
+    let trimmed = name.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let is_exe = trimmed.to_ascii_lowercase().ends_with(".exe");
+    let candidates: Vec<PathBuf> = if path.components().count() > 1 {
+        vec![path.to_path_buf()]
+    } else {
+        let mut list = Vec::new();
+        if let Ok(path_env) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                if !is_exe {
+                    list.push(dir.join(format!("{trimmed}.exe")));
+                } else {
+                    list.push(dir.join(trimmed));
+                }
+            }
+        }
+        if let Ok(windir) = std::env::var("WINDIR") {
+            let root = PathBuf::from(windir);
+            for dir in [root.join("System32"), root] {
+                if is_exe {
+                    list.push(dir.join(trimmed));
+                } else {
+                    list.push(dir.join(format!("{trimmed}.exe")));
+                }
+            }
+        }
+        list
+    };
+    for c in candidates {
+        if c.is_file() {
+            return Some(c.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
+struct InstalledApp {
+    name: String,
+    location: String,
+    icon: String,
+}
+
+/// Read a REG_SZ / REG_EXPAND_SZ value from an open registry key.
+fn reg_value_sz(key: windows::Win32::System::Registry::HKEY, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_VALUE_TYPE};
+    use windows_core::PCWSTR;
+    let name_wide = wide(value);
+    unsafe {
+        let mut size: u32 = 0;
+        let ret = RegQueryValueExW(
+            key,
+            PCWSTR(name_wide.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut size),
+        );
+        if ret.0 != 0 || size == 0 || size > 65536 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut copied = size;
+        let ret = RegQueryValueExW(
+            key,
+            PCWSTR(name_wide.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut copied),
+        );
+        if ret.0 != 0 || (kind.0 != 1 && kind.0 != 2) {
+            return None;
+        }
+        let units: Vec<u16> = buf[..copied as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let text = wide_slice_string(&units);
+        (!text.is_empty()).then_some(text)
+    }
+}
+
+/// Enumerate installed apps from the Windows uninstall keys and App Paths.
+fn installed_apps() -> Vec<InstalledApp> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER,
+        HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    use windows_core::{PCWSTR, PWSTR};
+    let roots: [(HKEY, &str, bool); 4] = [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", false),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", false),
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths", true),
+    ];
+    let mut apps: Vec<InstalledApp> = Vec::new();
+    for (root, subkey, is_app_paths) in roots {
+        let sub_wide = wide(subkey);
+        unsafe {
+            let mut key = HKEY(std::ptr::null_mut());
+            if RegOpenKeyExW(root, PCWSTR(sub_wide.as_ptr()), 0, KEY_READ, &mut key).0 != 0 {
+                continue;
+            }
+            let mut subkey_count = 0u32;
+            let _ = RegQueryInfoKeyW(
+                key,
+                PWSTR::null(),
+                None,
+                None,
+                Some(&mut subkey_count),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            for i in 0..subkey_count.min(2048) {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                let ret = RegEnumKeyExW(
+                    key,
+                    i,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                );
+                if ret.0 != 0 {
+                    break;
+                }
+                let child = wide_slice_string(&buf[..len as usize]);
+                let child_wide = wide(&child);
+                let mut child_key = HKEY(std::ptr::null_mut());
+                if RegOpenKeyExW(key, PCWSTR(child_wide.as_ptr()), 0, KEY_READ, &mut child_key).0 != 0 {
+                    continue;
+                }
+                let (name, location, icon) = if is_app_paths {
+                    let exe = reg_value_sz(child_key, "")
+                        .map(|v| v.trim().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    let label = child.strip_suffix(".exe").unwrap_or(&child).to_string();
+                    (label, exe, String::new())
+                } else {
+                    if reg_value_sz(child_key, "SystemComponent").as_deref() == Some("1")
+                        || reg_value_sz(child_key, "ParentKeyName").is_some()
+                    {
+                        let _ = RegCloseKey(child_key);
+                        continue;
+                    }
+                    let name = reg_value_sz(child_key, "DisplayName").unwrap_or_default();
+                    let location = reg_value_sz(child_key, "InstallLocation").unwrap_or_default();
+                    let icon = reg_value_sz(child_key, "DisplayIcon")
+                        .map(|v| v.split(',').next().unwrap_or("").trim().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    (name, location, icon)
+                };
+                let _ = RegCloseKey(child_key);
+                if !name.trim().is_empty() {
+                    apps.push(InstalledApp {
+                        name: name.trim().to_string(),
+                        location,
+                        icon,
+                    });
+                }
+            }
+            let _ = RegCloseKey(key);
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    let mut unique: Vec<InstalledApp> = Vec::new();
+    for app in apps {
+        if unique.len() >= 500 {
+            break;
+        }
+        let dup = unique.iter().position(|u| u.name.to_lowercase() == app.name.to_lowercase());
+        match dup {
+            Some(idx) => {
+                if unique[idx].location.is_empty() && !app.location.is_empty() {
+                    unique[idx] = app;
+                }
+            }
+            None => unique.push(app),
+        }
+    }
+    unique
 }
 
 fn xml_escape(text: &str) -> String {
@@ -4154,6 +4718,85 @@ fn make_system_object<'js>(
         })?,
     )?;
 
+    let open_app_state = state.clone();
+    obj.set(
+        "openApp",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, target: String, args: Opt<String>| -> Result<bool, Error> {
+                require_permission(&ctx, &open_app_state, "shell")?;
+                let target = target.trim().trim_matches('"');
+                if target.is_empty() {
+                    return Err(js_err(&ctx, "openApp: target must not be empty"));
+                }
+                audit_call(&open_app_state, "openApp");
+                let resolved = if target.contains('\\') || target.contains('/') {
+                    target.to_string()
+                } else {
+                    find_executable(target).unwrap_or_else(|| target.to_string())
+                };
+                let params = args.0.filter(|s| !s.trim().is_empty());
+                Ok(shell_execute(Some("open"), &resolved, params.as_deref()))
+            },
+        )?,
+    )?;
+
+    let open_with_state = state.clone();
+    obj.set(
+        "openWith",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, app: String, file: String| -> Result<bool, Error> {
+                require_permission(&ctx, &open_with_state, "shell")?;
+                let app = app.trim().trim_matches('"');
+                let file = file.trim().trim_matches('"');
+                if app.is_empty() || file.is_empty() {
+                    return Err(js_err(&ctx, "openWith: app and file must not be empty"));
+                }
+                audit_call(&open_with_state, "openWith");
+                let resolved = if app.contains('\\') || app.contains('/') {
+                    app.to_string()
+                } else {
+                    find_executable(app).unwrap_or_else(|| app.to_string())
+                };
+                Ok(shell_execute(Some("open"), &resolved, Some(&quote_arg(file))))
+            },
+        )?,
+    )?;
+
+    let find_app_state = state.clone();
+    obj.set(
+        "findApp",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, name: String| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &find_app_state, "shell")?;
+                match find_executable(&name) {
+                    Some(path) => Ok(path.into_js(&ctx)?),
+                    None => Ok(Value::new_null(ctx.clone())),
+                }
+            },
+        )?,
+    )?;
+
+    let list_apps_state = state.clone();
+    obj.set(
+        "listInstalledApps",
+        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> Result<Value<'js>, Error> {
+            require_permission(&ctx, &list_apps_state, "shell")?;
+            let apps = installed_apps();
+            let out = rquickjs::Array::new(ctx.clone())?;
+            for (i, app) in apps.into_iter().enumerate() {
+                let item = Object::new(ctx.clone())?;
+                item.set("name", app.name)?;
+                item.set("location", app.location)?;
+                item.set("icon", app.icon)?;
+                out.set(i, item)?;
+            }
+            out.into_js(&ctx)
+        })?,
+    )?;
+
     // --- stats extras (same "stats" toggle) ---
     let uptime_state = state.clone();
     obj.set(
@@ -4408,21 +5051,196 @@ fn make_system_object<'js>(
         "listFiles",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'js>, rel: String| -> Result<Vec<String>, Error> {
+            move |ctx: Ctx<'js>, rel: String, recursive: Opt<bool>| -> Result<Vec<String>, Error> {
                 require_permission(&ctx, &list_files_state, "files")?;
                 let path = scoped_path(&list_files_state, &rel).map_err(|m| js_err(&ctx, &m))?;
                 let mut names: Vec<String> = Vec::new();
-                let entries = std::fs::read_dir(&path)
-                    .map_err(|e| js_err(&ctx, &format!("listFiles failed: {e}")))?;
-                for entry in entries.flatten() {
-                    let mut name = entry.file_name().to_string_lossy().into_owned();
-                    if entry.path().is_dir() {
-                        name.push('/');
+                if recursive.0.unwrap_or(false) {
+                    walk_relative(&path, &path, &mut names)
+                        .map_err(|e| js_err(&ctx, &format!("listFiles failed: {e}")))?;
+                } else {
+                    let entries = std::fs::read_dir(&path)
+                        .map_err(|e| js_err(&ctx, &format!("listFiles failed: {e}")))?;
+                    for entry in entries.flatten() {
+                        let mut name = entry.file_name().to_string_lossy().into_owned();
+                        if entry.path().is_dir() {
+                            name.push('/');
+                        }
+                        names.push(name);
                     }
-                    names.push(name);
                 }
                 names.sort();
                 Ok(names)
+            },
+        )?,
+    )?;
+
+    let read_bytes_state = state.clone();
+    obj.set(
+        "readBytes",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &read_bytes_state, "files")?;
+                let path = scoped_path(&read_bytes_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                let bytes = std::fs::read(&path)
+                    .map_err(|e| js_err(&ctx, &format!("readBytes failed: {e}")))?;
+                let ta = rquickjs::TypedArray::<u8>::new(ctx.clone(), bytes)?;
+                ta.into_js(&ctx)
+            },
+        )?,
+    )?;
+
+    let write_bytes_state = state.clone();
+    obj.set(
+        "writeBytes",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String, data: Value<'js>| -> Result<bool, Error> {
+                require_permission(&ctx, &write_bytes_state, "files")?;
+                require_write_allowed(&ctx, &write_bytes_state)?;
+                audit_call(&write_bytes_state, "writeBytes");
+                let bytes = value_bytes(&ctx, &data)
+                    .map_err(|m| js_err(&ctx, &format!("writeBytes failed: {m}")))?;
+                let path = scoped_path(&write_bytes_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| js_err(&ctx, &format!("writeBytes failed: {e}")))?;
+                }
+                std::fs::write(&path, bytes)
+                    .map_err(|e| js_err(&ctx, &format!("writeBytes failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let delete_file_state = state.clone();
+    obj.set(
+        "deleteFile",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<bool, Error> {
+                require_permission(&ctx, &delete_file_state, "files")?;
+                require_write_allowed(&ctx, &delete_file_state)?;
+                audit_call(&delete_file_state, "deleteFile");
+                let path = scoped_path(&delete_file_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                std::fs::remove_file(&path)
+                    .map_err(|e| js_err(&ctx, &format!("deleteFile failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let copy_file_state = state.clone();
+    obj.set(
+        "copyFile",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, from: String, to: String| -> Result<bool, Error> {
+                require_permission(&ctx, &copy_file_state, "files")?;
+                require_write_allowed(&ctx, &copy_file_state)?;
+                audit_call(&copy_file_state, "copyFile");
+                let src = scoped_path(&copy_file_state, &from).map_err(|m| js_err(&ctx, &m))?;
+                let dst = scoped_path(&copy_file_state, &to).map_err(|m| js_err(&ctx, &m))?;
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| js_err(&ctx, &format!("copyFile failed: {e}")))?;
+                }
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| js_err(&ctx, &format!("copyFile failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let move_file_closure = {
+        let move_state = state.clone();
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, from: String, to: String| -> Result<bool, Error> {
+                require_permission(&ctx, &move_state, "files")?;
+                require_write_allowed(&ctx, &move_state)?;
+                audit_call(&move_state, "moveFile");
+                let src = scoped_path(&move_state, &from).map_err(|m| js_err(&ctx, &m))?;
+                let dst = scoped_path(&move_state, &to).map_err(|m| js_err(&ctx, &m))?;
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| js_err(&ctx, &format!("moveFile failed: {e}")))?;
+                }
+                std::fs::rename(&src, &dst)
+                    .map_err(|e| js_err(&ctx, &format!("moveFile failed: {e}")))?;
+                Ok(true)
+            },
+        )?
+    };
+    obj.set("moveFile", move_file_closure.clone())?;
+    obj.set("renameFile", move_file_closure)?;
+
+    let create_folder_state = state.clone();
+    obj.set(
+        "createFolder",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<bool, Error> {
+                require_permission(&ctx, &create_folder_state, "files")?;
+                require_write_allowed(&ctx, &create_folder_state)?;
+                audit_call(&create_folder_state, "createFolder");
+                let path =
+                    scoped_path(&create_folder_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                std::fs::create_dir_all(&path)
+                    .map_err(|e| js_err(&ctx, &format!("createFolder failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let delete_folder_state = state.clone();
+    obj.set(
+        "deleteFolder",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String, recursive: Opt<bool>| -> Result<bool, Error> {
+                require_permission(&ctx, &delete_folder_state, "files")?;
+                require_write_allowed(&ctx, &delete_folder_state)?;
+                audit_call(&delete_folder_state, "deleteFolder");
+                let path =
+                    scoped_path(&delete_folder_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                if recursive.0.unwrap_or(false) {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_dir(&path)
+                }
+                .map_err(|e| js_err(&ctx, &format!("deleteFolder failed: {e}")))?;
+                Ok(true)
+            },
+        )?,
+    )?;
+
+    let file_info_state = state.clone();
+    obj.set(
+        "fileInfo",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>, rel: String| -> Result<Value<'js>, Error> {
+                require_permission(&ctx, &file_info_state, "files")?;
+                let path = scoped_path(&file_info_state, &rel).map_err(|m| js_err(&ctx, &m))?;
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    return Ok(Value::new_null(ctx.clone()));
+                };
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let info = Object::new(ctx.clone())?;
+                info.set("name", path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())?;
+                info.set("path", rel.replace('\\', "/"))?;
+                info.set("isFile", meta.is_file())?;
+                info.set("isDir", meta.is_dir())?;
+                info.set("size", meta.len())?;
+                info.set("modified", modified)?;
+                info.into_js(&ctx)
             },
         )?,
     )?;
@@ -5303,6 +6121,8 @@ fn dispatch_event(ev: UiEvent) {
         }
         drain_jobs(&ctx);
     });
+    // One coalesced, synchronous paint per frame after all JS work.
+    engine_win::repaint_all();
     record_js_duration(started.elapsed());
     clear_js_deadline();
 }
@@ -5313,7 +6133,15 @@ fn tick_js() {
     }
     let started = std::time::Instant::now();
     arm_js_deadline();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let animating = engine_win::ui_step(now_ms);
     let _ = with_current(|ctx, rt| {
+        if let Ok(func) = ctx.globals().get::<_, Function>("__fluidosRafTick") {
+            let _ = func.call::<_, Value>((now_ms as f64,));
+        }
         if let Ok(func) = ctx.globals().get::<_, Function>("__fluidosTick") {
             if let Ok(result) = func.call::<_, Value>(()) {
                 finish_value(&result);
@@ -5397,6 +6225,10 @@ fn tick_js() {
             }
         }
     });
+    // Rust-side animations advance on the vsync-paced tick even when JS is idle.
+    if animating {
+        engine_win::repaint_all();
+    }
     record_js_duration(started.elapsed());
     clear_js_deadline();
 }

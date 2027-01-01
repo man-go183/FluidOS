@@ -203,6 +203,7 @@ fn run() -> CoreResult<()> {
                 height: 36.0,
                 size: 24.0,
                 color: Color::WHITE,
+                opts: Default::default(),
             },
             DrawCommand::Text {
                 content: "Direct mode: scripts run inside this process. Close this window to exit.".to_string(),
@@ -212,6 +213,7 @@ fn run() -> CoreResult<()> {
                 height: 56.0,
                 size: 15.0,
                 color: Color::new(203, 213, 225, 255),
+                opts: Default::default(),
             },
         ];
         engine_win::run_app(&options, commands)?;
