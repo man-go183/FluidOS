@@ -12,10 +12,11 @@ use crate::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, ID2D1Bitmap,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_ELLIPSE,
+    ID2D1Bitmap,
     ID2D1RenderTarget,
 };
-use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_ELLIPSE, D2D_RECT_F, D2D_POINT_2F};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F, D2D_POINT_2F};
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,22 +165,27 @@ impl Element {
 
     fn step(&mut self, now_ms: u64) -> bool {
         let mut active = false;
-        self.anims.retain_mut(|a| {
-            let elapsed = now_ms.saturating_sub(a.start_ms + a.delay_ms as u64);
-            let t = if a.duration_ms == 0 {
+        let mut i = 0;
+        while i < self.anims.len() {
+            let (prop, from, to, start_ms, delay_ms, duration_ms, easing) = {
+                let a = &self.anims[i];
+                (a.prop, a.from, a.to, a.start_ms, a.delay_ms, a.duration_ms, a.easing)
+            };
+            let elapsed = now_ms.saturating_sub(start_ms + delay_ms as u64);
+            let t = if duration_ms == 0 {
                 1.0
             } else {
-                (elapsed as f32 / a.duration_ms as f32).clamp(0.0, 1.0)
+                (elapsed as f32 / duration_ms as f32).clamp(0.0, 1.0)
             };
-            let eased = ease(a.easing, t);
-            self.apply_num(a.prop, a.from + (a.to - a.from) * eased);
+            let eased = ease(easing, t);
+            self.apply_num(prop, from + (to - from) * eased);
             if t < 1.0 {
                 active = true;
-                true
+                i += 1;
             } else {
-                false
+                self.anims.remove(i);
             }
-        });
+        }
         if let Some(ca) = &self.fill_anim {
             let elapsed = now_ms.saturating_sub(ca.start_ms);
             let t = if ca.duration_ms == 0 {
@@ -619,7 +625,7 @@ impl UiTree {
                 else { return Err(err(format!("ui set: '{prop}' expects a number"))); }
             }
             "cursor" => { el.spec.cursor = match value { UiValue::Cursor(c) => c, _ => return Err(err("ui set: 'cursor' expects a cursor")) }; }
-            "hoverCursor" => { el.spec.hover_cursor = match value { UiValue::Cursor(c) => c, _ => return Err(err("ui set: 'hoverCursor' expects a cursor")) }; }
+            "hoverCursor" => { el.spec.hover_cursor = match value { UiValue::Cursor(c) => Some(c), _ => return Err(err("ui set: 'hoverCursor' expects a cursor")) }; }
             "easing" => { el.spec.easing = match value { UiValue::Easing(e) => e, _ => return Err(err("ui set: 'easing' expects an easing")) }; }
             "layout" => { el.spec.layout.direction = match value { UiValue::LayoutDirection(d) => d, _ => return Err(err("ui set: 'layout' expects a direction")) }; }
             "layoutGap" => {

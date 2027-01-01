@@ -1257,8 +1257,8 @@ mod platform {
         static LOADED_FONTS: RefCell<Vec<(PathBuf, String)>> = RefCell::new(Vec::new());
     }
 
-    fn err(message: String) -> CoreError {
-        CoreError::Message(message)
+    fn err(message: impl Into<String>) -> CoreError {
+        CoreError::Message(message.into())
     }
 
     fn to_wide(value: &str) -> Vec<u16> {
@@ -2164,7 +2164,7 @@ mod platform {
         if let Some(f) = SHARED_DWRITE.with(|cell| cell.borrow().clone()) {
             return Ok(f);
         }
-        let factory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+        let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }
             .map_err(|e| err(format!("DWriteCreateFactory failed: {e}")))?;
         SHARED_DWRITE.with(|cell| *cell.borrow_mut() = Some(factory.clone()));
         Ok(factory)
@@ -3150,7 +3150,7 @@ mod platform {
     /// Force a synchronous repaint of every window (invalidate + UpdateWindow)
     /// so the presented frame deterministically reflects all queued commands,
     /// instead of depending on when the message loop next dispatches WM_PAINT.
-    fn repaint_all() {
+    pub(crate) fn repaint_all() {
         let hwnds: Vec<HWND> = WINDOWS.with(|cell| {
             cell.borrow().values().map(|state| state.hwnd).collect()
         });
