@@ -2462,13 +2462,14 @@ fn walk_relative(root: &Path, dir: &Path, out: &mut Vec<String>) -> std::io::Res
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = match path.strip_prefix(root) {
-            Ok(p) if !p.as_os_str().is_empty() => {
-                format!("{}/{}", p.to_string_lossy().replace('\\', "/"), name)
-            }
-            _ => name,
-        };
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.is_empty() {
+            continue;
+        }
         if path.is_dir() {
             out.push(format!("{rel}/"));
             walk_relative(root, &path, out)?;
@@ -6588,5 +6589,18 @@ mod tests {
         assert_eq!(*pts.last().unwrap(), (1.0, 0.0));
         // Arcs remain unsupported (clear error, no silent approximation).
         assert!(parse_svg_path_points("M0 0 A10 10 0 0 1 50 50", None).is_err());
+    }
+
+    #[test]
+    fn walk_relative_returns_nested_paths_once() {
+        let root = temp_dir("walk");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("notes.txt"), "hi").unwrap();
+        std::fs::write(root.join("bin").join("data.bin"), "x").unwrap();
+        let mut names = Vec::new();
+        walk_relative(&root, &root, &mut names).unwrap();
+        names.sort();
+        assert_eq!(names, vec!["bin/", "bin/data.bin", "notes.txt"]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
