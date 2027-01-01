@@ -294,7 +294,7 @@ fn opts_width(opts: &engine_win::TextOptions) -> f32 {
     if opts.wrap { 800.0 } else { 4000.0 }
 }
 
-fn parse_ui_value(ctx: &Ctx<'_>, prop: &str, value: Value<'_>) -> Result<engine_win::UiValue, Error> {
+fn parse_ui_value<'js>(ctx: &Ctx<'js>, prop: &str, value: Value<'js>) -> Result<engine_win::UiValue, Error> {
     use engine_win::{CursorStyle, Easing, LayoutAlign, LayoutDirection, LayoutJustify, UiValue};
     if let Some(b) = value.as_bool() {
         return Ok(UiValue::Bool(b));
@@ -1152,17 +1152,29 @@ fn make_window_handle<'js>(
         "text",
         Function::new(
             ctx.clone(),
-            move |ctx: Ctx<'_>,
+            move |ctx: Ctx<'js>,
                   content: String,
                   x: f32,
                   y: f32,
                   size: f32,
                   color: String,
-                  max_width: Opt<f32>,
-                  opts: Opt<Object<'_>>|
+                  extra: Opt<Value<'js>>|
                   -> Result<(), Error> {
                 let parsed = parse_color(&color).map_err(|m| js_err(&ctx, &m))?;
-                let opts = parse_text_options(&ctx, opts.0.as_ref())?;
+                let mut opts = engine_win::TextOptions::default();
+                let mut max_width = None;
+                // 6th arg may be a legacy maxWidth number or an options object
+                // (which can also carry maxWidth); merged into one parameter so
+                // the closure stays within rquickjs' 8-argument IntoJsFunc limit.
+                if let Some(extra) = extra.0 {
+                    if let Some(obj) = extra.as_object() {
+                        opts = parse_text_options(&ctx, Some(obj))?;
+                        max_width = get_opt::<f32>(obj, "maxWidth")
+                            .map_err(|m| js_err(&ctx, &m))?;
+                    } else if let Some(n) = extra.as_number() {
+                        max_width = Some(n as f32);
+                    }
+                }
                 queue(
                     &ctx,
                     id,
@@ -1170,7 +1182,7 @@ fn make_window_handle<'js>(
                         content,
                         x,
                         y,
-                        width: max_width.0.unwrap_or_else(|| opts_width(&opts)),
+                        width: max_width.unwrap_or_else(|| opts_width(&opts)),
                         height: size * 1.9,
                         size,
                         color: parsed,

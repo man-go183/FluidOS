@@ -533,7 +533,32 @@ impl Supervisor {
         }
     }
 
+    /// Validate a dropped/picked path before installing it. Single files must
+    /// be JavaScript sources; folders must be experience folders with main.js.
+    fn validate_install_path(path: &Path) -> Result<(), String> {
+        if path.is_dir() {
+            if !path.join("main.js").is_file() {
+                return Err("folders need a main.js file".to_string());
+            }
+            Ok(())
+        } else if path.is_file() {
+            let is_js = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("js") || e.eq_ignore_ascii_case("mjs"))
+                .unwrap_or(false);
+            if is_js {
+                Ok(())
+            } else {
+                Err("only .js/.mjs files or experience folders can be installed".to_string())
+            }
+        } else {
+            Err("only .js/.mjs files or experience folders can be installed".to_string())
+        }
+    }
+
     pub(crate) fn install(&self, path: &Path) -> Result<PathBuf, String> {
+        Self::validate_install_path(path)?;
         // Already a top-level entry inside Experiences/? Launch in place.
         let canon_exp = std::fs::canonicalize(&self.experiences_dir)
             .unwrap_or_else(|_| self.experiences_dir.clone());
@@ -1680,4 +1705,47 @@ impl Supervisor {
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_accepts_only_js_files_and_experience_folders() {
+        let dir = std::env::temp_dir().join(format!(
+            "fluidos-install-validate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let js = dir.join("hello.js");
+        std::fs::write(&js, "// hi").unwrap();
+        assert!(Supervisor::validate_install_path(&js).is_ok());
+
+        let mjs = dir.join("hello.MJS");
+        std::fs::write(&mjs, "// hi").unwrap();
+        assert!(Supervisor::validate_install_path(&mjs).is_ok());
+
+        let json = dir.join("experience.json");
+        std::fs::write(&json, "{}").unwrap();
+        assert!(Supervisor::validate_install_path(&json).is_err());
+
+        let txt = dir.join("notes.txt");
+        std::fs::write(&txt, "notes").unwrap();
+        assert!(Supervisor::validate_install_path(&txt).is_err());
+
+        let folder = dir.join("my-exp");
+        std::fs::create_dir_all(&folder).unwrap();
+        assert!(Supervisor::validate_install_path(&folder).is_err());
+        std::fs::write(folder.join("main.js"), "// entry").unwrap();
+        assert!(Supervisor::validate_install_path(&folder).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

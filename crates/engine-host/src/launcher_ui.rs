@@ -701,8 +701,25 @@ pub(crate) fn run_slint_launcher(autostart_hidden: bool) -> CoreResult<()> {
     {
         let weak = weak.clone();
         let state = state.clone();
-        ui.on_install_pick(move || {
-            if let Some(path) = rfd::FileDialog::new().pick_file() {
+        ui.on_install_pick_file(move || {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("JavaScript", &["js", "mjs"])
+                .pick_file()
+            {
+                SUPERVISOR.with(|cell| {
+                    if let Some(sup) = cell.borrow_mut().as_mut() {
+                        sup.install_and_launch(path);
+                    }
+                });
+            }
+            sync_with(&weak, &state);
+        });
+    }
+    {
+        let weak = weak.clone();
+        let state = state.clone();
+        ui.on_install_pick_folder(move || {
+            if let Some(path) = rfd::FileDialog::new().pick_folder() {
                 SUPERVISOR.with(|cell| {
                     if let Some(sup) = cell.borrow_mut().as_mut() {
                         sup.install_and_launch(path);

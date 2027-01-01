@@ -562,7 +562,7 @@ pub(crate) fn scan_entries(dir: &Path) -> Vec<ExpEntry> {
         for entry in read.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                if path.join("experience.json").exists() || path.join("main.js").exists() {
+            if path.join("main.js").is_file() {
                     out.push(ExpEntry { name: experience_name(&path), path });
                 }
             } else {

@@ -345,7 +345,8 @@ export component LauncherWindow inherits Window {
     callback new-exp();
     callback paste-run();
     callback paste-save();
-    callback install-pick();
+    callback install-pick-file();
+    callback install-pick-folder();
     callback search-changed(string);
     callback set-cycle(string);
     callback set-toggle(string);
@@ -530,7 +531,11 @@ export component LauncherWindow inherits Window {
                                     }
                                     IconBtn {
                                         icon: @image-url("icons/plus.svg");
-                                        clicked => { root.install-pick(); }
+                                        clicked => { root.install-pick-file(); }
+                                    }
+                                    IconBtn {
+                                        icon: @image-url("icons/folder.svg");
+                                        clicked => { root.install-pick-folder(); }
                                     }
                                 }
                                 Rectangle { height: 1px; background: Palette.border; animate background { duration: 250ms; easing: ease-out; } }
@@ -1252,16 +1257,24 @@ export component LauncherWindow inherits Window {
                                     horizontal-alignment: center;
                                 }
                                 Text {
-                                    text: "Drop a .js file or folder here, or add one from disk.";
+                                    text: "Drop a .js file or experience folder here, or add one from disk.";
                                     color: Palette.muted2;
                                     font-size: 13px;
                                     horizontal-alignment: center;
                                 }
-                                PrimaryBtn {
-                                    label: "Add experience";
-                                    btn-width: 144px;
-                                    btn-height: 35px;
-                                    clicked => { root.install-pick(); }
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    PrimaryBtn {
+                                        label: "Add .js file";
+                                        btn-width: 132px;
+                                        btn-height: 35px;
+                                        clicked => { root.install-pick-file(); }
+                                    }
+                                    GhostBtn {
+                                        label: "Add folder";
+                                        btn-height: 35px;
+                                        clicked => { root.install-pick-folder(); }
+                                    }
                                 }
                             }
                         }
@@ -1641,10 +1654,14 @@ export component LauncherWindow inherits Window {
                                         RowIcon { icon: @image-url("icons/folder.svg"); }
                                         VerticalLayout {
                                             horizontal-stretch: 1;
-                                            Text { text: "File or folder on this PC"; color: Palette.text; font-size: 14px; font-weight: 550; }
-                                            Text { text: "Or drag and drop a file here"; color: Palette.muted2; font-size: 12px; }
+                                            Text { text: "Only .js / .mjs files or experience folders"; color: Palette.text; font-size: 14px; font-weight: 550; }
+                                            Text { text: "Or drag and drop one here"; color: Palette.muted2; font-size: 12px; }
                                         }
-                                        GhostBtn { label: "Choose…"; clicked => { root.install-pick(); } }
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            GhostBtn { label: "Choose .js…"; clicked => { root.install-pick-file(); } }
+                                            GhostBtn { label: "Choose folder…"; clicked => { root.install-pick-folder(); } }
+                                        }
                                     }
                                 }
                                 VerticalLayout {

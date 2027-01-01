@@ -19,15 +19,16 @@ windows with the `Engine` API. Two forms:
 
    The folder name is the experience name and `main.js` is the entry point.
 
-2. **Single `.js` file** — quick tests. Its name is the file stem; relative
+2. **Single `.js` / `.mjs` file** — quick tests. Its name is the file stem; relative
    assets resolve next to the file.
 
 ## Getting an experience into FluidOS
 
-- **Drop it**: drag the folder or `.js` onto the launcher window (or the
-  exe). Dropping *installs* it: a folder is copied to `Experiences/<name>/`,
-  a single `.js` becomes `Experiences/<stem>/main.js`. It is then listed,
-  selected, and launched.
+- **Drop it**: drag a `.js`/`.mjs` file or an experience folder (with
+  `main.js`) onto the launcher window (or the exe), or use the **Add .js
+  file** / **Add folder** buttons. This *installs* it: a folder is copied to
+  `Experiences/<name>/`, a single `.js` becomes `Experiences/<stem>/main.js`.
+  Other single files are rejected. It is then listed, selected, and launched.
 - **Place it manually**: put the folder (or a lone `.js`) into the
   `Experiences` folder next to `fluidos.exe`, then press **Refresh** in the
   launcher header (or restart the launcher).
